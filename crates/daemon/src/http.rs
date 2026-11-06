@@ -681,6 +681,7 @@ pub fn not_found_tool(name: &str) -> Response {
         expected_version: None,
         current_version: None,
         changed_since: None,
+        candidates: None,
     };
     (
         StatusCode::NOT_FOUND,
@@ -710,7 +711,7 @@ pub struct BatchCall {
 }
 
 /// 单条调用结果：`value`/`error` 按 ok 互斥。失败隔离——error 形状与 /tools
-/// 的 WireError 一致（9 错误码），客户端复用同一解析路径。
+/// 的 WireError 一致（12 错误码），客户端复用同一解析路径。
 #[derive(Debug, Serialize)]
 pub struct BatchResult {
     pub tool: String,
@@ -749,6 +750,7 @@ async fn batch_handler(State(state): State<AppState>, Json(req): Json<BatchReque
             expected_version: None,
             current_version: None,
             changed_since: None,
+            candidates: None,
         };
         return (
             StatusCode::OK, // 工具级失败走 200（A5）；batch 尺寸违规同契约
@@ -808,6 +810,7 @@ async fn run_batch(state: &AppState, calls: Vec<BatchCall>) -> Vec<BatchResult> 
                         expected_version: None,
                         current_version: None,
                         changed_since: None,
+                        candidates: None,
                     }),
                 },
             )),
@@ -1437,7 +1440,7 @@ mod tests {
         assert!(rows[0]["error_code"].is_null());
     }
 
-    /// P0-3：失败路径同样带 envelope 索引；9 错误码 wire 契约不动。
+    /// P0-3：失败路径同样带 envelope 索引；12 错误码 wire 契约不动。
     #[tokio::test]
     async fn error_path_logged_with_wire_code() {
         let dir = tempfile::tempdir().unwrap();

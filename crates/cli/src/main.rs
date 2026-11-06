@@ -415,6 +415,12 @@ enum Cmd {
         /// 外部编辑不 bump）。
         #[arg(long)]
         expected_version: Option<u64>,
+        /// 消歧坐标（1-based，与 def/rename-symbol 同口径）：裸符号名命中多个
+        /// 同名候选时必传（否则 AMBIGUOUS_SYMBOL 拒写），须与 --col 成对。
+        #[arg(long)]
+        line: Option<u32>,
+        #[arg(long)]
+        col: Option<u32>,
     },
     /// 在 symbol 体内替换 old → new（行级字节切片）。
     ReplaceTextInSymbol {
@@ -427,6 +433,11 @@ enum Cmd {
         /// 可选：content_version 防覆盖（STALE_READ 拒写；作用域 daemon 生命周期）。
         #[arg(long)]
         expected_version: Option<u64>,
+        /// 消歧坐标（1-based）：同名候选 >1 时必传，须与 --col 成对。
+        #[arg(long)]
+        line: Option<u32>,
+        #[arg(long)]
+        col: Option<u32>,
     },
     /// 在 symbol 开头插入 text。
     /// 文本可走位置参数或 `--with`（与 replace-body 同形）。
@@ -439,6 +450,11 @@ enum Cmd {
         /// 可选：content_version 防覆盖（STALE_READ 拒写；作用域 daemon 生命周期）。
         #[arg(long)]
         expected_version: Option<u64>,
+        /// 消歧坐标（1-based）：同名候选 >1 时必传，须与 --col 成对。
+        #[arg(long)]
+        line: Option<u32>,
+        #[arg(long)]
+        col: Option<u32>,
     },
     /// 在 symbol 末尾插入 text。文本可走位置参数或 `--with`。
     InsertTextAfterSymbol {
@@ -450,6 +466,11 @@ enum Cmd {
         /// 可选：content_version 防覆盖（STALE_READ 拒写；作用域 daemon 生命周期）。
         #[arg(long)]
         expected_version: Option<u64>,
+        /// 消歧坐标（1-based）：同名候选 >1 时必传，须与 --col 成对。
+        #[arg(long)]
+        line: Option<u32>,
+        #[arg(long)]
+        col: Option<u32>,
     },
     /// 在 symbol 体内删除 [start_line, end_line] 切片（1-based 含端）。
     DeleteTextInSymbol {
@@ -460,6 +481,11 @@ enum Cmd {
         /// 可选：content_version 防覆盖（STALE_READ 拒写；作用域 daemon 生命周期）。
         #[arg(long)]
         expected_version: Option<u64>,
+        /// 消歧坐标（1-based）：同名候选 >1 时必传，须与 --col 成对。
+        #[arg(long)]
+        line: Option<u32>,
+        #[arg(long)]
+        col: Option<u32>,
     },
     /// 安全删除符号：无引用才删；有引用拒删并列出引用位置。
     SafeDeleteSymbol { file: String, symbol: String },
@@ -1183,13 +1209,23 @@ async fn run_direct(cli: &Cli) -> ExitCode {
 /// 与 07u5-1 BAD_ARGS JSON 化同理；rc 语义仍由 `tool_error_exit` 决定）。
 fn direct_error_line(e: &ToolError) -> String {
     let wire = daemon::dto::wire_error_from_tool_error(e);
-    serde_json::json!({ "code": wire.code, "message": wire.message, "retryable": wire.retryable })
-        .to_string()
+    let mut obj = serde_json::json!({ "code": wire.code, "message": wire.message, "retryable": wire.retryable });
+    // AMBIGUOUS_SYMBOL（GitHub #1）：hint 消歧指引 + 结构化候选随 --direct 同出
+    //（与 daemon 转发路径 wire 载荷同源）。
+    if let Some(h) = &wire.hint {
+        obj["hint"] = serde_json::json!(h);
+    }
+    if let Some(c) = &wire.candidates {
+        obj["candidates"] = serde_json::to_value(c).unwrap_or(serde_json::Value::Null);
+    }
+    obj.to_string()
 }
 
 fn tool_error_exit(e: &ToolError) -> u8 {
     match e {
         ToolError::BadArgs { .. } => 2,
+        // GitHub Be90nia/serena-cli#1：多候选拒写 = 用法级错（消歧后重放），同桶 2。
+        ToolError::AmbiguousSymbol { .. } => 2,
         // bd serena-rust-1282：写被拒（需重读重放），WRITE_CONFLICT 同桶 exit 1。
         ToolError::WriteConflict { .. }
         | ToolError::StaleRead { .. }
@@ -2486,9 +2522,12 @@ fn tool_request(cmd: &Option<Cmd>) -> Option<(&'static str, serde_json::Value)> 
             symbol,
             new_body,
             expected_version,
+            line,
+            col,
         }) => (
             "replace-body",
-            json!({"file": file, "symbol": symbol, "new_body": new_body, "expected_version": expected_version}),
+            // line/col = 消歧坐标（normalize_positions 已 1-based → 0-based）。
+            json!({"file": file, "symbol": symbol, "new_body": new_body, "expected_version": expected_version, "line": line, "col": col}),
         ),
         Some(Cmd::ReplaceTextInSymbol {
             file,
@@ -2496,30 +2535,36 @@ fn tool_request(cmd: &Option<Cmd>) -> Option<(&'static str, serde_json::Value)> 
             old_text,
             new_text,
             expected_version,
+            line,
+            col,
         }) => (
             "replace-text-in-symbol",
-            json!({"file": file, "symbol": symbol, "old_text": old_text, "new_text": new_text, "expected_version": expected_version}),
+            json!({"file": file, "symbol": symbol, "old_text": old_text, "new_text": new_text, "expected_version": expected_version, "line": line, "col": col}),
         ),
         Some(Cmd::InsertTextBeforeSymbol {
             file,
             symbol,
             text,
             expected_version,
+            line,
+            col,
             ..
         }) => (
             "insert-text-before-symbol",
             // --with 别名已由 resolve_with_alias 落回 text（cli_main 必经）。
-            json!({"file": file, "symbol": symbol, "text": text.as_deref().expect("resolved by resolve_with_alias"), "expected_version": expected_version}),
+            json!({"file": file, "symbol": symbol, "text": text.as_deref().expect("resolved by resolve_with_alias"), "expected_version": expected_version, "line": line, "col": col}),
         ),
         Some(Cmd::InsertTextAfterSymbol {
             file,
             symbol,
             text,
             expected_version,
+            line,
+            col,
             ..
         }) => (
             "insert-text-after-symbol",
-            json!({"file": file, "symbol": symbol, "text": text.as_deref().expect("resolved by resolve_with_alias"), "expected_version": expected_version}),
+            json!({"file": file, "symbol": symbol, "text": text.as_deref().expect("resolved by resolve_with_alias"), "expected_version": expected_version, "line": line, "col": col}),
         ),
         Some(Cmd::DeleteTextInSymbol {
             file,
@@ -2527,9 +2572,11 @@ fn tool_request(cmd: &Option<Cmd>) -> Option<(&'static str, serde_json::Value)> 
             start_line,
             end_line,
             expected_version,
+            line,
+            col,
         }) => (
             "delete-text-in-symbol",
-            json!({"file": file, "symbol": symbol, "start_line": start_line, "end_line": end_line, "expected_version": expected_version}),
+            json!({"file": file, "symbol": symbol, "start_line": start_line, "end_line": end_line, "expected_version": expected_version, "line": line, "col": col}),
         ),
         Some(Cmd::SafeDeleteSymbol { file, symbol }) => (
             "safe-delete-symbol",
@@ -3292,7 +3339,7 @@ fn dir_size(dir: &Path) -> u64 {
 
 // ===== ls-use / ls-list / ls-remove（bd serena-rust-4ux）=====
 
-/// 本地管理命令的标准错误 JSON（与 daemon 9 错误码 wire 契约同形；retryable 恒
+/// 本地管理命令的标准错误 JSON（与 daemon 12 错误码 wire 契约同形；retryable 恒
 /// false——本地 fs/配置错误重试无意义）。
 fn local_err_json(code: &str, msg: &str) {
     println!(
@@ -3824,6 +3871,11 @@ fn cmd_ls_list(table: bool) -> ExitCode {
             entry["limited"] = json!(true);
             entry["missing_methods"] = json!(missing_methods);
         }
+        // bd serena-rust-pogs：已知安全问题静态标注（CVE GO-2025-4088 + format
+        // panic 面）；空则省略字段（向后兼容，同 limited）。
+        if let Some(issues) = ls_registry::known_issues(id) {
+            entry["known_issues"] = json!(issues);
+        }
         if state == "installed-unroutable" {
             entry["hint"] = json!(
                 "package installed but no adapter routes this language; requests will fail — \
@@ -3861,7 +3913,7 @@ fn cmd_ls_list(table: bool) -> ExitCode {
                 })
                 .unwrap_or_default();
             let state = e["state"].as_str().unwrap_or("");
-            let detail = match state {
+            let mut detail = match state {
                 "installed" | "installed-unroutable" | "installed-incomplete" => {
                     let versions = e["versions"]
                         .as_array()
@@ -3895,6 +3947,13 @@ fn cmd_ls_list(table: bool) -> ExitCode {
                 "external-override" => e["binary_name"].as_str().unwrap_or("").to_string(),
                 _ => e["install_hint"].as_str().unwrap_or("").to_string(),
             };
+            // bd serena-rust-pogs：sqls 家族已知问题在所有安装态下都可见。
+            if let Some(issues) = e["known_issues"].as_array() {
+                detail = format!(
+                    "{detail} [known issues: {}; see known_issues]",
+                    issues.len()
+                );
+            }
             println!("{:<24}{:<18}{:<20}{}", id, langs, state, detail);
         }
         for e in &external_new {
@@ -3934,7 +3993,7 @@ fn cmd_ls_list(table: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// ls-remove 失败语义（cmd 层映射 9 错误码 + exit code）。
+/// ls-remove 失败语义（cmd 层映射 12 错误码 + exit code）。
 #[derive(Debug)]
 enum LsRemoveFail {
     BadArgs(String),
@@ -4187,6 +4246,41 @@ fn annotate_unroutable_installed(report: &mut supervisor::doctor::DoctorReport) 
     });
 }
 
+/// bd serena-rust-pogs：doctor --json 的 sqls 家族已知问题注入——`ls` 类检查
+/// 命中静态表（ls_registry::known_issues，与 limited_missing_methods 同源模式）
+/// 时附结构化 `known_issues` 字段；其余条目零新字段（消费方向后兼容）。
+fn inject_known_issues(v: &mut serde_json::Value) {
+    let Some(checks) = v.get_mut("checks").and_then(|c| c.as_array_mut()) else {
+        return;
+    };
+    for c in checks {
+        if c.get("category").and_then(|x| x.as_str()) != Some("ls") {
+            continue;
+        }
+        let id = c.get("id").and_then(|x| x.as_str()).unwrap_or("");
+        if let Some(issues) = ls_registry::known_issues(id) {
+            c["known_issues"] = serde_json::json!(issues);
+        }
+    }
+}
+
+/// bd serena-rust-pogs：doctor 文本面同源标注——KNOWN_ISSUES 并入 hint 行
+/// （装没装都标，与安装态无关；已有 hint 用 ` | ` 接续）。
+fn annotate_known_issues(report: &mut supervisor::doctor::DoctorReport) {
+    for c in &mut report.checks {
+        if c.category != "ls" {
+            continue;
+        }
+        if let Some(issues) = ls_registry::known_issues(c.id) {
+            let note = format!("KNOWN_ISSUES: {}", issues.join("; "));
+            c.hint = Some(match c.hint.take() {
+                Some(h) => format!("{h} | {note}"),
+                None => note,
+            });
+        }
+    }
+}
+
 /// `doctor` 子命令：6 类体检 + 可选 --fix 自动装 MISS 的 LS。
 async fn cmd_doctor(json: bool, fix: bool, lock_path: &Path, project_root: &Path) -> ExitCode {
     let mut report = supervisor::doctor::run_all(lock_path);
@@ -4216,7 +4310,15 @@ async fn cmd_doctor(json: bool, fix: bool, lock_path: &Path, project_root: &Path
         }
     }
     if json {
-        match serde_json::to_string_pretty(&report) {
+        // bd serena-rust-pogs：先落 Value 注入 `known_issues` 字段再 pretty 打印
+        // （错误话术与退出路径不变）。
+        match serde_json::to_value(&report)
+            .map(|mut v| {
+                inject_known_issues(&mut v);
+                v
+            })
+            .and_then(|v| serde_json::to_string_pretty(&v))
+        {
             Ok(s) => {
                 println!("{s}");
             }
@@ -4226,6 +4328,8 @@ async fn cmd_doctor(json: bool, fix: bool, lock_path: &Path, project_root: &Path
             }
         }
     } else {
+        // bd serena-rust-pogs：文本面 KNOWN_ISSUES 并入 hint 行。
+        annotate_known_issues(&mut report);
         print!("{}", supervisor::doctor::format_text(&report));
         // bd serena-rust-0z9 / xwh：用户可写配置路径就地可见（与 README
         // "Config file locations" 同源；--json 模式不加行，保持可解析）。
@@ -4277,6 +4381,76 @@ mod doctor_workspace_tests {
         assert_eq!(c.status, supervisor::doctor::Status::Warn);
         assert!(c.detail.contains("no Cargo.toml"), "{}", c.detail);
         std::fs::remove_dir_all(&tmp).ok();
+    }
+}
+
+/// bd serena-rust-pogs：doctor 两个标注面的形态锁——JSON 结构化字段只落命中
+/// 条目、文本面 hint 行装没装都标。
+#[cfg(test)]
+mod doctor_known_issues_tests {
+    use super::*;
+
+    fn sample_report() -> supervisor::doctor::DoctorReport {
+        supervisor::doctor::DoctorReport {
+            checks: vec![
+                supervisor::doctor::Check {
+                    category: "ls",
+                    id: "sql",
+                    label: "sqls (SQL LS)",
+                    status: supervisor::doctor::Status::Miss,
+                    detail: "not in the serena cache".into(),
+                    hint: Some("run `serena-cli install sql`".into()),
+                },
+                supervisor::doctor::Check {
+                    category: "ls",
+                    id: "rust-analyzer",
+                    label: "rust-analyzer",
+                    status: supervisor::doctor::Status::Ok,
+                    detail: "PATH=rust-analyzer".into(),
+                    hint: None,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn json_injection_lands_only_on_matching_ls_checks() {
+        let mut v = serde_json::to_value(sample_report()).unwrap();
+        inject_known_issues(&mut v);
+        let checks = v["checks"].as_array().unwrap();
+        let sql = checks.iter().find(|c| c["id"] == "sql").unwrap();
+        let issues = sql["known_issues"]
+            .as_array()
+            .expect("sql 应带 known_issues");
+        assert_eq!(issues.len(), 2);
+        assert!(issues[0].as_str().unwrap().contains("GO-2025-4088"));
+        assert!(issues[1].as_str().unwrap().contains("INTERVAL"));
+        let ra = checks.iter().find(|c| c["id"] == "rust-analyzer").unwrap();
+        assert!(ra.get("known_issues").is_none(), "非命中条目零新字段");
+    }
+
+    #[test]
+    fn text_annotation_merges_into_hint_regardless_of_state() {
+        let mut r = sample_report();
+        annotate_known_issues(&mut r);
+        let sql = r.checks.iter().find(|c| c.id == "sql").unwrap();
+        let hint = sql.hint.as_deref().unwrap();
+        assert!(hint.starts_with("run `serena-cli install sql`"), "{hint}");
+        assert!(hint.contains(" | KNOWN_ISSUES: "), "{hint}");
+        assert!(
+            hint.contains("GO-2025-4088") && hint.contains("INTERVAL"),
+            "{hint}"
+        );
+        // 安装态无关：Ok 态（hint=None）也产出 KNOWN_ISSUES 行。
+        let mut ok = sample_report();
+        ok.checks[0].status = supervisor::doctor::Status::Ok;
+        ok.checks[0].hint = None;
+        annotate_known_issues(&mut ok);
+        let hint = ok.checks[0].hint.as_deref().unwrap();
+        assert!(hint.starts_with("KNOWN_ISSUES: "), "{hint}");
+        // 非命中条目不动。
+        let ra = r.checks.iter().find(|c| c.id == "rust-analyzer").unwrap();
+        assert!(ra.hint.is_none());
     }
 }
 /// `status` 子命令。
@@ -5307,6 +5481,8 @@ mod with_alias_tests {
             text: None,
             with: Some("body".into()),
             expected_version: None,
+            line: None,
+            col: None,
         };
         resolve_with_alias(&mut cmd).unwrap();
         let Cmd::InsertTextAfterSymbol { text, .. } = &cmd else {
@@ -6111,6 +6287,24 @@ fn normalize_positions(cmd: &mut Cmd) -> Result<(), String> {
             }
             Ok(())
         }
+        // GitHub Be90nia/serena-cli#1：写类符号工具的消歧坐标（可选）。给则必须
+        // 成对，1-based → 0-based（supervisor 侧 0-based 直收，与 rename 同口径）；
+        // 只给其一 → BAD_ARGS（rc=2）。
+        Cmd::ReplaceBody { line, col, .. }
+        | Cmd::ReplaceTextInSymbol { line, col, .. }
+        | Cmd::InsertTextBeforeSymbol { line, col, .. }
+        | Cmd::InsertTextAfterSymbol { line, col, .. }
+        | Cmd::DeleteTextInSymbol { line, col, .. } => {
+            if line.is_some() != col.is_some() {
+                return Err("--line and --col must be given together".into());
+            }
+            if let (Some(l), Some(c)) = (*line, *col) {
+                let (l2, c2) = to_lsp_pos(l, c)?;
+                *line = Some(l2);
+                *col = Some(c2);
+            }
+            Ok(())
+        }
         // 行级工具（已 1-based）/ 管理命令 / shell / daemon：无 position 参数。
         _ => Ok(()),
     }
@@ -6280,6 +6474,65 @@ mod tests {
             col: 0,
         };
         assert!(normalize_positions(&mut cmd).is_err());
+    }
+
+    /// GitHub Be90nia/serena-cli#1：写类工具消歧坐标 —— 1-based → 0-based 归一；
+    /// 只给其一必拒；0 为用法错误。
+    #[test]
+    fn normalize_write_tool_disambiguation_pairs() {
+        let mut cmd = Cmd::ReplaceBody {
+            file: "fixture.rs".into(),
+            symbol: "new".into(),
+            new_body: "X".into(),
+            expected_version: None,
+            line: Some(13),
+            col: Some(9),
+        };
+        normalize_positions(&mut cmd).unwrap();
+        let Cmd::ReplaceBody { line, col, .. } = &cmd else {
+            panic!("variant changed")
+        };
+        assert_eq!((*line, *col), (Some(12), Some(8)));
+
+        // 只给其一 → 拒。
+        let mut half = Cmd::ReplaceTextInSymbol {
+            file: "f.rs".into(),
+            symbol: "s".into(),
+            old_text: "a".into(),
+            new_text: "b".into(),
+            expected_version: None,
+            line: Some(3),
+            col: None,
+        };
+        assert!(normalize_positions(&mut half).is_err());
+
+        // 0 拒（1-based 口径）。
+        let mut zero = Cmd::DeleteTextInSymbol {
+            file: "f.rs".into(),
+            symbol: "s".into(),
+            start_line: 1,
+            end_line: 2,
+            expected_version: None,
+            line: Some(0),
+            col: Some(1),
+        };
+        assert!(normalize_positions(&mut zero).is_err());
+
+        // 全缺 → Ok(None) 照旧（裸名唯一命中路径零变化）。
+        let mut none = Cmd::InsertTextBeforeSymbol {
+            file: "f.rs".into(),
+            symbol: "s".into(),
+            text: Some("x".into()),
+            with: None,
+            expected_version: None,
+            line: None,
+            col: None,
+        };
+        normalize_positions(&mut none).unwrap();
+        let Cmd::InsertTextBeforeSymbol { line, col, .. } = &none else {
+            panic!("variant changed")
+        };
+        assert_eq!((*line, *col), (None, None));
     }
 
     #[test]

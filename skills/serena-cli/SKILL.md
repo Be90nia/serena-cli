@@ -44,10 +44,10 @@ description: 用 serena-cli 做符号级代码检索与编辑（LSP 后端，按
 | 类 | 命令 |
 |---|---|
 | 读/导航(7) | overview · symbol-tree · read-file(1-based 含端，回传 hash+line_endings+total_bytes+truncated+total_tokens+clamped；`--start/--end` 为 `--start-line/--end-line` 短别名；`--max-tokens <N>` 截 content) · list-dir · find-file · search(--exclude <GLOB> 可多次；默认尊重 .gitignore，`--no-ignore` 逃生) · hover |
-| 符号(8) | find-symbol · symbol-body · def · refs · find-implementations · find-referencing-symbols · find-referencing-code-snippets · containing-symbol |
+| 符号(8) | find-symbol · symbol-body · def · refs · find-implementations · find-referencing-symbols · find-referencing-code-snippets（语义零引用时附 `degraded:"semantic-only"` + warning——**零引用≠零出现**（孤儿文件不在语义图内），用 `search` 文本层复核） · containing-symbol |
 | 上下文聚合(4) | edit-context(改前必备) · repo-map(全 project 按文件顶层符号清单，LS 免热身) · defining-symbol · signature-help |
 | 诊断(2) | diagnostics(--wait-gen N；N=0 立即返回当前快照——暖会话毫秒级，冷启动首次拉取仍需 LS 往返) · workspace-diagnostic(LS 不支持时指路逐文件 diagnostics) |
-| 编辑(11) | replace-body · replace-text-in-symbol · insert-text-{before,after}-symbol · delete-text-in-symbol · insert-at-line · replace-lines · delete-lines(start>end 报「顺序错」非「越界」) · rename-symbol(跨文件自动同步；语义未就绪窗口 -32602 改判 LS_NOT_READY retryable rc=5 带 wait-ready 指引，位置真无符号保留原错误) · safe-delete-symbol(有引用拒删) · create-text-file |
+| 编辑(11) | replace-body · replace-text-in-symbol · insert-text-{before,after}-symbol · delete-text-in-symbol（**裸符号名命中同名多候选 → 拒写 `AMBIGUOUS_SYMBOL` rc=2 并回候选清单——绝不静默取首个；同名时按回传 candidates 的 1-based 坐标加 `--line/--col` 消歧重放**） · insert-at-line · replace-lines · delete-lines(start>end 报「顺序错」非「越界」) · rename-symbol(跨文件自动同步；语义未就绪窗口 -32602 改判 LS_NOT_READY retryable rc=5 带 wait-ready 指引；**语义已就绪仍拒 = 位置不可 resolve → BAD_ARGS rc=2 不重试**，别再等就绪；改名后 `string_literal_hits` 列文本层残留——孤儿文件（未被 mod 声明）的引用不在语义图内) · safe-delete-symbol(有引用拒删) · create-text-file |
 | undo/redo(2) | undo(--steps N / --list；空栈返 nothing_to_undo:true，rc=0 非报错；--list 回显 stack_limits 与累计 evicted_count，逐出账跨 daemon 重续) · redo —— 事务级：rename 多文件一次回滚；新建文件 undo 即删；文件被外部改过则拒绝(WRITE_CONFLICT)；栈 20 步/200MB/30 天，重启升级不丢 |
 | recipe 工作流(4) | `test <target> [name]`(cargo/npm 双后端跑测试+解析失败清单) · `diff [txn-id] [--patch]`(写事务写前写后对照，--patch 出 unified hunk) · `find-test <sym>`(也收 `--symbol <NAME>`，与 symbol-body 同形) · `recipe <name> [args]`(8 工作流编排，见下) |
 | 补全/长尾(13) | completion · code-action · format · format-range · inlay-hint · folding-range · document-highlight · semantic-tokens · code-lens · call-hierarchy · type-hierarchy · moniker · document-link |
@@ -70,7 +70,7 @@ description: 用 serena-cli 做符号级代码检索与编辑（LSP 后端，按
 
 ## 错误契约
 
-stdout = 纯 JSON 单流：成功 = data 载荷；失败 = 裸 error 对象 `{"code","message","retryable"}`（clap 用法错 rc=2 与工具级错误**同流同形**，无 `tool error:` 类人读前缀——前缀语义在 stderr `[error]` 行）。stderr = 人读诊断通道（`[warn]`/`[hint]`/`[error]`/clap usage/lazy-spawn 进度），永不混 JSON——解析只看 stdout。高频码：`BAD_ARGS`(参数/文件类型错，不重试) · `WRITE_CONFLICT`(盘上内容与预期不符，先重读) · `LS_TIMEOUT`(retryable，重试) · `LS_NOT_INSTALLED`/`LS_SPAWN_FAILED`(环境问题，走下方处置流程)。退出码 **0**=成功 **1**=工具错(不可重试) **2**=参数错 **3**=INTERNAL(daemon/传输/序列化/IO 故障——重试同参大概率再败，先 `doctor`/`status` 查环境) **4**=就绪超时 **5**=可重试工具错(LS_TIMEOUT/LS_TERMINATED/LS_SPAWN_FAILED/LS_NOT_READY 瞬态，直接重试)。
+stdout = 纯 JSON 单流：成功 = data 载荷；失败 = 裸 error 对象 `{"code","message","retryable"}`（clap 用法错 rc=2 与工具级错误**同流同形**，无 `tool error:` 类人读前缀——前缀语义在 stderr `[error]` 行）。stderr = 人读诊断通道（`[warn]`/`[hint]`/`[error]`/clap usage/lazy-spawn 进度），永不混 JSON——解析只看 stdout。高频码：`BAD_ARGS`(参数/文件类型错，不重试) · `AMBIGUOUS_SYMBOL`(裸符号名同名多候选，拒写 rc=2——按 candidates 的 1-based 坐标加 `--line/--col` 重放，**不是**重试可解) · `WRITE_CONFLICT`(盘上内容与预期不符，先重读) · `LS_TIMEOUT`(retryable，重试) · `LS_NOT_INSTALLED`/`LS_SPAWN_FAILED`(环境问题，走下方处置流程)。退出码 **0**=成功 **1**=工具错(不可重试) **2**=参数错 **3**=INTERNAL(daemon/传输/序列化/IO 故障——重试同参大概率再败，先 `doctor`/`status` 查环境) **4**=就绪超时 **5**=可重试工具错(LS_TIMEOUT/LS_TERMINATED/LS_SPAWN_FAILED/LS_NOT_READY 瞬态，直接重试)。
 
 ### stderr 消费契约（PowerShell / 编排脚本）
 

@@ -212,6 +212,15 @@ pub enum ToolError {
         current: u64,
         changed_since: String,
     },
+
+    /// 裸符号名写寻址命中多候选（GitHub Be90nia/serena-cli#1）：拒绝写入、
+    /// 绝不静默取首个。`candidates` = documentSymbol 层候选清单（1-based 坐标 +
+    /// 容器链）；detail 含人读候选摘要与消歧指引。wire AMBIGUOUS_SYMBOL，exit 2。
+    #[error("{detail}")]
+    AmbiguousSymbol {
+        candidates: Vec<SymbolCandidate>,
+        detail: String,
+    },
 }
 
 /// supervisor 公共结果类型（库层 Result 别名）。
@@ -243,6 +252,20 @@ type SymbolNameRanges = Vec<(String, lsp_types::Range, SymbolKindTag)>;
 
 /// 歧义 warning 列出的候选上限（预算卫生；超出折叠 `+N more`）。
 const AMBIGUITY_CANDIDATES_SHOWN: usize = 10;
+
+/// GitHub Be90nia/serena-cli#1：裸符号名写寻址多候选的结构化候选条目。
+/// 坐标 1-based（refs/read-file wire 家族口径）；`container` = documentSymbol
+/// 祖先链（根在前，raw LS 名——impl 块形态如 `impl PoolBase`）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SymbolCandidate {
+    pub name: String,
+    pub kind: String,
+    pub start_line: u32,
+    pub start_col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+    pub container: Vec<String>,
+}
 
 /// overview / symbol-body 的缓存 key；文件不可 stat（不存在/失败）→ None（确定性 key）。
 /// `lang_override`：用户显式 `--lang`（bd 8ges，见 [`SymbolCacheKey`] 注）。
@@ -2858,24 +2881,34 @@ impl Supervisor {
     /// 与 def/refs 的 we0 探针（documentSymbol 位置在符号内即降级）不同——引用类
     /// 查询点恒在符号名上，该判据会把真·无 caller 永远误标、AI 永远在重试。此处
     /// 判据只认「语义层曾成功」：semantic_ok 前，类型分析未就绪窗口（RA 30-60s）
-    /// refs 静默返空不可信；其后空即真值，不警示。workspace 加载错误无条件透出
-    ///（与 def/refs 同规则，结果本就不可信）。
+    /// refs 静默返空不可信；其后空即真值，但 bd d66s：语义零引用 ≠ 文本零出现
+    ///（孤儿文件不在语义引用图），仍附 search 文本层复核建议。workspace 加载
+    /// 错误无条件透出（与 def/refs 同规则，结果本就不可信）。
     fn referencing_empty_warnings(&self, root: &Path) -> Vec<String> {
         let mut ws = self.workspace_error_warnings(root);
-        if !self.semantic_ok(root) {
+        if self.semantic_ok(root) {
+            ws.push(
+                "semantic layer is ready and returned zero references, but orphan files (not reached by the module/entry chain) are outside the semantic graph — zero semantic references ≠ zero text occurrences; verify with `search <name>` before treating the impact surface as complete".into(),
+            );
+        } else {
             ws.push(semantic_not_ready_message());
         }
         ws
     }
 
-    /// bd serena-rust-vzrx.7：引用类空结果的降级标记判定（与监督工具链协议统一）。
-    /// 仅「空结果且语义未证就绪」标 SemanticPending——degraded/warmup 双字段由
-    /// attach_degraded 落 wire；语义已证后的空 = 真·无 caller，不标（真空 ≠ 未就绪）。
+    /// bd serena-rust-vzrx.7 + d66s：引用类空结果的降级标记判定（与监督工具链
+    /// 协议统一）。空结果必标：语义未证就绪 → SemanticPending（结果不可信，
+    /// warmup 双字段由 attach_degraded 落 wire）；语义已证就绪 → SemanticOnly
+    /// （结果可信但语义引用图不含孤儿文件，建议 search 文本层复核——d66s 盲测
+    /// 实锤）；非空结果永不标。
     fn referencing_degraded(&self, root: &Path, empty: bool) -> Option<Degraded> {
-        if empty && !self.semantic_ok(root) {
-            Some(Degraded::SemanticPending)
+        if !empty {
+            return None;
+        }
+        if self.semantic_ok(root) {
+            Some(Degraded::SemanticOnly)
         } else {
-            None
+            Some(Degraded::SemanticPending)
         }
     }
 
@@ -4212,6 +4245,9 @@ impl Supervisor {
     }
 
     /// `replace_text_in_symbol`：在 symbol 体内替换 old→new（Task 25）。
+    /// `pos_hint`：同名符号消歧坐标（LSP 0-based；GitHub Be90nia/serena-cli#1）。
+    // tool 层透传形参天然偏宽，逐调用点结构化反而加一层；allow 为既定 house pattern。
+    #[allow(clippy::too_many_arguments)]
     pub async fn tool_edit_replace_text(
         &self,
         root: &Path,
@@ -4220,21 +4256,25 @@ impl Supervisor {
         old_text: &str,
         new_text: &str,
         lang_override: Option<&str>,
+        pos_hint: Option<(u32, u32)>,
     ) -> ToolResult<Option<String>> {
         let lang = resolve_lang_for_file(file, lang_override)?;
         let session = self.session_for(root, lang.as_str()).await?;
         let abs =
             path_guard::guarded_join(root, file).map_err(|detail| ToolError::BadArgs { detail })?;
-        edit_tools::replace_text_in_symbol(&session, root, &abs, symbol, old_text, new_text)
-            .await
-            // bd serena-rust-i4j：走 line_edit_err 保留 WriteConflict 变体 ——
-            // needle 失配是并发冲突不是参数错；其余错误 wire message 不变。
-            .map_err(line_edit_err("replace_text_in_symbol"))
+        edit_tools::replace_text_in_symbol(
+            &session, root, &abs, symbol, old_text, new_text, pos_hint,
+        )
+        .await
+        // bd serena-rust-i4j：走 line_edit_err 保留 WriteConflict 变体 ——
+        // needle 失配是并发冲突不是参数错；其余错误 wire message 不变。
+        .map_err(line_edit_err("replace_text_in_symbol"))
     }
 
     /// `insert_text_before_symbol`：在 symbol 开头插入 text（Task 25）。
     /// 返回插入内容末尾的 (end_line, end_col)（1-based）。
     /// bd bt3h：`auto_indent=true`（默认）时插入文本按 host 符号缩进补齐。
+    #[allow(clippy::too_many_arguments)]
     pub async fn tool_edit_insert_before_symbol(
         &self,
         root: &Path,
@@ -4243,18 +4283,28 @@ impl Supervisor {
         text: &str,
         auto_indent: bool,
         lang_override: Option<&str>,
+        pos_hint: Option<(u32, u32)>,
     ) -> ToolResult<((u32, u32), Option<String>)> {
         let lang = resolve_lang_for_file(file, lang_override)?;
         let session = self.session_for(root, lang.as_str()).await?;
         let abs =
             path_guard::guarded_join(root, file).map_err(|detail| ToolError::BadArgs { detail })?;
-        edit_tools::insert_text_before_symbol(&session, root, &abs, symbol, text, auto_indent)
-            .await
-            .map_err(line_edit_err("insert_text_before_symbol"))
+        edit_tools::insert_text_before_symbol(
+            &session,
+            root,
+            &abs,
+            symbol,
+            text,
+            auto_indent,
+            pos_hint,
+        )
+        .await
+        .map_err(line_edit_err("insert_text_before_symbol"))
     }
 
     /// `insert_text_after_symbol`：在 symbol 末尾插入 text（Task 25）。
     /// bd bt3h：`auto_indent=true`（默认）时插入文本按 host 符号缩进补齐。
+    #[allow(clippy::too_many_arguments)]
     pub async fn tool_edit_insert_after_symbol(
         &self,
         root: &Path,
@@ -4263,17 +4313,27 @@ impl Supervisor {
         text: &str,
         auto_indent: bool,
         lang_override: Option<&str>,
+        pos_hint: Option<(u32, u32)>,
     ) -> ToolResult<((u32, u32), Option<String>)> {
         let lang = resolve_lang_for_file(file, lang_override)?;
         let session = self.session_for(root, lang.as_str()).await?;
         let abs =
             path_guard::guarded_join(root, file).map_err(|detail| ToolError::BadArgs { detail })?;
-        edit_tools::insert_text_after_symbol(&session, root, &abs, symbol, text, auto_indent)
-            .await
-            .map_err(line_edit_err("insert_text_after_symbol"))
+        edit_tools::insert_text_after_symbol(
+            &session,
+            root,
+            &abs,
+            symbol,
+            text,
+            auto_indent,
+            pos_hint,
+        )
+        .await
+        .map_err(line_edit_err("insert_text_after_symbol"))
     }
 
     /// `delete_text_in_symbol`：在 symbol 体内删除 [start_line, end_line] 切片（1-based 含端，Task 25）。
+    #[allow(clippy::too_many_arguments)]
     pub async fn tool_edit_delete_text(
         &self,
         root: &Path,
@@ -4282,14 +4342,17 @@ impl Supervisor {
         start_line: u32,
         end_line: u32,
         lang_override: Option<&str>,
+        pos_hint: Option<(u32, u32)>,
     ) -> ToolResult<Option<String>> {
         let lang = resolve_lang_for_file(file, lang_override)?;
         let session = self.session_for(root, lang.as_str()).await?;
         let abs =
             path_guard::guarded_join(root, file).map_err(|detail| ToolError::BadArgs { detail })?;
-        edit_tools::delete_text_in_symbol(&session, root, &abs, symbol, start_line, end_line)
-            .await
-            .map_err(line_edit_err("delete_text_in_symbol"))
+        edit_tools::delete_text_in_symbol(
+            &session, root, &abs, symbol, start_line, end_line, pos_hint,
+        )
+        .await
+        .map_err(line_edit_err("delete_text_in_symbol"))
     }
     /// `symbol-body`：按符号名取函数/类体切片（PLAN Task 15）。
     ///
@@ -4514,6 +4577,7 @@ impl Supervisor {
         symbol: &str,
         new_body: &str,
         lang_override: Option<&str>,
+        pos_hint: Option<(u32, u32)>,
     ) -> ToolResult<Option<String>> {
         let lang = resolve_lang_for_file(file, lang_override)?;
         let path =
@@ -4537,6 +4601,7 @@ impl Supervisor {
                     &symbol,
                     &new_body,
                     lang_str.as_str(),
+                    pos_hint,
                 )
                 .await
             }
@@ -4547,6 +4612,7 @@ impl Supervisor {
     /// tool_replace_body 的实际实现 ——
     /// 拆出来便于 `with_session_retry` 在闭包里重放整条链路（含写门重取）。
     #[allow(unused_variables)]
+    #[allow(clippy::too_many_arguments)]
     async fn tool_replace_body_inner(
         session: Arc<Session>,
         root: &Path,
@@ -4555,6 +4621,7 @@ impl Supervisor {
         symbol: &str,
         new_body: &str,
         lang: &str,
+        pos_hint: Option<(u32, u32)>,
     ) -> ToolResult<Option<String>> {
         // 0) 索引等待（PLAN Phase 3.2）：cold-start 下 LS 未索引时 documentSymbol 会
         //    给过期/错位 range —— replace-body 错位的根因。先 didOpen + documentSymbol
@@ -4577,16 +4644,27 @@ impl Supervisor {
         // ===== 全局写门：以下所有步骤持锁（A4 FIFO）=====
         let _gate = write_gate::acquire("replace-body").await?;
 
-        // 1) 锁内解析符号 range（杜绝客户端 range 过期）；精确失败 → 回退链（vqdg）。
+        // 1) 锁内解析符号 range（杜绝客户端 range 过期）。精确层 = 多候选守卫
+        //    （GitHub Be90nia/serena-cli#1：同名候选 >1 拒写 + 结构化候选清单，
+        //    --line/--col 可消歧；绝不静默取首个）；精确零命中 → 回退链（vqdg）。
         let _guard = session.ensure_open(path).await.map_err(ToolError::Core)?;
         let params = json!({ "textDocument": { "uri": uri_str } });
         // Option 宽容：RA 等对未就绪文档返 null（untagged enum 不匹配 null → 硬错）。
         let resp: Option<DocumentSymbolResponse> = session
             .request("textDocument/documentSymbol", params, TOOL_TIMEOUT)
             .await?;
-        let (range, fallback_note) = match find_symbol_range(resp.as_ref(), symbol, lang) {
-            Some(r) => (r, None),
-            None => {
+        let (range, fallback_note) = match symbol_fallback::resolve_exact_multi(
+            resp.as_ref(),
+            symbol,
+            lang,
+            true,
+            pos_hint,
+        ) {
+            symbol_fallback::ExactResolution::Unique { range, warning } => (range, warning),
+            symbol_fallback::ExactResolution::Ambiguous { candidates, detail } => {
+                return Err(ToolError::AmbiguousSymbol { candidates, detail });
+            }
+            symbol_fallback::ExactResolution::NotFound => {
                 match symbol_fallback::resolve(
                     &symbol_fallback::collect_entries(resp.as_ref(), lang, true),
                     symbol,
@@ -4865,6 +4943,9 @@ impl Supervisor {
     /// - **位置倒序 apply**：每文件 edits 按 `range.end` 倒序处理，避免偏移漂移。
     /// - **两种 WorkspaceEdit 形态都收**：`documentChanges` 优先，回退 `changes` map
     ///   （clangd 默认后者，gopls 只产前者）。
+    /// - **零残留文本层验证（bd d66s）**：写盘后用 search 同款引擎全仓词边界
+    ///   扫旧名——孤儿文件（无 mod/入口链声明）的代码引用不在语义引用图，语义
+    ///   改名漏改、refs 漏报，由 `string_literal_hits`（文件:行:列）兜底报告。
     #[allow(clippy::too_many_arguments)]
     pub async fn tool_rename_symbol(
         &self,
@@ -4874,6 +4955,10 @@ impl Supervisor {
         col: u32,
         new_name: &str,
         lang_override: Option<&str>,
+        // bd d66s：残留扫描预算覆盖（大仓保护）。None = 默认（50 条 / 10s）；
+        // scan_limit Some(0) = 跳过扫描。
+        residual_scan_limit: Option<usize>,
+        residual_scan_timeout: Option<std::time::Duration>,
     ) -> ToolResult<RenameReport> {
         if new_name.is_empty() || new_name.contains(' ') {
             return Err(ToolError::BadArgs {
@@ -5085,49 +5170,63 @@ impl Supervisor {
             ));
         }
 
-        // 4.6) 字符串字面量/docstring 残留扫描（bd necv）：LSP rename 只改语义
-        // 引用，字符串/注释里的旧名不在引用图 —— 全仓词边界文本扫描兜底提示
-        // （只提示不改写）。既有 search 扫描通道复用（ignore 表 + 大文件/二进制
-        // 过滤同款）；失败仅 warn 不影响 rename 成功语义。上限
-        // STRING_LITERAL_SCAN_LIMIT，超出标 string_literal_truncated。
+        // 4.6) 零残留文本层验证（bd necv 字面量扫描 + bd d66s 孤儿文件代码引用
+        // 兜底）：LSP rename 只改语义引用图，字符串/注释里的旧名、以及不在语义
+        // 图内的孤儿文件代码引用都漏改 —— 写盘后全仓词边界文本扫描兜底提示（只
+        // 提示不改写）。既有 search 扫描通道复用（ignore 表 + .gitignore + 大
+        // 文件/二进制过滤同款，空结果不缓存）；失败/超时仅置 truncated 或 warn，
+        // 不影响 rename 成功语义。默认上限 STRING_LITERAL_SCAN_LIMIT、墙钟预算
+        // RENAME_SCAN_TIMEOUT，`residual_scan_limit`（0 = 禁扫）/
+        // `residual_scan_timeout_ms` 可覆盖。
+        let scan_limit = residual_scan_limit.unwrap_or(STRING_LITERAL_SCAN_LIMIT);
         if let Some(old) = old_name.as_deref()
+            && scan_limit > 0
             && let Some(regex) = literal_scan_regex(old)
         {
             let scan_root = root_canon.clone();
-            // max_results 传 LIMIT 本身：scan 的 truncated 信号 = 第 51 个候选
-            // 被丢弃，恰 50 条真实命中不会误标（len 判定会误伤 51 条整形态）。
-            let scanned = tokio::task::spawn_blocking(move || {
-                Self::search_sync_scan(
-                    &scan_root,
-                    &regex,
-                    None,
-                    &[],
-                    STRING_LITERAL_SCAN_LIMIT,
-                    false,
-                )
-            })
+            // max_results 传 LIMIT 本身：scan 的 truncated 信号 = 第 LIMIT+1 个
+            // 候选被丢弃，恰 LIMIT 条真实命中不会误标（len 判定会误伤整形态）。
+            let scanned = tokio::time::timeout(
+                residual_scan_timeout.unwrap_or(RENAME_SCAN_TIMEOUT),
+                tokio::task::spawn_blocking(move || {
+                    Self::search_sync_scan(&scan_root, &regex, None, &[], scan_limit, false)
+                }),
+            )
             .await;
             match scanned {
-                Ok((hits, scan_truncated, _)) => {
+                Ok(Ok((hits, scan_truncated, _))) => {
                     report.string_literal_truncated = scan_truncated;
                     report.string_literal_hits = hits
                         .into_iter()
                         .map(|h| RenameLiteralHit {
                             file: h.file,
                             line: h.line,
+                            col: h.col,
                             text: h.text,
                         })
                         .collect();
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     tracing::warn!(error = %e, "rename: string literal scan join failed; hits omitted");
+                }
+                // bd d66s 大仓保护：超时放弃等待——残留清单不完整，置 truncated
+                //（零命中也置位，残留可能未报）；spawn_blocking 线程只读扫描，
+                // 后台自然收尾无害。
+                Err(_elapsed) => {
+                    tracing::warn!(
+                        budget_ms = residual_scan_timeout
+                            .unwrap_or(RENAME_SCAN_TIMEOUT)
+                            .as_millis() as u64,
+                        "rename: residual text scan timed out; string_literal_truncated set"
+                    );
+                    report.string_literal_truncated = true;
                 }
             }
             if !report.string_literal_hits.is_empty() {
                 tracing::info!(
                     hits = report.string_literal_hits.len(),
                     truncated = report.string_literal_truncated,
-                    "rename: old name text-level residuals found (string literals/comments)"
+                    "rename: old name text-level residuals found (code/string/comment)"
                 );
             }
         }
@@ -5409,10 +5508,39 @@ fn line_edit_err(tool: &str) -> impl Fn(edit_tools::EditError) -> ToolError + '_
         edit_tools::EditError::WriteConflict { path, reason } => {
             ToolError::WriteConflict { path, reason }
         }
+        // GitHub Be90nia/serena-cli#1：多候选拒写走专码（结构化候选清单随 wire）。
+        edit_tools::EditError::AmbiguousSymbol { candidates, detail } => {
+            ToolError::AmbiguousSymbol { candidates, detail }
+        }
         edit_tools::EditError::Core(c) => ToolError::Core(c),
         other => ToolError::BadArgs {
             detail: format!("{tool}: {other}"),
         },
+    }
+}
+
+/// GitHub Be90nia/serena-cli#1：写类符号工具的消歧坐标解析（wire args `line`/`col`，
+/// LSP 0-based——CLI `--line/--col` 已按 1-based 入参 -1 后转发）。必须成对给出。
+fn optional_pos_hint(args: &serde_json::Value) -> ToolResult<Option<(u32, u32)>> {
+    let parse = |key: &str| -> ToolResult<Option<u32>> {
+        match args.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(v) => match v.as_u64() {
+                Some(n) => u32::try_from(n).map(Some).map_err(|_| ToolError::BadArgs {
+                    detail: format!("'{key}' out of range: {n}"),
+                }),
+                None => Err(ToolError::BadArgs {
+                    detail: format!("'{key}' must be a non-negative integer"),
+                }),
+            },
+        }
+    };
+    match (parse("line")?, parse("col")?) {
+        (None, None) => Ok(None),
+        (Some(l), Some(c)) => Ok(Some((l, c))),
+        _ => Err(ToolError::BadArgs {
+            detail: "'line' and 'col' must be given together (disambiguation position)".to_string(),
+        }),
     }
 }
 
@@ -5443,30 +5571,40 @@ pub struct RenameReport {
     /// 既有机制零改动）。空则省略。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
-    /// 旧名在字符串字面量/注释/docstring 的疑似残留（bd necv）：LSP rename 只
-    /// 覆盖语义引用图，文本层残留用全仓词边界扫描兜底提示（只提示不改写）。
-    /// 扫描失败/旧名未知时为空；空则省略（与 partial/missed 同款向后兼容）。
+    /// 旧名在字符串字面量/注释/docstring/孤儿文件代码里的疑似残留（bd necv，
+    /// d66s 扩展）：LSP rename 只覆盖语义引用图，文本层残留用全仓词边界扫描
+    /// 兜底提示（只提示不改写）——孤儿文件（未被 mod/入口链声明的文件）的代码
+    /// 引用不在语义图内，由此处兜住。扫描失败/超时/旧名未知时为空或截断；
+    /// 空则省略（与 partial/missed 同款向后兼容）。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub string_literal_hits: Vec<RenameLiteralHit>,
-    /// hits 超过 [`STRING_LITERAL_SCAN_LIMIT`] 被截断。空则省略（恒与
-    /// string_literal_hits 同现）。
+    /// hits 超过 [`STRING_LITERAL_SCAN_LIMIT`] 被截断，或扫描超时
+    ///（[`RENAME_SCAN_TIMEOUT`] / `residual_scan_timeout_ms`，结果不完整）。
+    /// 截断时与 string_literal_hits 同现；超时零命中时单现（残留可能未报）。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub string_literal_truncated: bool,
 }
 
-/// rename 后旧名文本残留记录（bd necv）。
+/// rename 后旧名文本残留记录（bd necv；d66s 增列）。
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct RenameLiteralHit {
     /// 相对 root 路径。
     pub file: String,
     /// 1-based 行号（改名后坐标系——扫描发生在 edits 落盘之后）。
     pub line: u32,
+    /// 1-based 列号（行内首个命中字节，bd d66s：文件:行:列 清单形态）。
+    pub col: u32,
     /// 命中行原文（行尾空白裁剪，同 SearchHit 习惯）。
     pub text: String,
 }
 
 /// string_literal_hits 上限（契约：50 条截断并标 truncated）。
 pub const STRING_LITERAL_SCAN_LIMIT: usize = 50;
+
+/// rename 残留文本扫描默认墙钟预算（bd d66s 大仓保护）：超时即置
+/// string_literal_truncated 返回（spawn_blocking 线程只读扫描，后台自然收尾
+/// 无害）。`residual_scan_timeout_ms` 可覆盖。
+pub const RENAME_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// rename 对账 missed 记录：refs 列出但 rename edit 未覆盖的引用位置。
 #[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -6789,6 +6927,10 @@ pub enum Degraded {
     Partial,
     /// 语义层未就绪，空结果不可信（hover/def/find-symbol 超时路径）。
     SemanticPending,
+    /// bd d66s：语义层已证就绪但返回零引用——语义引用图不含孤儿文件（rust 未
+    /// mod 声明等，RA 只做语法层分析），零引用 ≠ 文本零出现；自救动作是
+    /// `search` 文本层复核，非 warm（warmup 标记不成立，attach_degraded 不插）。
+    SemanticOnly,
 }
 
 impl Degraded {
@@ -6796,6 +6938,7 @@ impl Degraded {
         match self {
             Self::Partial => "partial",
             Self::SemanticPending => "semantic-pending",
+            Self::SemanticOnly => "semantic-only",
         }
     }
 }
@@ -6818,15 +6961,25 @@ fn warmup_marker_json() -> serde_json::Value {
 /// 冷启动窗口的空结果标记，按会话状态判定）。
 pub fn attach_degraded(value: &mut serde_json::Value, degraded: Degraded) {
     let d = serde_json::Value::String(degraded.as_str().to_string());
-    let warmup = warmup_marker_json();
+    // bd d66s：semantic-only 只在语义已证就绪时出现——warmup 标记（stage:
+    // indexing / retry_after_warm）不成立（自救动作是 search 非 warm），不插。
+    let warmup = match degraded {
+        Degraded::Partial | Degraded::SemanticPending => Some(warmup_marker_json()),
+        Degraded::SemanticOnly => None,
+    };
     if value.is_object() {
         if let Some(obj) = value.as_object_mut() {
             obj.insert("degraded".to_string(), d);
-            obj.insert("warmup".to_string(), warmup);
+            if let Some(w) = warmup {
+                obj.insert("warmup".to_string(), w);
+            }
         }
     } else {
         let items = std::mem::take(value);
-        *value = serde_json::json!({ "items": items, "degraded": d, "warmup": warmup });
+        *value = match warmup {
+            Some(w) => serde_json::json!({ "items": items, "degraded": d, "warmup": w }),
+            None => serde_json::json!({ "items": items, "degraded": d }),
+        };
     }
 }
 
@@ -6995,11 +7148,23 @@ fn known_semantic_platform_limitation(lang: Option<&str>) -> Option<&'static str
 /// -32602 语义改判（critic3-F4，纯函数供单测锚定）：RA 类型分析
 /// 未就绪时 rename 对**语法层合法的位置**抛 `rpc -32602: No references found
 /// at position` —— 用户按错误信息排查位置（实际位置正确），白耗排查时间。
-/// documentSymbol 覆盖该位置 = 位置合法 → 改判 `NotReady`（wire=LS_NOT_READY，
-/// retryable，带 wait-ready 指引）；其余一律保留原错误（真·位置无符号 /
-/// 语法层探测失败或空 / 非 -32602，均无从证明是未就绪）。
+/// documentSymbol 覆盖该位置 = 位置合法，但盲测 bd serena-rust-avz9 实锤该
+/// 信号不足以判「未就绪」：孤儿文件（不在 mod 树）的语法层同样覆盖，位置却
+/// 永不可 resolve —— 一律改判 retryable LS_NOT_READY 是空转陷阱（wait-ready
+/// ready in 0s 后重试仍拒）。故以 `semantic_ready`（任一语义工具曾非空成功，
+/// [`Supervisor::semantic_ok`] 记账）二次分判：
+/// - 未证就绪 → `NotReady`（wire=LS_NOT_READY，retryable，带 wait-ready 指引），
+///   critic3-F4 原场景行为不变；
+/// - 已证就绪仍 -32602 → 位置不可 resolve（孤儿文件/非符号词），重试永不
+///   收敛 → 确定性 `BadArgs`（wire=BAD_ARGS，retryable=false，UNRESOLVED_POSITION
+///   语义），文案不再诱导重试。
+///
+/// 已证就绪后 LS 又重启回冷的窄窗口会误判 BadArgs——可接受（重启窗口远窄于
+/// 孤儿文件常态）。其余一律保留原错误（真·位置无符号 / 语法层探测失败或空 /
+/// 非 -32602，均无从证明是未就绪）。
 fn rename_rpc_reclassify(
     overview: Option<&[SymbolHit]>,
+    semantic_ready: bool,
     pos: Position,
     err: CoreError,
     file: &str,
@@ -7011,6 +7176,18 @@ fn rename_rpc_reclassify(
         && let Some(hits) = overview
         && position_in_hits(hits, pos.line, pos.character)
     {
+        if semantic_ready {
+            return ToolError::BadArgs {
+                detail: format!(
+                    "rename position does not resolve to a symbol (unresolved position; \
+                     rpc -32602: {message}); documentSymbol reports a symbol at this position \
+                     but the type layer has no references here — semantic analysis is already \
+                     warmed, so this position will never resolve; verify the target with \
+                     `refs {file} <line> <col>` / `find-symbol`, and for text in \
+                     orphan/non-module files use line-level edit tools"
+                ),
+            };
+        }
         return ToolError::Core(CoreError::NotReady {
             cause: format!(
                 "rename rejected at a position that documentSymbol reports as inside a symbol \
@@ -7034,7 +7211,8 @@ impl Supervisor {
         err: CoreError,
     ) -> ToolError {
         let hits = self.tool_overview(root, file, Some(lang)).await.ok();
-        rename_rpc_reclassify(hits.as_deref(), pos, err, file)
+        let semantic_ready = self.semantic_ok(root);
+        rename_rpc_reclassify(hits.as_deref(), semantic_ready, pos, err, file)
     }
 }
 
@@ -8678,8 +8856,10 @@ impl Supervisor {
             }
             "replace-body" => {
                 let (file, symbol, new_body) = required_replace_args(args)?;
+                // GitHub Be90nia/serena-cli#1：--line/--col（CLI 已 -1 → 0-based）消歧坐标。
+                let pos_hint = optional_pos_hint(args)?;
                 let note = self
-                    .tool_replace_body(root, &file, &symbol, &new_body, lang)
+                    .tool_replace_body(root, &file, &symbol, &new_body, lang, pos_hint)
                     .await?;
                 let diag = self.post_diag_for_write(root, &file, lang).await;
                 let mut value = serde_json::json!({
@@ -8694,9 +8874,28 @@ impl Supervisor {
             }
             "rename-symbol" => {
                 let (file, line, col, new_name) = required_rename_args(args)?;
+                // bd d66s：残留文本扫描预算可覆盖（大仓保护；非法/缺省 → 默认
+                // 50 条 / 10s；limit 0 = 禁扫）。
+                let scan_limit = args
+                    .get("residual_scan_limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize);
+                let scan_timeout = args
+                    .get("residual_scan_timeout_ms")
+                    .and_then(|v| v.as_u64())
+                    .map(std::time::Duration::from_millis);
                 serde_json::to_value(
-                    self.tool_rename_symbol(root, &file, line, col, &new_name, lang)
-                        .await?,
+                    self.tool_rename_symbol(
+                        root,
+                        &file,
+                        line,
+                        col,
+                        &new_name,
+                        lang,
+                        scan_limit,
+                        scan_timeout,
+                    )
+                    .await?,
                 )
                 .map_err(|e| ToolError::Serialize(e.into()))
             }
@@ -8832,8 +9031,9 @@ impl Supervisor {
                     Vec::new()
                 };
                 attach_warning(&mut value, &ws);
-                // bd serena-rust-vzrx.7：语义未就绪的空结果 → degraded/warmup 双字段
-                // （与监督工具链协议统一）；语义已证的真空不标。
+                // bd serena-rust-vzrx.7 + d66s：空结果必标 degraded——语义未就绪
+                // → semantic-pending（warmup 双字段）；语义已证 → semantic-only
+                // （孤儿文件不在语义引用图，零引用 ≠ 文本零出现，建议 search 复核）。
                 if let Some(d) = self.referencing_degraded(root, empty) {
                     attach_degraded(&mut value, d);
                 }
@@ -8894,8 +9094,9 @@ impl Supervisor {
                     ws.push(note);
                 }
                 attach_warning(&mut value, &ws);
-                // bd serena-rust-vzrx.7：语义未就绪的空结果 → degraded/warmup 双字段
-                // （与监督工具链协议统一）；语义已证的真空不标。
+                // bd serena-rust-vzrx.7 + d66s：空结果必标 degraded——语义未就绪
+                // → semantic-pending（warmup 双字段）；语义已证 → semantic-only
+                // （孤儿文件不在语义引用图，零引用 ≠ 文本零出现，建议 search 复核）。
                 if let Some(d) = self.referencing_degraded(root, empty) {
                     attach_degraded(&mut value, d);
                 }
@@ -8925,7 +9126,15 @@ impl Supervisor {
                     })?
                     .to_owned();
                 let note = self
-                    .tool_edit_replace_text(root, &file, &symbol, &old_text, &new_text, lang)
+                    .tool_edit_replace_text(
+                        root,
+                        &file,
+                        &symbol,
+                        &old_text,
+                        &new_text,
+                        lang,
+                        optional_pos_hint(args)?,
+                    )
                     .await?;
                 let diag = self.post_diag_for_write(root, &file, lang).await;
                 let mut value = serde_json::json!({
@@ -8945,7 +9154,15 @@ impl Supervisor {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
                 let ((end_line, end_col), note) = self
-                    .tool_edit_insert_after_symbol(root, &file, &symbol, &text, auto_indent, lang)
+                    .tool_edit_insert_after_symbol(
+                        root,
+                        &file,
+                        &symbol,
+                        &text,
+                        auto_indent,
+                        lang,
+                        optional_pos_hint(args)?,
+                    )
                     .await?;
                 let diag = self.post_diag_for_write(root, &file, lang).await;
                 let mut value = serde_json::json!({
@@ -8964,7 +9181,15 @@ impl Supervisor {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
                 let ((end_line, end_col), note) = self
-                    .tool_edit_insert_before_symbol(root, &file, &symbol, &text, auto_indent, lang)
+                    .tool_edit_insert_before_symbol(
+                        root,
+                        &file,
+                        &symbol,
+                        &text,
+                        auto_indent,
+                        lang,
+                        optional_pos_hint(args)?,
+                    )
                     .await?;
                 let diag = self.post_diag_for_write(root, &file, lang).await;
                 let mut value = serde_json::json!({
@@ -8997,7 +9222,15 @@ impl Supervisor {
                         detail: "missing 'end_line'".into(),
                     })? as u32;
                 let note = self
-                    .tool_edit_delete_text(root, &file, &symbol, start_line, end_line, lang)
+                    .tool_edit_delete_text(
+                        root,
+                        &file,
+                        &symbol,
+                        start_line,
+                        end_line,
+                        lang,
+                        optional_pos_hint(args)?,
+                    )
                     .await?;
                 let diag = self.post_diag_for_write(root, &file, lang).await;
                 let mut value = serde_json::json!({
@@ -11149,8 +11382,9 @@ mod symbol_cache_tests {
         assert_eq!(hits[0].name, "inside");
     }
 
-    /// bd serena-rust-e0hi/8vo9：引用类空结果降级判定——semantic_ok 未证就绪前
-    /// 警示（类型分析窗口 refs 静默返空不可信），证就绪后空即真值不警示。
+    /// bd serena-rust-e0hi/8vo9 + d66s：引用类空结果警示——semantic_ok 未证就绪
+    /// 前，未就绪警示（类型分析窗口 refs 静默返空不可信）；证就绪后空即真值，
+    /// 但附 search 文本层复核建议（孤儿文件不在语义引用图，零引用 ≠ 文本零出现）。
     #[tokio::test]
     async fn referencing_empty_warnings_gate_on_semantic_flag() {
         let sup = Supervisor::direct().await.unwrap();
@@ -11170,14 +11404,18 @@ mod symbol_cache_tests {
             vec![semantic_not_ready_message()]
         );
 
-        // 任一语义工具非空成功 → 空即真值（真·无 caller），不警示。
+        // 任一语义工具非空成功 → 空即真值，但 bd d66s：孤儿文件漏报兜底——
+        // 语义零引用 ≠ 文本零出现，附 search 复核建议。
         sup.mark_semantic_ready(root);
-        assert!(sup.referencing_empty_warnings(root).is_empty());
+        let ws = sup.referencing_empty_warnings(root);
+        assert_eq!(ws.len(), 1, "{ws:?}");
+        assert!(ws[0].contains("zero semantic references"), "{ws:?}");
+        assert!(ws[0].contains("`search"), "指向 search 复核: {ws:?}");
     }
 
-    /// bd serena-rust-vzrx.7：引用类降级标记判定——空结果 × 语义未证就绪 →
-    /// SemanticPending（attach_degraded 的输入）；语义已证的空 = 真空不标；
-    /// 非空结果永不标。
+    /// bd serena-rust-vzrx.7 + d66s：引用类降级标记判定——空结果必标：语义未证
+    /// 就绪 → SemanticPending（attach_degraded 的输入）；语义已证就绪 →
+    /// SemanticOnly（孤儿文件不在语义引用图，建议 search 复核）；非空结果永不标。
     #[tokio::test]
     async fn referencing_degraded_gate_on_semantic_flag() {
         let sup = Supervisor::direct().await.unwrap();
@@ -11191,9 +11429,13 @@ mod symbol_cache_tests {
             Some(Degraded::SemanticPending)
         );
 
-        // 首个语义非空成功 → 空即真值，不标（真空 ≠ 未就绪）。
+        // 首个语义非空成功 → 空即真值，但 bd d66s：语义引用图不含孤儿文件——
+        // 零引用 ≠ 文本零出现，标 SemanticOnly（单字段，无 warmup）。
         sup.mark_semantic_ready(root);
-        assert_eq!(sup.referencing_degraded(root, true), None);
+        assert_eq!(
+            sup.referencing_degraded(root, true),
+            Some(Degraded::SemanticOnly)
+        );
 
         // 非空结果永不标（无论语义记账状态）。
         assert_eq!(sup.referencing_degraded(root, false), None);
@@ -12895,6 +13137,13 @@ mod timeout_resolution_tests {
         attach_degraded(&mut v, Degraded::Partial);
         assert_eq!(v["items"], serde_json::Value::Null);
         assert_eq!(v["degraded"], json!("partial"));
+
+        // bd d66s：semantic-only（语义已证就绪的空）只带 degraded 单字段——
+        // warmup 标记不成立（自救动作是 search 非 warm）。
+        let mut v = json!({"items": [], "raw_count": 0});
+        attach_degraded(&mut v, Degraded::SemanticOnly);
+        assert_eq!(v["degraded"], json!("semantic-only"));
+        assert!(v.get("warmup").is_none(), "semantic-only 不插 warmup: {v}");
     }
 
     #[test]
@@ -13829,10 +14078,11 @@ mod rename_semantic_reclassify_tests {
 
     #[test]
     fn rename_rpc_32602_inside_syntax_symbol_reclassifies_not_ready() {
-        // 位置在 documentSymbol 覆盖内 = 位置合法 → 改判 NotReady（wire
-        // LS_NOT_READY），cause 带 wait-ready 指引。
+        // 位置在 documentSymbol 覆盖内 + 语义层未证就绪 → 改判 NotReady（wire
+        // LS_NOT_READY，retryable），cause 带 wait-ready 指引。回归保护：
+        // critic3-F4 原场景（类型分析 30-60s 窗口）行为不变。
         let hits = vec![hit(4, 7, 6, 20)];
-        let err = rename_rpc_reclassify(Some(&hits), pos(5, 8), rpc_32602(), "lib.rs");
+        let err = rename_rpc_reclassify(Some(&hits), false, pos(5, 8), rpc_32602(), "lib.rs");
         let ToolError::Core(CoreError::NotReady { cause }) = err else {
             panic!("expect NotReady reclassification, got {err:?}");
         };
@@ -13841,11 +14091,32 @@ mod rename_semantic_reclassify_tests {
         assert!(cause.contains("-32602"), "保留原始信息: {cause}");
     }
 
+    /// bd serena-rust-avz9：语义层已证就绪仍 -32602 = 位置不可 resolve（孤儿
+    /// 文件实锤：wait-ready ready in 0s 后重试仍拒）→ 确定性 BadArgs（wire
+    /// BAD_ARGS，retryable=false），文案禁诱导重试/wait-ready 空转。
+    #[test]
+    fn rename_rpc_32602_after_semantic_ready_is_non_retryable_unresolved_position() {
+        let hits = vec![hit(4, 7, 6, 20)];
+        let err = rename_rpc_reclassify(Some(&hits), true, pos(5, 8), rpc_32602(), "lib.rs");
+        let ToolError::BadArgs { detail } = err else {
+            panic!("expect BadArgs (unresolved position), got {err:?}");
+        };
+        assert!(detail.contains("unresolved position"), "语义锚: {detail}");
+        assert!(detail.contains("-32602"), "保留原始信息: {detail}");
+        assert!(detail.contains("lib.rs"), "带文件: {detail}");
+        assert!(!detail.contains("retry"), "禁诱导重试: {detail}");
+        assert!(
+            !detail.contains("wait-ready"),
+            "禁指路 wait-ready 空转: {detail}"
+        );
+        assert!(!detail.contains("not ready"), "禁归因未就绪: {detail}");
+    }
+
     #[test]
     fn rename_rpc_32602_outside_syntax_symbols_keeps_original() {
         // 语法层也无符号 = 真·位置无符号 → 原错误语义保留。
         let hits = vec![hit(4, 7, 6, 20)];
-        let err = rename_rpc_reclassify(Some(&hits), pos(50, 0), rpc_32602(), "lib.rs");
+        let err = rename_rpc_reclassify(Some(&hits), false, pos(50, 0), rpc_32602(), "lib.rs");
         match err {
             ToolError::Core(CoreError::Rpc { code: -32602, .. }) => {}
             other => panic!("original Rpc must be preserved, got {other:?}"),
@@ -13856,7 +14127,8 @@ mod rename_semantic_reclassify_tests {
     fn rename_rpc_32602_overview_probe_failed_keeps_original() {
         // 语法层探测失败/空 = 无法证明位置合法 → 保守保留原错误。
         for overview in [None, Some(Vec::<SymbolHit>::new())] {
-            let err = rename_rpc_reclassify(overview.as_deref(), pos(5, 8), rpc_32602(), "lib.rs");
+            let err =
+                rename_rpc_reclassify(overview.as_deref(), false, pos(5, 8), rpc_32602(), "lib.rs");
             assert!(
                 matches!(err, ToolError::Core(CoreError::Rpc { code: -32602, .. })),
                 "overview={:?} must keep original, got {err:?}",
@@ -13871,6 +14143,7 @@ mod rename_semantic_reclassify_tests {
         let hits = vec![hit(4, 7, 6, 20)];
         let err = rename_rpc_reclassify(
             Some(&hits),
+            false,
             pos(5, 8),
             CoreError::Rpc {
                 code: -32801,
@@ -14744,10 +15017,11 @@ mod silent_failure_tests {
             }],
             warning: Some("partial rename: 11 of 12 reference location(s) not covered".into()),
             // bd necv：partial 与 string_literal_hits 并存（契约验收 b：bash 半改
-            // 场景两类信号同现，互不吞并）。
+            // 场景两类信号同现，互不吞并）；bd d66s：命中带 1-based 列号。
             string_literal_hits: vec![RenameLiteralHit {
                 file: "docs/usage.md".into(),
                 line: 3,
+                col: 7,
                 text: "echo \"old helper\"".into(),
             }],
             string_literal_truncated: true,
@@ -14759,6 +15033,8 @@ mod silent_failure_tests {
         assert!(s.contains("partial rename"), "{s}");
         assert!(s.contains("\"string_literal_hits\""), "{s}");
         assert!(s.contains("\"string_literal_truncated\":true"), "{s}");
+        // bd d66s：文件:行:列 三元组齐出。
+        assert!(s.contains("\"col\":7"), "{s}");
     }
 
     // ---- bd necv：string_literal_hits 词边界扫描纯函数 ----
@@ -14780,6 +15056,8 @@ mod silent_failure_tests {
         // 本来就要覆盖 docstring）；old_fnx / a_old_fn 前后连词字符不命中。
         assert_eq!(lines, vec![1, 2, 5], "{hits:?}");
         assert!(!truncated);
+        // bd d66s：命中带 1-based 列号（代码行行首命中 → col 1）。
+        assert_eq!(hits[0].col, 1, "{:?}", hits[0]);
 
         // 截断：候选 > LIMIT → 恰 LIMIT 条 + truncated（rename 4.6 传 LIMIT，
         // scan 的 truncated 信号 = 第 51 个候选被丢弃；恰 LIMIT 条不误标）。
@@ -14808,6 +15086,52 @@ mod silent_failure_tests {
         assert!(literal_scan_regex("old_fn").is_some());
         // 空名 → None（`\b\b` 退化为单 `\b` 会命中一切词边界，必须拒扫）。
         assert!(literal_scan_regex("").is_none());
+    }
+
+    /// bd d66s：孤儿文件残留抓取（文件:行:列 形态）——a.rs 语义 rename 后旧名
+    /// 零残留；孤儿 b.rs（无 mod 声明，语义层不可见、rename 不触及）代码引用
+    /// 旧名 → 唯一命中且三元组齐出。语义零引用 ≠ 文本零出现的文本层兜底实证。
+    #[test]
+    fn rename_residual_scan_reports_orphan_code_hit_file_line_col() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        // 语义 rename 落盘后的 a.rs：旧名已消失。
+        std::fs::write(
+            root.join("a.rs"),
+            "pub fn new_name() {}\npub fn caller() { new_name(); }\n",
+        )
+        .unwrap();
+        // 孤儿 b.rs：不在 mod 树内——RA 只做语法层分析，rename/refs 均不触及。
+        std::fs::write(
+            root.join("b.rs"),
+            "// orphan file, not declared via mod\npub fn legacy() { old_name(); }\n",
+        )
+        .unwrap();
+        let re = literal_scan_regex("old_name").expect("word-boundary regex builds");
+        let (hits, truncated, _) =
+            Supervisor::search_sync_scan(&root, &re, None, &[], STRING_LITERAL_SCAN_LIMIT, false);
+        assert!(!truncated);
+        assert_eq!(
+            hits.len(),
+            1,
+            "a.rs 零残留，孤儿 b.rs 代码引用唯一命中: {hits:?}"
+        );
+        // p(0)u(1)b(2) (3)f(4)n(5) (6)l(7)...{=16,space=17,o=18 → 1-based col 19。
+        assert_eq!(hits[0].file, "b.rs");
+        assert_eq!(hits[0].line, 2);
+        assert_eq!(hits[0].col, 19);
+        // wire 形态：RenameLiteralHit 文件:行:列 三元组 + 行原文。
+        let mapped = RenameLiteralHit {
+            file: hits[0].file.clone(),
+            line: hits[0].line,
+            col: hits[0].col,
+            text: hits[0].text.clone(),
+        };
+        let s = serde_json::to_string(&mapped).unwrap();
+        assert!(
+            s.contains("\"file\":\"b.rs\"") && s.contains("\"line\":2") && s.contains("\"col\":19"),
+            "{s}"
+        );
     }
 
     /// 旧名兜底提取（bash-language-server 裸 Range 形态）：词内各列命中同一

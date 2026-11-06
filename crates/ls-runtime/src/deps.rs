@@ -205,18 +205,9 @@ fn sha256_hex(bytes: &[u8]) -> Result<String, String> {
 
     let tmp = sha_tempfile(bytes)?.into_temp_path(); // 关句柄保路径（Windows：certutil 与我方句柄共享冲突 = 0x80070020）
     let path = tmp.to_path_buf();
-    let output = run_sha256_tool(&path).map_err(|e| format!("sha256 tool spawn: {e}"))?;
-    let result = if !output.status.success() {
-        Err(format!(
-            "sha256 tool exit {:?}: stderr={}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
-        ))
-    } else {
-        extract_sha256_hex(&output.stdout)
-    };
+    let output = run_sha256_tool(&path)?;
     drop(tmp); // TempPath drop = 删临时文件
-    result
+    extract_sha256_hex(&output.stdout)
 }
 
 /// SEC-4 单测锚 `sha_tempfile`：随机名 + 属主专用（Unix 0600）+ O_EXCL 的
@@ -230,25 +221,110 @@ fn sha_tempfile(bytes: &[u8]) -> Result<tempfile::NamedTempFile, String> {
     Ok(f)
 }
 
+/// bd serena-rust-4pg9：certutil/shasum/sha256sum 是外部系统工具——并行套件高负载
+/// 下偶发瞬时失败（AV 共享冲突 / spawn 抖动）或长时间不退出，曾是 e2e_sha256_real
+/// 套件唯一不受控依赖（临时目录 pid+计数唯一、sweep 带 age 阈值，均无竞态）。
+/// 调用点统一限时 + 瞬时失败退避重试；「sha256 mismatch」类确定性校验判定在
+/// verify_sha256 比对层，本层重试不可能吞掉真校验失败。
+const SHA_TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const SHA_TOOL_ATTEMPTS: u32 = 3;
+
+/// 带限时与瞬时错误重试的工具调用（spawn 失败 / 非零退出 / 超时均算瞬时）。
+fn run_sha256_tool(path: &std::path::Path) -> Result<std::process::Output, String> {
+    let mut last_err = "sha256 tool: no attempt made".to_string();
+    for attempt in 0..SHA_TOOL_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(50 * 3u64.pow(attempt - 1)));
+        }
+        match run_with_timeout(sha_tool_command(path), SHA_TOOL_TIMEOUT) {
+            Ok(out) if out.status.success() => return Ok(out),
+            Ok(out) => {
+                last_err = format!(
+                    "sha256 tool exit {:?}: stderr={} (attempt {}/{SHA_TOOL_ATTEMPTS})",
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stderr).trim(),
+                    attempt + 1
+                );
+            }
+            Err(e) => {
+                last_err = format!(
+                    "sha256 tool run: {e} (attempt {}/{SHA_TOOL_ATTEMPTS})",
+                    attempt + 1
+                );
+            }
+        }
+    }
+    Err(last_err)
+}
+
 #[cfg(windows)]
-fn run_sha256_tool(path: &std::path::Path) -> std::io::Result<std::process::Output> {
-    std::process::Command::new("certutil")
-        .args(["-hashfile", &path.to_string_lossy(), "SHA256"])
-        .output()
+fn sha_tool_command(path: &std::path::Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("certutil");
+    cmd.args(["-hashfile", &path.to_string_lossy(), "SHA256"]);
+    cmd
 }
 
 #[cfg(target_os = "macos")]
-fn run_sha256_tool(path: &std::path::Path) -> std::io::Result<std::process::Output> {
-    std::process::Command::new("shasum")
-        .args(["-a", "256", &path.to_string_lossy()])
-        .output()
+fn sha_tool_command(path: &std::path::Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("shasum");
+    cmd.args(["-a", "256", &path.to_string_lossy()]);
+    cmd
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn run_sha256_tool(path: &std::path::Path) -> std::io::Result<std::process::Output> {
-    std::process::Command::new("sha256sum")
-        .arg(path.as_os_str())
-        .output()
+fn sha_tool_command(path: &std::path::Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("sha256sum");
+    cmd.arg(path.as_os_str());
+    cmd
+}
+
+/// `Command::output()` 的限时版：spawn 后轮询 `try_wait`，超时 kill 返 TimedOut；
+/// 双读线程收 stdout/stderr 防「子进程写满管道卡住 + 主线程等退出」互等死锁。
+/// kill 只终止本进程——certutil/shasum/sha256sum 均不生孙进程，EOF 即达。
+fn run_with_timeout(
+    mut cmd: std::process::Command,
+    cap: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    fn drain<R: Read>(mut p: R) -> Vec<u8> {
+        let mut v = Vec::new();
+        let _ = p.read_to_end(&mut v);
+        v
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let out_pipe = child.stdout.take().expect("stdout piped");
+    let err_pipe = child.stderr.take().expect("stderr piped");
+    let t_out = std::thread::spawn(move || drain(out_pipe));
+    let t_err = std::thread::spawn(move || drain(err_pipe));
+    let deadline = std::time::Instant::now() + cap;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("sha256 tool did not exit within {cap:?}"),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let stdout = t_out
+        .join()
+        .map_err(|_| std::io::Error::other("stdout reader panicked"))?;
+    let stderr = t_err
+        .join()
+        .map_err(|_| std::io::Error::other("stderr reader panicked"))?;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// 从 stdout 抽取第一个 64 hex 字符行。
@@ -534,5 +610,71 @@ mod tests {
             sha256_hex(b"hello").unwrap(),
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
+    }
+
+    /// bd serena-rust-4pg9：工具卡死必须在 cap 内收敛成 TimedOut（原 .output()
+    /// 无限等——e2e_sha256_real「偶发挂」根因形态），且 kill 后读线程靠 EOF 收敛。
+    #[test]
+    fn run_with_timeout_bounds_a_stuck_tool() {
+        // 直起子进程（不经 cmd/sh 包一层）：kill 直达，无孙进程持管道尾部。
+        let mut cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]); // ~29s，远超 500ms cap
+            c
+        } else {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let cap = std::time::Duration::from_millis(500);
+        let t0 = std::time::Instant::now();
+        let err = run_with_timeout(cmd, cap).expect_err("stuck tool must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "err: {err}");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(10),
+            "必须在 cap 量级收敛，实际 {:?}",
+            t0.elapsed()
+        );
+    }
+
+    /// 正常路径：限时封装等价 `Command::output()`（状态 + 双流齐全）。
+    /// 负载风暴下 Windows 任意进程 spawn 均有瞬时初始化失败（实测 cmd 非零退出
+    /// ~1/60）——测试主题是收集正确性而非 cmd 生成可靠性，重试 3 次隔离环境
+    /// 噪音；断言强度不变（成功 spawn 必须 stdout=ok + status 0）。
+    #[test]
+    fn run_with_timeout_collects_fast_tool_output() {
+        let fresh_cmd = || {
+            let mut c = if cfg!(windows) {
+                std::process::Command::new("cmd")
+            } else {
+                std::process::Command::new("sh")
+            };
+            if cfg!(windows) {
+                c.args(["/c", "echo ok"]);
+            } else {
+                c.args(["-c", "echo ok"]);
+            }
+            c.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            c
+        };
+        let mut last = None;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            match run_with_timeout(fresh_cmd(), std::time::Duration::from_secs(10)) {
+                Ok(out) if out.status.success() => {
+                    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+                    return;
+                }
+                other => last = Some(other),
+            }
+        }
+        panic!("3 次尝试均未成功收集工具输出: {last:?}");
     }
 }

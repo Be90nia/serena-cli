@@ -75,6 +75,7 @@ async fn insert_text_before_symbol_adds_prefix() {
         "// header comment\n",
         true,
         None,
+        None,
     )
     .await
     .expect("insert before");
@@ -101,9 +102,17 @@ async fn insert_text_after_symbol_adds_suffix() {
         .await
         .expect("overview");
 
-    sup.tool_edit_insert_after_symbol(&root, "demo.cpp", "keep_me", " // tail comment", true, None)
-        .await
-        .expect("insert after");
+    sup.tool_edit_insert_after_symbol(
+        &root,
+        "demo.cpp",
+        "keep_me",
+        " // tail comment",
+        true,
+        None,
+        None,
+    )
+    .await
+    .expect("insert after");
 
     let content = std::fs::read_to_string(&file).unwrap();
     assert!(
@@ -134,6 +143,7 @@ async fn replace_text_in_symbol_swaps_substring() {
         "return old_value",
         "return old_value + 100",
         None,
+        None,
     )
     .await
     .expect("replace");
@@ -161,7 +171,7 @@ async fn delete_text_in_symbol_removes_range() {
         .expect("overview");
 
     // main 是文件第 3 行（1-based）。删 3..=3。
-    sup.tool_edit_delete_text(&root, "demo.cpp", "main", 3, 3, None)
+    sup.tool_edit_delete_text(&root, "demo.cpp", "main", 3, 3, None, None)
         .await
         .expect("delete");
 
@@ -190,7 +200,7 @@ async fn delete_text_in_symbol_rejects_start_gt_end() {
         .await
         .expect("overview");
     let err = sup
-        .tool_edit_delete_text(&root, "demo.cpp", "main", 5, 3, None)
+        .tool_edit_delete_text(&root, "demo.cpp", "main", 5, 3, None, None)
         .await
         .expect_err("start_line > end_line 应 error");
     assert!(
@@ -213,7 +223,15 @@ async fn edit_tools_reject_unknown_symbol() {
         .await
         .expect("overview");
     let err = sup
-        .tool_edit_replace_text(&root, "demo.cpp", "nonexistent_symbol", "x", "y", None)
+        .tool_edit_replace_text(
+            &root,
+            "demo.cpp",
+            "nonexistent_symbol",
+            "x",
+            "y",
+            None,
+            None,
+        )
         .await
         .expect_err("未知 symbol 应 error");
     assert!(
@@ -242,17 +260,33 @@ async fn concurrent_writes_serialize_in_order() {
     let b2 = std::sync::Arc::clone(&barrier);
     let t1 = tokio::spawn(async move {
         b1.wait();
-        sup2.tool_edit_insert_after_symbol(&root2, "demo.cpp", "old_value", " // t1", true, None)
-            .await
-            .expect("t1 insert");
+        sup2.tool_edit_insert_after_symbol(
+            &root2,
+            "demo.cpp",
+            "old_value",
+            " // t1",
+            true,
+            None,
+            None,
+        )
+        .await
+        .expect("t1 insert");
     });
     let sup3 = std::sync::Arc::clone(&sup);
     let root3 = root.clone();
     let t2 = tokio::spawn(async move {
         b2.wait();
-        sup3.tool_edit_insert_before_symbol(&root3, "demo.cpp", "old_value", "// t2\n", true, None)
-            .await
-            .expect("t2 insert");
+        sup3.tool_edit_insert_before_symbol(
+            &root3,
+            "demo.cpp",
+            "old_value",
+            "// t2\n",
+            true,
+            None,
+            None,
+        )
+        .await
+        .expect("t2 insert");
     });
     t1.await.unwrap();
     t2.await.unwrap();
@@ -282,6 +316,7 @@ async fn write_then_read_consistency() {
         "main",
         "return old_value",
         "return old_value * 2",
+        None,
         None,
     )
     .await

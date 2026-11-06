@@ -68,7 +68,7 @@
 | 源 | 角色 |
 |---|---|
 | `docs/api/contract.md` | 公开契约入口（**对外引用起点**） |
-| `ARCHITECTURE.md §6.3` | wire 错误码权威（9 个 error.code 枚举 + retryable + CLI exit 表） |
+| `ARCHITECTURE.md §6.3` | wire 错误码权威（12 个 error.code 枚举 + retryable + CLI exit 表） |
 | `docs/rpc-catalog.json` | 工具目录（input/output schema，与 `crates/supervisor/src/catalog.rs` 内嵌 json! 同步——catalog 双源） |
 
 ### 2.2 对外契约稳定性

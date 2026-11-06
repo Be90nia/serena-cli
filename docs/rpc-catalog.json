@@ -125,15 +125,15 @@
           "required": true,
           "type": "string"
         },
+        "expected_version": {
+          "description": "bd serena-rust-1282: optional content_version guard (new file = 0); mismatch rejects with STALE_READ. Scope = daemon lifetime",
+          "required": false,
+          "type": "number"
+        },
         "file": {
           "description": "target path relative to project root; must NOT exist",
           "required": true,
           "type": "string"
-        },
-        "expected_version": {
-          "type": "number",
-          "required": false,
-          "description": "bd serena-rust-1282: optional content_version guard (new file = 0); mismatch rejects with STALE_READ. Scope = daemon lifetime"
         }
       }
     },
@@ -186,6 +186,11 @@
           "required": false,
           "type": "string"
         },
+        "expected_version": {
+          "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime",
+          "required": false,
+          "type": "number"
+        },
         "file": {
           "required": true,
           "type": "string"
@@ -194,24 +199,34 @@
           "description": "1-based inclusive",
           "required": true,
           "type": "number"
-        },
-        "expected_version": {
-          "type": "number",
-          "required": false,
-          "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime"
         }
       }
     },
     "delete-text-in-symbol": {
       "args": {
+        "col": {
+          "description": "GitHub issue #1: disambiguator (with line; 0-based) — see line",
+          "required": false,
+          "type": "number"
+        },
         "end_line": {
           "description": "1-based inclusive",
           "required": true,
           "type": "number"
         },
+        "expected_version": {
+          "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime",
+          "required": false,
+          "type": "number"
+        },
         "file": {
           "required": true,
           "type": "string"
+        },
+        "line": {
+          "description": "GitHub issue #1: disambiguator (with col; 0-based, CLI --line is 1-based) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given",
+          "required": false,
+          "type": "number"
         },
         "start_line": {
           "description": "1-based inclusive",
@@ -221,11 +236,6 @@
         "symbol": {
           "required": true,
           "type": "string"
-        },
-        "expected_version": {
-          "type": "number",
-          "required": false,
-          "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime"
         }
       }
     },
@@ -284,9 +294,9 @@
       "args": {
         "description": "B: body + callers + doc + tests in one call",
         "file": {
+          "description": "bd serena-rust-vqdg: omit for direct --symbol lookup (heuristic chain: cache exact name -> prefix -> workspace/symbol; ambiguity -> warning names the chosen file)",
           "required": false,
-          "type": "string",
-          "description": "bd serena-rust-vqdg: omit for direct --symbol lookup (heuristic chain: cache exact name -> prefix -> workspace/symbol; ambiguity -> warning names the chosen file)"
+          "type": "string"
         },
         "symbol": {
           "required": true,
@@ -469,55 +479,6 @@
         }
       }
     },
-    "recipe": {
-      "args": {
-        "name": {
-          "description": "recipe: fix-bug|add-feature|rename|add-test|refactor-extract|refactor-rename|review-diff|explore",
-          "required": true,
-          "type": "string"
-        },
-        "pos": {
-          "description": "positional args; fix-bug/rename/refactor-extract = [file, sym], add-feature = [name], add-test/refactor-rename = [sym], explore = [file] (file, not a directory), review-diff = [txn-id]",
-          "required": false,
-          "type": "array"
-        },
-        "new_body": {
-          "description": "fix-bug: replacement function body (absent = analyze-only chain)",
-          "required": false,
-          "type": "string"
-        },
-        "to": {
-          "description": "rename / refactor-rename: new name",
-          "required": false,
-          "type": "string"
-        },
-        "as": {
-          "description": "refactor-extract: new fn name",
-          "required": false,
-          "type": "string"
-        },
-        "target": {
-          "description": "add-feature: stub target file (.rs)",
-          "required": false,
-          "type": "string"
-        },
-        "tests_file": {
-          "description": "add-feature: test file path (with tests)",
-          "required": false,
-          "type": "string"
-        },
-        "tests": {
-          "description": "add-feature: test code (with tests_file)",
-          "required": false,
-          "type": "string"
-        },
-        "run": {
-          "description": "add-test: run test backend after writing template",
-          "required": false,
-          "type": "bool"
-        }
-      }
-    },
     "folding-range": {
       "args": {
         "file": {
@@ -620,6 +581,11 @@
           "required": false,
           "type": "string"
         },
+        "expected_version": {
+          "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime",
+          "required": false,
+          "type": "number"
+        },
         "file": {
           "required": true,
           "type": "string"
@@ -628,11 +594,6 @@
           "description": "1-based",
           "required": true,
           "type": "number"
-        },
-        "expected_version": {
-          "type": "number",
-          "required": false,
-          "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime"
         }
       }
     },
@@ -644,6 +605,16 @@
           "required": false,
           "type": "bool"
         },
+        "col": {
+          "description": "GitHub issue #1: disambiguator (with line; 0-based) — see line",
+          "required": false,
+          "type": "number"
+        },
+        "expected_version": {
+          "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime",
+          "required": false,
+          "type": "number"
+        },
         "file": {
           "required": true,
           "type": "string"
@@ -654,6 +625,11 @@
           "required": false,
           "type": "bool"
         },
+        "line": {
+          "description": "GitHub issue #1: disambiguator (with col; 0-based, CLI --line is 1-based) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given",
+          "required": false,
+          "type": "number"
+        },
         "symbol": {
           "required": true,
           "type": "string"
@@ -661,11 +637,6 @@
         "text": {
           "required": true,
           "type": "string"
-        },
-        "expected_version": {
-          "type": "number",
-          "required": false,
-          "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime"
         }
       }
     },
@@ -677,6 +648,16 @@
           "required": false,
           "type": "bool"
         },
+        "col": {
+          "description": "GitHub issue #1: disambiguator (with line; 0-based) — see line",
+          "required": false,
+          "type": "number"
+        },
+        "expected_version": {
+          "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime",
+          "required": false,
+          "type": "number"
+        },
         "file": {
           "required": true,
           "type": "string"
@@ -687,6 +668,11 @@
           "required": false,
           "type": "bool"
         },
+        "line": {
+          "description": "GitHub issue #1: disambiguator (with col; 0-based, CLI --line is 1-based) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given",
+          "required": false,
+          "type": "number"
+        },
         "symbol": {
           "required": true,
           "type": "string"
@@ -694,11 +680,6 @@
         "text": {
           "required": true,
           "type": "string"
-        },
-        "expected_version": {
-          "type": "number",
-          "required": false,
-          "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime"
         }
       }
     },
@@ -760,11 +741,6 @@
           "required": false,
           "type": "number"
         },
-        "_warmup_ms": {
-          "description": "batch2-A: semantic warmup budget override (private)",
-          "required": false,
-          "type": "number"
-        },
         "_max_tokens": {
           "description": "soft budget on list output (private)",
           "required": false,
@@ -772,6 +748,11 @@
         },
         "_timeout_ms": {
           "description": "per-call override (private)",
+          "required": false,
+          "type": "number"
+        },
+        "_warmup_ms": {
+          "description": "batch2-A: semantic warmup budget override (private)",
           "required": false,
           "type": "number"
         },
@@ -814,6 +795,55 @@
           "description": "1-based inclusive",
           "required": false,
           "type": "number"
+        }
+      }
+    },
+    "recipe": {
+      "args": {
+        "as": {
+          "description": "refactor-extract: new fn name",
+          "required": false,
+          "type": "string"
+        },
+        "name": {
+          "description": "recipe: fix-bug|add-feature|rename|add-test|refactor-extract|refactor-rename|review-diff|explore",
+          "required": true,
+          "type": "string"
+        },
+        "new_body": {
+          "description": "fix-bug: replacement function body (absent = analyze-only chain)",
+          "required": false,
+          "type": "string"
+        },
+        "pos": {
+          "description": "positional args; fix-bug/rename/refactor-extract = [file, sym], add-feature = [name], add-test/refactor-rename = [sym], explore = [file] (file, not a directory), review-diff = [txn-id]",
+          "required": false,
+          "type": "array"
+        },
+        "run": {
+          "description": "add-test: run test backend after writing template",
+          "required": false,
+          "type": "boolean"
+        },
+        "target": {
+          "description": "add-feature: stub target file (.rs)",
+          "required": false,
+          "type": "string"
+        },
+        "tests": {
+          "description": "add-feature: test code (with tests_file)",
+          "required": false,
+          "type": "string"
+        },
+        "tests_file": {
+          "description": "add-feature: test file path (with tests)",
+          "required": false,
+          "type": "string"
+        },
+        "to": {
+          "description": "rename / refactor-rename: new name",
+          "required": false,
+          "type": "string"
         }
       }
     },
@@ -868,14 +898,41 @@
           "description": "non-empty, no whitespace",
           "required": true,
           "type": "string"
+        },
+        "residual_scan_limit": {
+          "default": 50,
+          "description": "bd d66s: post-rename word-boundary residual text scan hit cap (string_literal_hits; orphan-file code refs included); 0 = skip scan; overflow → string_literal_truncated:true",
+          "required": false,
+          "type": "number"
+        },
+        "residual_scan_timeout_ms": {
+          "default": 10000,
+          "description": "bd d66s: residual scan wall-clock budget; timeout → string_literal_truncated:true (list may be incomplete)",
+          "required": false,
+          "type": "number"
         }
       }
     },
     "replace-body": {
       "args": {
+        "col": {
+          "description": "GitHub issue #1: disambiguator (with line; 0-based) — see line",
+          "required": false,
+          "type": "number"
+        },
+        "expected_version": {
+          "description": "bd serena-rust-1282: optional content_version from a prior read/write response; mismatch rejects with STALE_READ (hint: re-read then re-apply). Scope = daemon lifetime (reset on restart; external edits do not bump); responses carry current content_version",
+          "required": false,
+          "type": "number"
+        },
         "file": {
           "required": true,
           "type": "string"
+        },
+        "line": {
+          "description": "GitHub issue #1: disambiguator (with col; 0-based, CLI --line is 1-based) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given; a unique match is still position-checked",
+          "required": false,
+          "type": "number"
         },
         "new_body": {
           "required": true,
@@ -884,11 +941,6 @@
         "symbol": {
           "required": true,
           "type": "string"
-        },
-        "expected_version": {
-          "type": "number",
-          "required": false,
-          "description": "bd serena-rust-1282: optional content_version from a prior read/write response; mismatch rejects with STALE_READ (hint: re-read then re-apply). Scope = daemon lifetime (reset on restart; external edits do not bump); responses carry current content_version"
         }
       }
     },
@@ -907,6 +959,11 @@
           "required": false,
           "type": "string"
         },
+        "expected_version": {
+          "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime",
+          "required": false,
+          "type": "number"
+        },
         "file": {
           "required": true,
           "type": "string"
@@ -915,16 +972,21 @@
           "description": "1-based inclusive",
           "required": true,
           "type": "number"
-        },
-        "expected_version": {
-          "type": "number",
-          "required": false,
-          "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime"
         }
       }
     },
     "replace-text-in-symbol": {
       "args": {
+        "col": {
+          "description": "GitHub issue #1: disambiguator (with line; 0-based) — see line",
+          "required": false,
+          "type": "number"
+        },
+        "expected_version": {
+          "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime",
+          "required": false,
+          "type": "number"
+        },
         "file": {
           "required": true,
           "type": "string"
@@ -934,6 +996,11 @@
           "description": "bd ou83: run textDocument/formatting on the file after a successful write and apply edits to disk (all write tools accept this)",
           "required": false,
           "type": "bool"
+        },
+        "line": {
+          "description": "GitHub issue #1: disambiguator (with col; 0-based, CLI --line is 1-based) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given",
+          "required": false,
+          "type": "number"
         },
         "new_text": {
           "required": true,
@@ -946,11 +1013,6 @@
         "symbol": {
           "required": true,
           "type": "string"
-        },
-        "expected_version": {
-          "type": "number",
-          "required": false,
-          "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime"
         }
       }
     },
@@ -1001,12 +1063,6 @@
           "required": false,
           "type": "array[string]"
         },
-        "no_ignore": {
-          "default": false,
-          "description": "escape hatch: include .gitignore'd files (.git/ and built-in ignore dirs still excluded)",
-          "required": false,
-          "type": "bool"
-        },
         "format": {
           "default": "full",
           "description": "bd 51ib: brief = 'file:line:col: text' strings; full/json = default response (adds bd rsqq summary header)",
@@ -1015,9 +1071,15 @@
         },
         "max_results": {
           "default": 50,
-          "description": "批1-B: default 50 noise cap; bd z0kg: absent → SERENA_DEFAULT_MAX_ITEMS env when set",
+          "description": "bd z0kg: absent → SERENA_DEFAULT_MAX_ITEMS env when set; 批1-B default 50 防噪",
           "required": false,
           "type": "number"
+        },
+        "no_ignore": {
+          "default": false,
+          "description": "escape hatch: include .gitignore'd files (.git/ and built-in ignore dirs still excluded)",
+          "required": false,
+          "type": "bool"
         },
         "path_glob": {
           "required": false,

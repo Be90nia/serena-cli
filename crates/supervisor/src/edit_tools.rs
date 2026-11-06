@@ -31,6 +31,13 @@ pub enum EditError {
     /// 盘上 hash 与 expected_hash 不符（C3 防线 ①）—— 拒写，需重读文件。
     #[error("write conflict on {path}: {reason}")]
     WriteConflict { path: String, reason: String },
+    /// 裸符号名多候选拒写（GitHub Be90nia/serena-cli#1）：line_edit_err 映射为
+    /// ToolError::AmbiguousSymbol（wire AMBIGUOUS_SYMBOL）。
+    #[error("{detail}")]
+    AmbiguousSymbol {
+        candidates: Vec<crate::SymbolCandidate>,
+        detail: String,
+    },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("core: {0}")]
@@ -39,15 +46,17 @@ pub enum EditError {
 
 pub type EditResult<T> = std::result::Result<T, EditError>;
 
-/// 在 `root/file` 内定位 `symbol_name`（递归 documentSymbol 找第一个 name 匹配）。
-/// 失败 → BadArgs。
-/// 返回 `(range, fallback_note)`：精确层 = find_first 裸等值（现状零变化）；
-/// 失败 → vqdg 回退链（候选名与精确层同键裸 LS 名生成），唯一命中才生效，
-/// note 随响应 warning 透出。
+/// 在 `root/file` 内定位 `symbol_name`。失败 → BadArgs。
+/// 返回 `(range, note)`：精确层 = 多候选守卫（GitHub Be90nia/serena-cli#1：
+/// 全部同名候选收集，>1 拒绝/位置消歧，绝不取首个；唯一命中且同名候选 >1 时
+/// note = 消歧 warning）；精确零命中 → vqdg 回退链（候选名与精确层同键裸 LS
+/// 名生成），唯一命中才生效，note 随响应 warning 透出。
+/// `pos_hint` = LSP 0-based 消歧坐标（wire args line/col，CLI 已 -1）。
 async fn locate_symbol(
     session: &Arc<Session>,
     file: &Path,
     symbol_name: &str,
+    pos_hint: Option<(u32, u32)>,
 ) -> EditResult<(lsp_types::Range, Option<String>)> {
     let uri = path_to_uri_str(file);
     let params = json!({ "textDocument": { "uri": uri } });
@@ -62,48 +71,32 @@ async fn locate_symbol(
         .await?;
     let lang = session.language_id();
     let lang = lang.as_str();
-    match find_first(resp.as_ref(), symbol_name) {
-        Some(range) => Ok((range, None)),
-        None => match symbol_fallback::resolve(
-            &symbol_fallback::collect_entries(resp.as_ref(), lang, false),
-            symbol_name,
-            lang,
-        ) {
-            symbol_fallback::Resolved::Exact { range, .. } => Ok((range, None)),
-            symbol_fallback::Resolved::Fallback { range, note, .. } => Ok((range, Some(note))),
-            symbol_fallback::Resolved::Ambiguous { candidates } => Err(EditError::BadArgs {
-                detail: format!(
-                    "symbol `{symbol_name}` is ambiguous in {}: {}; refine the symbol name",
-                    file.display(),
-                    candidates.join("; ")
-                ),
-            }),
-            symbol_fallback::Resolved::NotFound => Err(EditError::BadArgs {
-                detail: format!("symbol `{symbol_name}` not found"),
-            }),
-        },
-    }
-}
-
-fn find_first(resp: Option<&DocumentSymbolResponse>, name: &str) -> Option<lsp_types::Range> {
-    match resp? {
-        DocumentSymbolResponse::Nested(items) => walk_nested(items, name),
-        DocumentSymbolResponse::Flat(_) => None,
-    }
-}
-
-fn walk_nested(items: &[lsp_types::DocumentSymbol], name: &str) -> Option<lsp_types::Range> {
-    for it in items {
-        if it.name == name {
-            return Some(it.range);
+    match symbol_fallback::resolve_exact_multi(resp.as_ref(), symbol_name, lang, false, pos_hint) {
+        symbol_fallback::ExactResolution::Unique { range, warning } => Ok((range, warning)),
+        symbol_fallback::ExactResolution::Ambiguous { candidates, detail } => {
+            Err(EditError::AmbiguousSymbol { candidates, detail })
         }
-        if let Some(children) = &it.children
-            && let Some(r) = walk_nested(children, name)
-        {
-            return Some(r);
+        symbol_fallback::ExactResolution::NotFound => {
+            match symbol_fallback::resolve(
+                &symbol_fallback::collect_entries(resp.as_ref(), lang, false),
+                symbol_name,
+                lang,
+            ) {
+                symbol_fallback::Resolved::Exact { range, .. } => Ok((range, None)),
+                symbol_fallback::Resolved::Fallback { range, note, .. } => Ok((range, Some(note))),
+                symbol_fallback::Resolved::Ambiguous { candidates } => Err(EditError::BadArgs {
+                    detail: format!(
+                        "symbol `{symbol_name}` is ambiguous in {}: {}; refine the symbol name",
+                        file.display(),
+                        candidates.join("; ")
+                    ),
+                }),
+                symbol_fallback::Resolved::NotFound => Err(EditError::BadArgs {
+                    detail: format!("symbol `{symbol_name}` not found"),
+                }),
+            }
         }
     }
-    None
 }
 
 /// 在 `text` 内 `[range.start, range.end]` 范围内，定位 `needle` 唯一出现处 byte 范围。
@@ -240,6 +233,7 @@ async fn commit_change(
 }
 
 /// `replace_text_in_symbol`：在 symbol 体内找 `old_text` 替换为 `new_text`。
+/// `pos_hint`：同名符号消歧坐标（LSP 0-based；GitHub Be90nia/serena-cli#1）。
 pub async fn replace_text_in_symbol(
     session: &Arc<Session>,
     root: &Path,
@@ -247,10 +241,11 @@ pub async fn replace_text_in_symbol(
     symbol: &str,
     old_text: &str,
     new_text: &str,
+    pos_hint: Option<(u32, u32)>,
 ) -> EditResult<Option<String>> {
     let _gate = write_gate::acquire("replace-text-in-symbol").await?;
     let _guard = session.ensure_open(file).await?;
-    let (range, fallback_note) = locate_symbol(session, file, symbol).await?;
+    let (range, fallback_note) = locate_symbol(session, file, symbol, pos_hint).await?;
     let content = tokio::fs::read_to_string(file).await?;
     let (lo, hi) = locate_in_range(
         file,
@@ -278,10 +273,11 @@ pub async fn insert_text_after_symbol(
     symbol: &str,
     text: &str,
     auto_indent: bool,
+    pos_hint: Option<(u32, u32)>,
 ) -> EditResult<((u32, u32), Option<String>)> {
     let _gate = write_gate::acquire("insert-text-after-symbol").await?;
     let _guard = session.ensure_open(file).await?;
-    let (range, fallback_note) = locate_symbol(session, file, symbol).await?;
+    let (range, fallback_note) = locate_symbol(session, file, symbol, pos_hint).await?;
     let content = tokio::fs::read_to_string(file).await?;
     // bd bt3h：插入点在符号末尾 —— 新内容层级与 host 符号起始行一致。
     let text = if auto_indent {
@@ -310,10 +306,11 @@ pub async fn insert_text_before_symbol(
     symbol: &str,
     text: &str,
     auto_indent: bool,
+    pos_hint: Option<(u32, u32)>,
 ) -> EditResult<((u32, u32), Option<String>)> {
     let _gate = write_gate::acquire("insert-text-before-symbol").await?;
     let _guard = session.ensure_open(file).await?;
-    let (range, fallback_note) = locate_symbol(session, file, symbol).await?;
+    let (range, fallback_note) = locate_symbol(session, file, symbol, pos_hint).await?;
     let content = tokio::fs::read_to_string(file).await?;
     // bd bt3h：插入点在符号起始行前 —— 新内容与 host 符号同层级。
     let text = if auto_indent {
@@ -346,10 +343,11 @@ pub async fn delete_text_in_symbol(
     symbol: &str,
     start_line: u32,
     end_line: u32,
+    pos_hint: Option<(u32, u32)>,
 ) -> EditResult<Option<String>> {
     let _gate = write_gate::acquire("delete-text-in-symbol").await?;
     let _guard = session.ensure_open(file).await?;
-    let (range, fallback_note) = locate_symbol(session, file, symbol).await?;
+    let (range, fallback_note) = locate_symbol(session, file, symbol, pos_hint).await?;
     let content = tokio::fs::read_to_string(file).await?;
     // start_line/end_line 是 1-based；转 0-based 行号。
     let s = (start_line.saturating_sub(1)) as usize;

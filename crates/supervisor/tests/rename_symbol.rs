@@ -75,7 +75,7 @@ async fn rename_foo_to_bar_across_files() {
     }
 
     let report = sup
-        .tool_rename_symbol(&root, "foo.h", 0, 4, "bar", None)
+        .tool_rename_symbol(&root, "foo.h", 0, 4, "bar", None, None, None)
         .await
         .expect("rename");
     assert!(
@@ -120,7 +120,7 @@ async fn empty_new_name_returns_bad_args() {
         .expect("overview");
 
     let err = sup
-        .tool_rename_symbol(&root, "foo.h", 0, 4, "", None)
+        .tool_rename_symbol(&root, "foo.h", 0, 4, "", None, None, None)
         .await
         .expect_err("empty new_name");
     assert!(
@@ -145,7 +145,7 @@ async fn whitespace_new_name_returns_bad_args() {
         .expect("overview");
 
     let err = sup
-        .tool_rename_symbol(&root, "foo.h", 0, 4, "bad name", None)
+        .tool_rename_symbol(&root, "foo.h", 0, 4, "bad name", None, None, None)
         .await
         .expect_err("whitespace new_name");
     assert!(

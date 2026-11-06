@@ -13,7 +13,7 @@
 - 平台：Windows 优先开发与验收（用户环境 win32 x64）；Unix 等价路径（PDEATHSIG）标注但不阻塞。
 - 上游追溯：凡抄译的 quirk/结构必须注释 `↖ mirror: <上游文件>@43ae021 <符号>`；改进处标 `Δ`。
 - 错误处理：`lsp-core`/`ls-runtime`/`supervisor` 用 `thiserror` 具名错误（lsp-core 内禁 anyhow）；`ls-adapters`/`ls-registry` 用 `anyhow`（被编排末端）；`daemon`/`cli` 顶层 anyhow 兜底。权威表 = ARCHITECTURE.md §6.1。
-- wire 契约：工具级失败 = HTTP 200 + `{ok:false, error{code,message,ls,retryable}}`；9 个错误码、CLI exit 0/1/2/3 见 ARCHITECTURE.md §6.3，不得自行新增。
+- wire 契约：工具级失败 = HTTP 200 + `{ok:false, error{code,message,ls,retryable}}`；错误码清单（当前 12 个）与 CLI exit 0/1/2/3/4/5 见 ARCHITECTURE.md §6.3，不得自行新增（新增须走 ADR）。
 - 锁纪律：全项目锁清单以 ARCHITECTURE.md §3.4 为唯一权威表；禁止在该表之外引入任何新的锁且不登记。
 - 分层铁律：`lsp-core` 不 import `ls-adapters`/`ls-registry`；`supervisor` 不 import axum；`daemon` 不含 LSP 语义。
 - 测试纪律：每任务 TDD（先写失败测试）；真 clangd 集成测试在 PATH 无 clangd 时输出 skip 而非 fail；每任务至少一提交。

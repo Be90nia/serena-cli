@@ -37,21 +37,39 @@ pub enum RefError {
 
 pub type RefResult<T> = std::result::Result<T, RefError>;
 
+/// wire JSON 输出统一 1-based（bd serena-rust-avz9）：内部字段保持 LSP 0-based
+/// （与 refs 查询/去重/定义点过滤同坐标系），序列化时 +1 —— 与 `compact` 路径
+/// （`compact_file_line_col`）、ct 信封、edit-context callers 同一家族口径。
+fn ser_line_1based<S: serde::Serializer>(line: &u32, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_u32(line + 1)
+}
+
+/// 同 [`ser_line_1based`]，列号版。
+fn ser_col_1based<S: serde::Serializer>(col: &u32, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_u32(col + 1)
+}
+
 /// `find_referencing_symbols` 的单条结果（按 file + 容器聚类）。
+/// 内部 `line`/`col` 为 LSP 0-based；wire JSON 序列化为 1-based。
 #[derive(Debug, Serialize)]
 pub struct RefSymbolHit {
     pub file: String,
+    #[serde(serialize_with = "ser_line_1based")]
     pub line: u32,
+    #[serde(serialize_with = "ser_col_1based")]
     pub col: u32,
     /// ref 落在哪个外层符号里（类/方法/函数名）。顶层时空字符串。
     pub container_name: String,
 }
 
 /// `find_referencing_code_snippets` 的单条结果。
+/// 内部 `line`/`col` 为 LSP 0-based；wire JSON 序列化为 1-based。
 #[derive(Debug, Serialize)]
 pub struct RefSnippetHit {
     pub file: String,
+    #[serde(serialize_with = "ser_line_1based")]
     pub line: u32,
+    #[serde(serialize_with = "ser_col_1based")]
     pub col: u32,
     /// ref 处单行（trim 末尾换行）。
     pub text: String,
@@ -767,5 +785,33 @@ mod tests {
         let s = raw_lsp_snippet(&wide);
         assert_eq!(s.chars().count(), 200);
         assert!(std::str::from_utf8(s.as_bytes()).is_ok());
+    }
+
+    /// bd serena-rust-avz9：wire JSON 行列 1-based（盲测口径 refs loc 10:16），
+    /// 与 compact 路径 / ct 信封 / edit-context callers 同家族；内部字段保持
+    /// LSP 0-based（查询/去重/定义点过滤坐标系不变）。
+    #[test]
+    fn ref_hit_wire_serialization_is_one_based() {
+        let hit = RefSymbolHit {
+            file: "src/lib.rs".into(),
+            line: 9,
+            col: 15,
+            container_name: "line_total".into(),
+        };
+        let v = serde_json::to_value(&hit).unwrap();
+        assert_eq!(v["line"], 10, "wire 1-based: 0-based 9 → 10");
+        assert_eq!(v["col"], 16, "wire 1-based: 0-based 15 → 16");
+        assert_eq!(v["container_name"], "line_total");
+
+        let snip = RefSnippetHit {
+            file: "src/lib.rs".into(),
+            line: 0,
+            col: 0,
+            text: "let x = 1;".into(),
+            snippet: "let x = 1;".into(),
+        };
+        let v = serde_json::to_value(&snip).unwrap();
+        assert_eq!(v["line"], 1, "0-based 0 → wire 1（禁漏 0 假阴性）");
+        assert_eq!(v["col"], 1);
     }
 }

@@ -42,7 +42,7 @@
   }
   ```
 
-## 4. 错误码枚举（11 个 + HTTP 保留码）
+## 4. 错误码枚举（12 个 + HTTP 保留码）
 
 完整表见 `ARCHITECTURE.md §6.3`：
 
@@ -59,6 +59,7 @@
 | `INTERNAL` | false | 3 |
 | `STALE_READ` | false | 1（bd serena-rust-1282；附 `expected_version`/`current_version`/`changed_since` 三要素 + hint，先重读再重放） |
 | `DAEMON_DRAINING` | false | 3（仅 503 body，ADR-0008；CLI ≤5s 窗口自愈） |
+| `AMBIGUOUS_SYMBOL` | false | 2（GitHub Be90nia/serena-cli#1 / ADR-0013；裸名写寻址多候选拒写，附 `candidates` 结构化清单 + hint；`--line/--col` 消歧后重放） |
 
 HTTP 保留：`404` 未知工具名、`503` daemon 关停中（CLI 自愈 ≤5s 窗口）、`426` 协议版本不匹配（待 `WIRE_PROTOCOL_VERSION` 协商机制落地，bd `serena-rust-1mnf`）。
 

@@ -112,7 +112,7 @@ serena-rust/
 │   │   └── src/
 │   │       ├── lib.rs          # 模块声明
 │   │       ├── http.rs         # POST /tools/{name}、GET /status、POST /shutdown（§6.3 wire 格式）
-│   │       ├── dto.rs          # wire DTO：ToolRequest/ToolResponse + 9 错误码映射（wire_error_from_tool_error）
+│   │       ├── dto.rs          # wire DTO：ToolRequest/ToolResponse + 12 错误码映射（wire_error_from_tool_error）
 │   │       ├── serve.rs        # serve()：lock 父目录 → bind → try_become_daemon → reaper → axum::serve
 │   │       ├── lockfile.rs     # daemon 探测/lazy-spawn 协议（§2 分支 B）
 │   │       └── reaper.rs       # 全局空闲自杀（默认 15min，阈值可配 §6.4）；Δ 每 LS 实例空闲卸载在 supervisor（默认 10min）
@@ -572,6 +572,7 @@ flowchart LR
 | `INTERNAL` | daemon 内部 bug（anyhow 兜底，含 chain 摘要） | false | 3 |
 | `STALE_READ` | 读-写断档（bd serena-rust-1282）：expected_version 与版本账本不符，写已拒绝。wire 附结构化重放三要素 `expected_version` / `current_version` / `changed_since`（最近写者 + 距今秒数）+ `hint: re-read then re-apply`。版本作用域 = daemon 生命周期（重启归零、外部编辑不 bump、undo 回滚内容不回退版本——单调防 ABA）；`rename-symbol`/`safe-delete-symbol` 不接受 expected_version | false（需先重读） | 1 |
 | `DAEMON_DRAINING` | daemon 排空关停中（ShutdownDraining 收尾窗口），拒绝新请求；仅出现在 503 body，不产生于 ToolError 映射（ADR-0008，bd xvs7）。CLI 客户端 ≤5s 窗口自愈、超窗 rc=3（bd serena-rust-g0m） | false | 3 |
+| `AMBIGUOUS_SYMBOL` | 裸符号名写寻址命中多候选，写已拒绝（绝不静默取首个，GitHub Be90nia/serena-cli#1 / ADR-0013）。适用 `replace-body` / `replace-text-in-symbol` / `insert-text-{before,after}-symbol` / `delete-text-in-symbol`。wire 附结构化 `candidates:[{name,kind,start_line,start_col,end_line,end_col,container[]}]`（1-based 坐标 + documentSymbol 容器链）+ `hint`（`--line/--col` 消歧指引）；坐标消歧成功 → 精准写入 + 响应 `warning` 列同名候选数（ADR-0013） | false（消歧后重放） | 2（usage 桶） |
 
 HTTP 层错误保留给传输语义：`404` 未知工具名、`503` daemon 关停中。**工具级失败走 200 + `{ok:false}`**，让 CLI 的分支只看 JSON，不看状态码二次判错。CLI exit：0 成功 / 1 工具失败（非 retryable）/ 2 用法错误 / 3 daemon 或传输故障（含 daemon 拉起失败）/ 4 `wait-ready` 超时（bd serena-rust-55m）/ 5 retryable 工具失败（瞬态可直接重试，bd 719——此前与 1 合桶，agent 需读 body 才知可重试）。转发路径对 `503 DAEMON_DRAINING`（stop-all 后 reaper 收尾窗口）做客户端侧自愈：≤5s 窗口内每 300ms 重试一次完整链路（重新探活 + lazy-spawn），超窗仍 draining 则原样报错 rc=3（bd serena-rust-g0m）。
 
@@ -651,7 +652,7 @@ daemon 启动时读取一次；非法值（负数/非数字）warn 后用默认�
 
 ## 9. 相对 DESIGN.md 的差异记录（ADR 式，供 v0.2 汇总）
 
-> A1–A12 逐条对应 `docs/adr/0001~0012` 完整决策记录（NNN-kebab 文件名，序号不复用）；本表为摘要，背景/备选/后果以 ADR 文件为准。
+> A1–A13 逐条对应 `docs/adr/0001~0013` 完整决策记录（NNN-kebab 文件名，序号不复用）；本表为摘要，背景/备选/后果以 ADR 文件为准。
 
 | # | 决策 | 理由与代价 |
 |---|---|---|
@@ -667,6 +668,7 @@ daemon 启动时读取一次；非法值（负数/非数字）warn 后用默认�
 | A10 | 写类工具响应立返，诊断确认异步化走 `wait_gen` 通道（`docs/adr/0010`） | 写响应 p50 3029ms→<500ms；诊断价值保留（异步回查进 diag_cache），调用方 JSON 契约零变化 |
 | A11 | LS 工具级预算覆盖出站发送段（`docs/adr/0011`） | 发送与响应等待共享同一 timeout，出站积压场景 300ms 内返 retryable `LS_TIMEOUT`（修复前无界挂死）；零新 wire 码 |
 | A12 | content_version 版本账本 + 第 11 个 wire 错误码 `STALE_READ`（`docs/adr/0012`，bd serena-rust-1282） | 多 agent 同仓写碰撞从静默覆盖变结构化拒绝（重放三要素 expected/current/changed_since）；校验+bump 单点收口 `recorded_write`（门内，零竞窗）；expected_version 未提供零破坏；others_active 搭车可见；枚举纯新增非破坏 |
+| A13 | 第 12 个 wire 错误码 `AMBIGUOUS_SYMBOL` + 写类工具同名符号多候选拒写 / `--line/--col` 消歧（`docs/adr/0013`，GitHub Be90nia/serena-cli#1） | 裸符号名写寻址同名多候选从静默取首个（真实事故：结构体字段被同名方法体错替）变结构化拒绝（候选清单 name/kind/1-based 行:列/容器链）；消歧坐标命中 → 精准写入 + warning；5 写工具单点根修 `resolve_exact_multi`；枚举纯新增 + optional 字段非破坏 |
 
 **本文档不决定**（遵循任务非目标）：§11 开放问题（项目名、replace-body 里程碑归属等）维持 DESIGN.md 现状，不在此拍板。
 

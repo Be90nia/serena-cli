@@ -85,6 +85,7 @@ async fn three_concurrent_reads_and_one_write_serialize() {
         "add",
         "int add(int a, int b) {\n    return 100;\n}\n",
         None,
+        None,
     )
     .await
     .expect("baseline");
@@ -121,6 +122,7 @@ async fn three_concurrent_reads_and_one_write_serialize() {
                 "impl.cpp",
                 "add",
                 "int add(int a, int b) {\n    return 999;\n}\n",
+                None,
                 None,
             )
             .await

@@ -3,11 +3,11 @@
 //! 跨 daemon 传输格式：CLI → daemon → supervisor 工具语义。
 //!
 //! - 工具级失败走 HTTP 200 + `{ok:false}`，传输层错误才用 4xx/5xx（A5）。
-//! - 9 个错误码对应 ToolError 各变体（见 `wire_error_from_tool_error`）。
+//! - 12 个错误码对应 ToolError 各变体（见 `wire_error_from_tool_error`）。
 
 use serde::{Deserialize, Serialize};
 
-/// wire 协议版本（d3a）。9 错误码 + `{ok,data|error}` 契约 = v1。
+/// wire 协议版本（d3a）。12 错误码 + `{ok,data|error}` 契约 = v1。
 /// bump 判据与字段级变更点见 ARCHITECTURE §6.3（wire v1 错误码表）与 docs/rpc-catalog.json
 /// ——改字段/错误码前先读那两处，bump 后客户端按此字符串协商。
 pub const WIRE_PROTOCOL_VERSION: &str = "1";
@@ -69,7 +69,7 @@ pub enum ToolResponse {
     },
 }
 
-/// 10 个错误码（ARCH §6.3 表）。
+/// 12 个错误码（ARCH §6.3 表）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum WireErrorCode {
@@ -88,6 +88,10 @@ pub enum WireErrorCode {
     /// 读-写断档（bd serena-rust-1282）：expected_version 与版本账本不符。不可
     /// 盲重试——必须先重读再重放写（hint）。exit 1（WRITE_CONFLICT 同桶）。
     StaleRead,
+    /// 裸符号名写寻址命中多候选（GitHub Be90nia/serena-cli#1）：写被拒，绝不
+    /// 静默取首个。wire 附结构化 `candidates` 清单 + hint（--line/--col 消歧
+    /// 指引）；exit 2（BAD_ARGS usage 同桶——消歧后重放）。
+    AmbiguousSymbol,
 }
 
 impl WireErrorCode {
@@ -118,6 +122,10 @@ pub struct WireError {
     pub current_version: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed_since: Option<String>,
+    /// AMBIGUOUS_SYMBOL 结构化候选清单（GitHub Be90nia/serena-cli#1）：符号名/kind/
+    /// 起止 1-based 行:列/容器链。其余错误码 None（省略，向后兼容——三要素同款）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidates: Option<Vec<supervisor::SymbolCandidate>>,
 }
 
 /// bd 7tk：`recent_errors` 环条目（daemon 侧最近 N 条工具级失败）。
@@ -252,6 +260,11 @@ pub fn wire_error_from_tool_error(err: &supervisor::ToolError) -> WireError {
                  (changed since {changed_since})"
             ),
         ),
+        // GitHub Be90nia/serena-cli#1：多候选拒写——detail 含候选摘要，结构化
+        // 候选清单走 candidates 字段。
+        ToolError::AmbiguousSymbol { detail, .. } => {
+            (WireErrorCode::AmbiguousSymbol, detail.clone())
+        }
     };
     let ls = match err {
         ToolError::Core(supervisor::CoreErrorWire::Terminated { ls, .. }) => Some(ls.clone()),
@@ -280,6 +293,16 @@ pub fn wire_error_from_tool_error(err: &supervisor::ToolError) -> WireError {
         hint = Some("re-read then re-apply".to_string());
         stale = (Some(*expected), Some(*current), Some(changed_since.clone()));
     }
+    // GitHub Be90nia/serena-cli#1：AMBIGUOUS_SYMBOL 附结构化候选清单 + 消歧指引
+    //（一眼可执行：候选里挑目标 → 按 1-based 坐标传 --line/--col 重放）。
+    let mut candidates = None;
+    if let ToolError::AmbiguousSymbol { candidates: c, .. } = err {
+        hint = Some(
+            "re-run with --line <L> --col <C> (1-based position inside the target symbol) to disambiguate"
+                .to_string(),
+        );
+        candidates = Some(c.clone());
+    }
     WireError {
         code,
         message,
@@ -289,6 +312,7 @@ pub fn wire_error_from_tool_error(err: &supervisor::ToolError) -> WireError {
         expected_version: stale.0,
         current_version: stale.1,
         changed_since: stale.2,
+        candidates,
     }
 }
 
@@ -300,6 +324,8 @@ pub fn wire_error_from_tool_error(err: &supervisor::ToolError) -> WireError {
 pub fn wire_error_code_to_exit(code: WireErrorCode) -> u8 {
     match code {
         WireErrorCode::BadArgs => 2,
+        // GitHub Be90nia/serena-cli#1：多候选拒写 = 用法级错（消歧后重放），usage 桶。
+        WireErrorCode::AmbiguousSymbol => 2,
         WireErrorCode::WriteConflict => 1,
         // bd serena-rust-1282：写被拒（需重读重放），WRITE_CONFLICT 同桶；
         // retryable 桶(5)不适用——re-read 前重试必再拒。
@@ -446,6 +472,7 @@ mod tests {
             expected_version: None,
             current_version: None,
             changed_since: None,
+            candidates: None,
         };
         let j = serde_json::to_string(&e).unwrap();
         assert!(j.contains("\"code\":\"WRITE_CONFLICT\""), "got: {j}");
@@ -507,6 +534,7 @@ mod tests {
                 expected_version: None,
                 current_version: None,
                 changed_since: None,
+                candidates: None,
             },
         };
         let j = serde_json::to_string(&resp).unwrap();
@@ -523,6 +551,42 @@ mod tests {
         assert_eq!(w.code, WireErrorCode::BadArgs);
         assert!(!w.retryable);
         assert_eq!(wire_error_code_to_exit(WireErrorCode::BadArgs), 2);
+    }
+
+    /// GitHub Be90nia/serena-cli#1：AMBIGUOUS_SYMBOL wire 形态——code 序列化 +
+    /// exit 2（usage 桶）+ hint 消歧指引 + 结构化 candidates；非该码 candidates
+    /// 缺席（向后兼容，STALE_READ 三要素同款 skip 语义）。
+    #[test]
+    fn wire_error_from_ambiguous_symbol() {
+        assert_eq!(
+            serde_json::to_string(&WireErrorCode::AmbiguousSymbol).unwrap(),
+            "\"AMBIGUOUS_SYMBOL\""
+        );
+        assert!(!WireErrorCode::AmbiguousSymbol.retryable());
+        assert_eq!(wire_error_code_to_exit(WireErrorCode::AmbiguousSymbol), 2);
+        let e = supervisor::ToolError::AmbiguousSymbol {
+            candidates: vec![supervisor::SymbolCandidate {
+                name: "new".into(),
+                kind: "Method".into(),
+                start_line: 5,
+                start_col: 15,
+                end_line: 7,
+                end_col: 10,
+                container: vec!["impl PoolBase".into()],
+            }],
+            detail: "symbol `new` matches 2 candidates; pass --line/--col".into(),
+        };
+        let j = serde_json::to_value(wire_error_from_tool_error(&e)).unwrap();
+        assert_eq!(j["code"], "AMBIGUOUS_SYMBOL", "{j}");
+        assert_eq!(j["retryable"], false);
+        assert_eq!(j["candidates"][0]["name"], "new");
+        assert_eq!(j["candidates"][0]["container"][0], "impl PoolBase");
+        assert_eq!(j["candidates"][0]["start_line"], 5);
+        assert!(j["hint"].as_str().unwrap().contains("--line <L> --col <C>"));
+        // 其余错误码 candidates 缺席。
+        let other = supervisor::ToolError::BadArgs { detail: "x".into() };
+        let j2 = serde_json::to_value(wire_error_from_tool_error(&other)).unwrap();
+        assert!(j2.get("candidates").is_none(), "{j2}");
     }
 
     #[test]

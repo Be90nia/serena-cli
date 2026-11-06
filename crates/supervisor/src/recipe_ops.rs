@@ -476,7 +476,8 @@ async fn fix_bug(
     let s2 = sym_s.clone();
     if let Err(e) = ctx
         .write_step("replace-body", root, async move {
-            sup.tool_replace_body(root, &f2, &s2, &body_s, None).await?;
+            sup.tool_replace_body(root, &f2, &s2, &body_s, None, None)
+                .await?;
             Ok(json!({"file": f2, "symbol": s2}))
         })
         .await
@@ -650,7 +651,7 @@ async fn rename(
     if let Err(e) = ctx
         .write_step("rename-in-file", root, async move {
             let report = sup
-                .tool_rename_symbol(root, &f2, line - 1, col - 1, &nn, None)
+                .tool_rename_symbol(root, &f2, line - 1, col - 1, &nn, None, None, None)
                 .await?;
             Ok(report_to_env(&report))
         })
@@ -859,7 +860,7 @@ async fn refactor_rename(
     if let Err(e) = ctx
         .write_step("rename-workspace", root, async move {
             let report = sup
-                .tool_rename_symbol(root, &f2, line - 1, col - 1, &nn, None)
+                .tool_rename_symbol(root, &f2, line - 1, col - 1, &nn, None, None, None)
                 .await?;
             Ok(report_to_env(&report))
         })
@@ -1077,12 +1078,20 @@ fn into_steps(ctx: &RecipeCtx) -> Value {
 }
 
 fn report_to_env(r: &crate::RenameReport) -> Value {
-    json!({
+    let mut v = json!({
         "files_modified": r.files_modified,
         "edits_applied": r.edits_applied,
         "files": r.files,
         "skipped": r.skipped,
-    })
+    });
+    // bd d66s：残留清单透传——ct rename / refactor-rename 同走 tool_rename_symbol，
+    // 零残留文本层验证信号不得在 recipe 层静默丢失（空且未截断则省略，同主路径）。
+    if !r.string_literal_hits.is_empty() || r.string_literal_truncated {
+        v["string_literal_hits"] =
+            serde_json::to_value(&r.string_literal_hits).unwrap_or(Value::Array(vec![]));
+        v["string_literal_truncated"] = Value::Bool(r.string_literal_truncated);
+    }
+    v
 }
 
 #[cfg(test)]

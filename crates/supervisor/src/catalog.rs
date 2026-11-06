@@ -253,7 +253,9 @@ pub fn catalog() -> serde_json::Value {
                     "file": {"type": "string", "required": true},
                     "symbol": {"type": "string", "required": true},
                     "new_body": {"type": "string", "required": true},
-                    "expected_version": {"type": "number", "required": false, "description": "bd serena-rust-1282: optional content_version from a prior read/write response; mismatch rejects with STALE_READ (hint: re-read then re-apply). Scope = daemon lifetime (reset on restart; external edits do not bump); responses carry current content_version"}
+                    "expected_version": {"type": "number", "required": false, "description": "bd serena-rust-1282: optional content_version from a prior read/write response; mismatch rejects with STALE_READ (hint: re-read then re-apply). Scope = daemon lifetime (reset on restart; external edits do not bump); responses carry current content_version"},
+                    "line": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (with col; 0-based, CLI --line is 1-based) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given; a unique match is still position-checked"},
+                    "col": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (with line; 0-based) — see line"}
                 }
             },
             "rename-symbol": {
@@ -261,7 +263,9 @@ pub fn catalog() -> serde_json::Value {
                     "file": {"type": "string", "required": true},
                     "line": {"type": "number", "required": true, "description": "0-based"},
                     "col": {"type": "number", "required": true, "description": "0-based"},
-                    "new_name": {"type": "string", "required": true, "description": "non-empty, no whitespace"}
+                    "new_name": {"type": "string", "required": true, "description": "non-empty, no whitespace"},
+                    "residual_scan_limit": {"type": "number", "required": false, "default": 50, "description": "bd d66s: post-rename word-boundary residual text scan hit cap (string_literal_hits; orphan-file code refs included); 0 = skip scan; overflow → string_literal_truncated:true"},
+                    "residual_scan_timeout_ms": {"type": "number", "required": false, "default": 10000, "description": "bd d66s: residual scan wall-clock budget; timeout → string_literal_truncated:true (list may be incomplete)"}
                 }
             },
             "read-file": {
@@ -317,7 +321,9 @@ pub fn catalog() -> serde_json::Value {
                     "old_text": {"type": "string", "required": true},
                     "new_text": {"type": "string", "required": true},
                     "expected_version": {"type": "number", "required": false, "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime"},
-                    "format_on_write": {"type": "bool", "required": false, "default": false, "description": "bd ou83: run textDocument/formatting on the file after a successful write and apply edits to disk (all write tools accept this)"}
+                    "format_on_write": {"type": "bool", "required": false, "default": false, "description": "bd ou83: run textDocument/formatting on the file after a successful write and apply edits to disk (all write tools accept this)"},
+                    "line": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (with col; 0-based, CLI --line is 1-based) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given"},
+                    "col": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (with line; 0-based) — see line"}
                 }
             },
             "insert-text-after-symbol": {
@@ -327,7 +333,9 @@ pub fn catalog() -> serde_json::Value {
                     "text": {"type": "string", "required": true},
                     "expected_version": {"type": "number", "required": false, "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime"},
                     "auto_indent": {"type": "bool", "required": false, "default": true, "description": "bd bt3h: indent continuation lines to the host symbol's indentation (set false to disable)"},
-                    "format_on_write": {"type": "bool", "required": false, "default": false, "description": "bd ou83: format the file after a successful write"}
+                    "format_on_write": {"type": "bool", "required": false, "default": false, "description": "bd ou83: format the file after a successful write"},
+                    "line": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (with col; 0-based, CLI --line is 1-based) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given"},
+                    "col": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (with line; 0-based) — see line"}
                 }
             },
             "insert-text-before-symbol": {
@@ -337,7 +345,9 @@ pub fn catalog() -> serde_json::Value {
                     "text": {"type": "string", "required": true},
                     "expected_version": {"type": "number", "required": false, "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime"},
                     "auto_indent": {"type": "bool", "required": false, "default": true, "description": "bd bt3h: indent continuation lines to the host symbol's indentation (set false to disable)"},
-                    "format_on_write": {"type": "bool", "required": false, "default": false, "description": "bd ou83: format the file after a successful write"}
+                    "format_on_write": {"type": "bool", "required": false, "default": false, "description": "bd ou83: format the file after a successful write"},
+                    "line": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (with col; 0-based, CLI --line is 1-based) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given"},
+                    "col": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (with line; 0-based) — see line"}
                 }
             },
             "delete-text-in-symbol": {
@@ -346,7 +356,9 @@ pub fn catalog() -> serde_json::Value {
                     "symbol": {"type": "string", "required": true},
                     "start_line": {"type": "number", "required": true, "description": "1-based inclusive"},
                     "end_line": {"type": "number", "required": true, "description": "1-based inclusive"},
-                    "expected_version": {"type": "number", "required": false, "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime"}
+                    "expected_version": {"type": "number", "required": false, "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime"},
+                    "line": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (with col; 0-based, CLI --line is 1-based) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given"},
+                    "col": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (with line; 0-based) — see line"}
                 }
             },
             "safe-delete-symbol": {

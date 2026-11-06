@@ -18,7 +18,7 @@
 - **Skill 优先** —— 单个 skill 文件（`skills/serena-cli/SKILL.md`）向 agent 提供黄金路径工作流与 token 纪律规则。没有协议协商，没有握手，没有 `mcp.json`。
 - **单 daemon** —— 每个 workspace 一个进程，首条命令时懒启动。空闲超时 = 15 分钟。`stop-all` 干净退出（无僵尸进程）。
 
-权衡：你失去了"MCP 自动发现"的故事；换来的是 `bash` 可调试性、JSONL 流式输出、确定性的退出码，以及 100% 可复现的 wire 格式（`ARCHITECTURE.md` 中的 9 错误码契约）。
+权衡：你失去了"MCP 自动发现"的故事；换来的是 `bash` 可调试性、JSONL 流式输出、确定性的退出码，以及 100% 可复现的 wire 格式（`ARCHITECTURE.md` 中的 12 错误码契约）。
 
 ## 覆盖范围
 
@@ -259,11 +259,11 @@ wire 字段名已冻结（v1 契约）；本节是规范性定义。
 - `crates/ls-registry` —— `LanguageServerId` ↔ 文件扩展名映射表
 - `crates/ls-adapters` —— 各 LS 的启动参数 + 就绪探测（rust-analyzer / clangd / pyright / gopls / typescript / csharp-ls / jdtls）
 - `crates/supervisor` —— `Supervisor` trait + `DaemonSupervisor` 实现：per-key 负载门、session 缓存、工具分发、写门、symbol 缓存
-- `crates/daemon` —— HTTP 前端（axum）、9 错误码 wire 契约、单例锁、空闲 reaper、优雅关闭
+- `crates/daemon` —— HTTP 前端（axum）、12 错误码 wire 契约、单例锁、空闲 reaper、优雅关闭
 - `crates/cli` —— clap 子命令、`--json` 模式、`shell` JSONL 会话、`install`、管理命令
 - `crates/ls-runtime` —— `deps.rs`（下载/SHA）、`install.rs`（自动安装流程）、`servers.toml` 适配器
 
-架构唯一事实源是 [`ARCHITECTURE.md`](ARCHITECTURE.md)。9 个错误码（`BAD_ARGS`、`LS_NOT_INSTALLED`、`LS_SPAWN_FAILED`、`LS_NOT_READY`、`LS_TERMINATED`、`LS_TIMEOUT`、`RPC_ERROR`、`WRITE_CONFLICT`、`INTERNAL`）是 wire 契约 —— 禁改名、禁拆分、禁合并。
+架构唯一事实源是 [`ARCHITECTURE.md`](ARCHITECTURE.md)。12 个错误码（`BAD_ARGS`、`LS_NOT_INSTALLED`、`LS_SPAWN_FAILED`、`LS_NOT_READY`、`LS_TERMINATED`、`LS_TIMEOUT`、`RPC_ERROR`、`WRITE_CONFLICT`、`INTERNAL`、`STALE_READ`、`DAEMON_DRAINING`、`AMBIGUOUS_SYMBOL`）是 wire 契约 —— 禁改名、禁拆分、禁合并。
 
 ## 局限
 

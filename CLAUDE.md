@@ -70,7 +70,7 @@ cargo tree -p supervisor                               # 不含 axum
 ### 3.6 工具面与契约
 
 - CLI 子命令全集 = `docs/rpc-catalog.json`（catalog 双源同步见 `crates/supervisor/src/catalog.rs` 内嵌 json!）
-- HTTP wire 错误码（9 个）见 `ARCHITECTURE.md §6.3`
+- HTTP wire 错误码（12 个）见 `ARCHITECTURE.md §6.3`
 - 工具语义契约见 `docs/api/contract.md`
 
 ### 3.7 文档与变更

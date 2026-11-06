@@ -114,7 +114,7 @@ async fn replace_body_updates_file_and_ls_syncs() {
     let sup = Supervisor::direct().await.expect("supervisor");
 
     let new_body = "int add(int a, int b) {\n    // replaced by test\n    return a + b + 0;\n}\n";
-    sup.tool_replace_body(&root, "impl.cpp", "add", new_body, None)
+    sup.tool_replace_body(&root, "impl.cpp", "add", new_body, None, None)
         .await
         .expect("replace-body");
 
@@ -152,6 +152,7 @@ async fn replace_body_handles_external_disk_write() {
         "add",
         "int add(int a, int b) {\n    return a + b;\n}\n",
         None,
+        None,
     )
     .await
     .expect("baseline replace");
@@ -170,6 +171,7 @@ async fn replace_body_handles_external_disk_write() {
             "impl.cpp",
             "add",
             "int add(int a, int b) {\n    return 42;\n}\n",
+            None,
             None,
         )
         .await;
@@ -213,6 +215,7 @@ async fn concurrent_replace_serializes_via_gate() {
             "add",
             "int add(int a, int b) {\n    return a + b + 100;\n}\n",
             None,
+            None,
         )
         .await
     });
@@ -224,6 +227,7 @@ async fn concurrent_replace_serializes_via_gate() {
             "impl.cpp",
             "add",
             "int add(int a, int b) {\n    return a + b + 200;\n}\n",
+            None,
             None,
         )
         .await

@@ -10,7 +10,7 @@
 //! 唯一命中才生效；多命中报歧义列候选；命中解释随响应 warning 透出（禁静默猜）。
 
 use ls_adapters::symbol_quirks;
-use lsp_types::{DocumentSymbolResponse, Range};
+use lsp_types::{DocumentSymbol, DocumentSymbolResponse, Range};
 
 /// 单个候选符号（解析输入）。
 pub(crate) struct Entry {
@@ -205,7 +205,264 @@ pub struct SymbolBodyHit {
     pub note: Option<String>,
 }
 
+// ---------------------------------------------------------------------------
+// GitHub Be90nia/serena-cli#1：写类工具裸符号名多候选守卫。
+// 替换前行为 = `find_symbol_range`/`find_first` 首个裸等值命中静默生效（同名
+// 方法改错也编译通过）。此处收集**全部**同名候选：>1 拒绝（结构化候选清单 +
+// 消歧指引），`--line/--col` 坐标可精准命中唯一候选并附 warning。
+// ---------------------------------------------------------------------------
+
+/// 单个树内命中（内部形态：range 供写切片，candidate 供 wire 序列化）。
+struct ExactHit {
+    range: Range,
+    cand: crate::SymbolCandidate,
+}
+
+/// 精确层多候选解析结果（写类工具守卫；读类 `find_symbol_range` 路径不受影响）。
+#[derive(Debug)]
+pub(crate) enum ExactResolution {
+    /// 唯一命中（可能经位置消歧选出；`warning` = 消歧说明，随响应 warning 透出）。
+    Unique {
+        range: Range,
+        warning: Option<String>,
+    },
+    /// 多候选且未消歧 / 坐标未命中任何候选 / 坐标横跨多个同尺寸候选——拒绝。
+    Ambiguous {
+        candidates: Vec<crate::SymbolCandidate>,
+        detail: String,
+    },
+    NotFound,
+}
+
+fn range_contains(r: &Range, line: u32, col: u32) -> bool {
+    (r.start.line, r.start.character) <= (line, col) && (line, col) <= (r.end.line, r.end.character)
+}
+
+fn span_of(r: &Range) -> (u32, u32) {
+    (
+        r.end.line.saturating_sub(r.start.line),
+        r.end.character.saturating_sub(r.start.character),
+    )
+}
+
+/// 人读候选摘要（message 内联；上限 [`crate::AMBIGUITY_CANDIDATES_SHOWN`] 折叠）。
+fn summarize(hits: &[&ExactHit]) -> String {
+    let mut parts: Vec<String> = hits
+        .iter()
+        .take(crate::AMBIGUITY_CANDIDATES_SHOWN)
+        .map(|h| {
+            let under = if h.cand.container.is_empty() {
+                String::new()
+            } else {
+                format!(" under {}", h.cand.container.join(" › "))
+            };
+            format!(
+                "{}({}) {}:{}-{}:{}{}",
+                h.cand.name,
+                h.cand.kind,
+                h.cand.start_line,
+                h.cand.start_col,
+                h.cand.end_line,
+                h.cand.end_col,
+                under
+            )
+        })
+        .collect();
+    let extra = hits.len().saturating_sub(crate::AMBIGUITY_CANDIDATES_SHOWN);
+    if extra > 0 {
+        parts.push(format!("+{extra} more"));
+    }
+    parts.join("; ")
+}
+
+fn to_candidates(hits: &[&ExactHit]) -> Vec<crate::SymbolCandidate> {
+    hits.iter().map(|h| h.cand.clone()).collect()
+}
+
+/// 写类工具精确层：收集**全部**同名候选；>1 时拒绝（位置消歧可救），绝不取首个。
+/// `normalize` 语义同 [`collect_entries`]（lib.rs documentSymbol 路径 true /
+/// edit_tools 裸名路径 false——与各自旧精确层同键，精确行为仅由「首个」变「多候选守卫」）。
+/// `pos_hint` = LSP 0-based 消歧坐标（wire args line/col；CLI 已按 1-based 入参 -1）。
+pub(crate) fn resolve_exact_multi(
+    resp: Option<&DocumentSymbolResponse>,
+    symbol: &str,
+    lang: &str,
+    normalize: bool,
+    pos_hint: Option<(u32, u32)>,
+) -> ExactResolution {
+    fn walk(
+        items: &[DocumentSymbol],
+        lang: &str,
+        normalize: bool,
+        container: &[String],
+        out: &mut Vec<ExactHit>,
+    ) {
+        for it in items {
+            let name = if normalize {
+                symbol_quirks::normalize_symbol_name(lang, &it.name, it.kind)
+            } else {
+                it.name.clone()
+            };
+            out.push(ExactHit {
+                range: it.range,
+                cand: crate::SymbolCandidate {
+                    name,
+                    kind: crate::kind_from_lsp(&it.kind).label(),
+                    start_line: it.range.start.line + 1,
+                    start_col: it.range.start.character + 1,
+                    end_line: it.range.end.line + 1,
+                    end_col: it.range.end.character + 1,
+                    container: container.to_vec(),
+                },
+            });
+            let mut chain = container.to_vec();
+            chain.push(it.name.clone());
+            if let Some(children) = it.children.as_ref() {
+                walk(children, lang, normalize, &chain, out);
+            }
+        }
+    }
+    let mut all: Vec<ExactHit> = Vec::new();
+    match resp {
+        Some(DocumentSymbolResponse::Nested(items)) => walk(items, lang, normalize, &[], &mut all),
+        Some(DocumentSymbolResponse::Flat(items)) => {
+            for it in items {
+                let name = if normalize {
+                    symbol_quirks::normalize_symbol_name(lang, &it.name, it.kind)
+                } else {
+                    it.name.clone()
+                };
+                all.push(ExactHit {
+                    range: it.location.range,
+                    cand: crate::SymbolCandidate {
+                        name,
+                        kind: crate::kind_from_lsp(&it.kind).label(),
+                        start_line: it.location.range.start.line + 1,
+                        start_col: it.location.range.start.character + 1,
+                        end_line: it.location.range.end.line + 1,
+                        end_col: it.location.range.end.character + 1,
+                        container: Vec::new(),
+                    },
+                });
+            }
+        }
+        None => {}
+    }
+
+    let matches: Vec<&ExactHit> = all.iter().filter(|h| h.cand.name == symbol).collect();
+    let Some(first) = matches.first() else {
+        return ExactResolution::NotFound;
+    };
+    if matches.len() == 1 && pos_hint.is_none() {
+        return ExactResolution::Unique {
+            range: first.range,
+            warning: None,
+        };
+    }
+
+    let ambiguous = |hits: &[&ExactHit], detail: String| ExactResolution::Ambiguous {
+        candidates: to_candidates(hits),
+        detail,
+    };
+
+    // 位置消歧：坐标须落在候选 range 内（含端点）；命中多个取最小 span（最内层）。
+    let contained: Vec<&ExactHit> = match pos_hint {
+        None => matches.clone(),
+        Some((l, c)) => matches
+            .iter()
+            .copied()
+            .filter(|h| range_contains(&h.range, l, c))
+            .collect(),
+    };
+    if contained.is_empty() {
+        let (l, c) = pos_hint.unwrap();
+        return ambiguous(
+            &matches,
+            format!(
+                "symbol `{symbol}` has {} candidate(s) but position {}:{} (0-based) is not \
+                 inside any of them; candidates: {}; pass --line/--col (1-based, inside the \
+                 target symbol) to disambiguate",
+                matches.len(),
+                l,
+                c,
+                summarize(&matches)
+            ),
+        );
+    }
+    if contained.len() == 1 {
+        let hit = contained[0];
+        let warning = (matches.len() > 1).then(|| {
+            let under = if hit.cand.container.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", hit.cand.container.join(" › "))
+            };
+            format!(
+                "symbol `{symbol}` matched {} candidates; --line/--col selected {}:{}{} — \
+                 verify this is the intended one",
+                matches.len(),
+                hit.cand.start_line,
+                hit.cand.start_col,
+                under
+            )
+        });
+        return ExactResolution::Unique {
+            range: hit.range,
+            warning,
+        };
+    }
+    // contained.len() >= 2：无坐标的裸名多候选一律拒绝（绝不静默收敛——innermost
+    // 收敛只在调用方给了消歧坐标时才允许）。
+    let Some((l, c)) = pos_hint else {
+        return ambiguous(
+            &matches,
+            format!(
+                "symbol `{symbol}` matches {} candidates; pass --line/--col (1-based, \
+                 inside the target symbol) to disambiguate; candidates: {}",
+                matches.len(),
+                summarize(&matches)
+            ),
+        );
+    };
+    // 坐标命中的候选 ≥2 = 嵌套同名（外层容器与内层成员同名的稀有形态）：
+    // 取最小 span = 最内层；仍并列 → 拒绝。
+    let min_span = contained
+        .iter()
+        .map(|h| span_of(&h.range))
+        .min()
+        .expect("contained is non-empty");
+    let innermost: Vec<&ExactHit> = contained
+        .iter()
+        .copied()
+        .filter(|h| span_of(&h.range) == min_span)
+        .collect();
+    if innermost.len() == 1 {
+        let hit = innermost[0];
+        return ExactResolution::Unique {
+            range: hit.range,
+            warning: Some(format!(
+                "symbol `{symbol}` matched {} candidates at {l}:{c} (0-based); the innermost \
+                 (smallest) was selected at {}:{} ({}) — verify this is the intended one",
+                contained.len(),
+                hit.cand.start_line,
+                hit.cand.start_col,
+                hit.cand.container.join(" › ")
+            )),
+        };
+    }
+    ambiguous(
+        &matches,
+        format!(
+            "position {l}:{c} (0-based) spans {} equally-sized `{symbol}` candidates; \
+             candidates: {}",
+            innermost.len(),
+            summarize(&matches)
+        ),
+    )
+}
+
 #[cfg(test)]
+#[allow(deprecated)] // lsp_types DocumentSymbol/SymbolInformation 仍有 deprecated 字段（构造需全字段）
 mod tests {
     use super::*;
 
@@ -378,6 +635,180 @@ mod tests {
         match resolve(&es, "dup", "rust") {
             Resolved::Exact { range, .. } => assert_eq!(range.start.line, 7),
             other => panic!("expected exact, got {other:?}"),
+        }
+    }
+
+    // ---- GitHub Be90nia/serena-cli#1：resolve_exact_multi 多候选守卫 ----
+
+    use lsp_types::SymbolKind;
+
+    fn ds(
+        name: &str,
+        kind: SymbolKind,
+        r: Range,
+        children: Option<Vec<DocumentSymbol>>,
+    ) -> DocumentSymbol {
+        DocumentSymbol {
+            name: name.into(),
+            detail: None,
+            kind,
+            tags: None,
+            range: r,
+            selection_range: r,
+            children,
+            deprecated: None,
+        }
+    }
+
+    fn rng(sl: u32, sc: u32, el: u32, ec: u32) -> Range {
+        Range {
+            start: lsp_types::Position::new(sl, sc),
+            end: lsp_types::Position::new(el, ec),
+        }
+    }
+
+    /// issue 复现形态：impl PoolBase::new + impl ThreadPool::new 双同名。
+    fn two_new_fixture() -> DocumentSymbolResponse {
+        DocumentSymbolResponse::Nested(vec![
+            ds("PoolBase", SymbolKind::STRUCT, rng(0, 0, 1, 41), None),
+            ds(
+                "impl PoolBase",
+                SymbolKind::MODULE,
+                rng(2, 0, 8, 5),
+                Some(vec![
+                    ds("new", SymbolKind::METHOD, rng(4, 4, 5, 44), None),
+                    ds("resize", SymbolKind::METHOD, rng(6, 4, 6, 40), None),
+                ]),
+            ),
+            ds("ThreadPool", SymbolKind::STRUCT, rng(10, 0, 10, 35), None),
+            ds(
+                "impl ThreadPool",
+                SymbolKind::MODULE,
+                rng(11, 0, 16, 5),
+                Some(vec![
+                    ds("new", SymbolKind::METHOD, rng(13, 4, 13, 42), None),
+                    ds("shutdown", SymbolKind::METHOD, rng(15, 4, 15, 42), None),
+                ]),
+            ),
+        ])
+    }
+
+    #[test]
+    fn multi_candidates_rejected_with_structured_list() {
+        let resp = two_new_fixture();
+        match resolve_exact_multi(Some(&resp), "new", "rust", false, None) {
+            ExactResolution::Ambiguous { candidates, detail } => {
+                assert_eq!(candidates.len(), 2);
+                // 候选形态：名/kind/起止 1-based 行:列/容器链（documentSymbol 层级）。
+                assert_eq!(candidates[0].name, "new");
+                assert_eq!(candidates[0].start_line, 5);
+                assert_eq!(candidates[0].start_col, 5);
+                assert_eq!(candidates[0].container, vec!["impl PoolBase"]);
+                assert_eq!(candidates[1].container, vec!["impl ThreadPool"]);
+                assert!(detail.contains("--line/--col"), "{detail}");
+                assert!(detail.contains("impl PoolBase"), "{detail}");
+                assert!(detail.contains("impl ThreadPool"), "{detail}");
+            }
+            other => panic!("expected ambiguous, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn position_hint_selects_unique_candidate_with_warning() {
+        let resp = two_new_fixture();
+        // ThreadPool::new 在 fixture 0-based L13（= 1-based 14 行）—— hint 打名字
+        // token 处 (13, 8)（0-based，与 wire args line/col 同基线）。
+        match resolve_exact_multi(Some(&resp), "new", "rust", false, Some((13, 8))) {
+            ExactResolution::Unique { range, warning } => {
+                assert_eq!(range.start.line, 13);
+                let w = warning.expect("同名候选 >1 经消歧必带 warning");
+                assert!(w.contains("2 candidates"), "{w}");
+                assert!(w.contains("impl ThreadPool"), "{w}");
+            }
+            other => panic!("expected unique, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn position_hint_outside_all_candidates_is_rejected() {
+        let resp = two_new_fixture();
+        // 坐标落在 resize 内，不在任何 `new` 候选内。
+        match resolve_exact_multi(Some(&resp), "new", "rust", false, Some((6, 10))) {
+            ExactResolution::Ambiguous { candidates, detail } => {
+                assert_eq!(candidates.len(), 2);
+                assert!(detail.contains("not inside any"), "{detail}");
+            }
+            other => panic!("expected ambiguous, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unique_name_without_hint_has_no_warning() {
+        let resp = two_new_fixture();
+        match resolve_exact_multi(Some(&resp), "shutdown", "rust", false, None) {
+            ExactResolution::Unique { warning, .. } => assert!(warning.is_none()),
+            other => panic!("expected unique, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn single_candidate_outside_hint_position_is_rejected() {
+        let resp = two_new_fixture();
+        // 唯一候选 shutdown，但坐标指向别处 —— 消歧坐标必须真实命中。
+        match resolve_exact_multi(Some(&resp), "shutdown", "rust", false, Some((13, 9))) {
+            ExactResolution::Ambiguous { detail, .. } => {
+                assert!(detail.contains("not inside any"), "{detail}");
+            }
+            other => panic!("expected ambiguous, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn not_found_still_signals_fallback_chain() {
+        let resp = two_new_fixture();
+        assert!(matches!(
+            resolve_exact_multi(Some(&resp), "nonexistent", "rust", false, None),
+            ExactResolution::NotFound
+        ));
+        assert!(matches!(
+            resolve_exact_multi(None, "new", "rust", false, None),
+            ExactResolution::NotFound
+        ));
+    }
+
+    #[test]
+    fn flat_response_candidates_have_empty_container() {
+        let resp = DocumentSymbolResponse::Flat(vec![
+            lsp_types::SymbolInformation {
+                name: "dup".into(),
+                kind: SymbolKind::FUNCTION,
+                tags: None,
+                deprecated: None,
+                location: lsp_types::Location {
+                    uri: "file:///f.rs".parse().unwrap(),
+                    range: rng(2, 0, 3, 1),
+                },
+                container_name: None,
+            },
+            lsp_types::SymbolInformation {
+                name: "dup".into(),
+                kind: SymbolKind::FUNCTION,
+                tags: None,
+                deprecated: None,
+                location: lsp_types::Location {
+                    uri: "file:///f.rs".parse().unwrap(),
+                    range: rng(8, 0, 9, 1),
+                },
+                container_name: None,
+            },
+        ]);
+        match resolve_exact_multi(Some(&resp), "dup", "rust", false, None) {
+            ExactResolution::Ambiguous { candidates, .. } => {
+                assert_eq!(candidates.len(), 2);
+                assert!(candidates[0].container.is_empty());
+                assert_eq!(candidates[1].start_line, 9);
+            }
+            other => panic!("expected ambiguous, got {other:?}"),
         }
     }
 }

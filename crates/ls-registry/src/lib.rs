@@ -350,6 +350,25 @@ pub fn limited_missing_methods(id: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+/// bd serena-rust-pogs：已知安全问题静态表（条目 id → 人类可读问题清单）。
+/// 数据源 = sqls 0.2.48 上游 CVE GO-2025-4088（sqls config `command` 命令注入，
+/// 仅用户在 sqls config 自配 command 时暴露）+ format panic 面（MySQL
+/// `INTERVAL` 语法 nil deref，已由 lsp-core panic 兜底返结构化 RPC_ERROR，
+/// commit 2a06b5d）。与 limited_missing_methods 同模式：静态标注，非运行时
+/// 探测——doctor/ls-list 装没装都标注（与安装态无关）。
+pub fn known_issues(id: &str) -> Option<&'static [&'static str]> {
+    // `sql` 与 `sqls-mysql` 是同一 sqls 二进制的两个语言路由（同 limited 表），
+    // 安全面一致，共用一份清单。
+    const SQLS_ISSUES: &[&str] = &[
+        "CVE GO-2025-4088: sqls `config` command injection — exposed only when the sqls config sets a `command`; do not configure one from untrusted input",
+        "upstream formatting panic on MySQL `INTERVAL` syntax (sqls 0.2.48) — mitigated: surfaces as structured RPC_ERROR, no partial write",
+    ];
+    match id {
+        "sql" | "sqls-mysql" => Some(SQLS_ISSUES),
+        _ => None,
+    }
+}
+
 /// 扩展名是否被内置 servers.toml 条目的 `extensions` 字段登记 → 返回该条目首选
 /// 语言名。仅供 resolve 失败分支的报错文案分流（「注册了但无 adapter」vs「真未知
 /// 扩展名」）；路由本身不读此表（文件探测权威归 EXT_TABLE，spec.rs 字段注释）。
@@ -625,6 +644,21 @@ mod tests {
         assert_eq!(limited_missing_methods("pgls"), None);
         assert_eq!(limited_missing_methods("marksman"), None);
         assert_eq!(limited_missing_methods(""), None);
+    }
+
+    /// bd serena-rust-pogs：known_issues 表驱动语义——sql/sqls-mysql 同一 sqls
+    /// 二进制共用清单（CVE + format panic 面），其余条目返回 None = 不标注。
+    #[test]
+    fn known_issues_covers_sqls_family_only() {
+        for id in ["sql", "sqls-mysql"] {
+            let issues = known_issues(id).expect("sqls 家族应标 known_issues");
+            assert_eq!(issues.len(), 2);
+            assert!(issues[0].contains("GO-2025-4088"));
+            assert!(issues[1].contains("INTERVAL"));
+        }
+        assert_eq!(known_issues("pgls"), None);
+        assert_eq!(known_issues("marksman"), None);
+        assert_eq!(known_issues(""), None);
     }
 
     #[test]

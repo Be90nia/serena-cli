@@ -957,7 +957,7 @@ async fn smart_edit_rename(
     // tool_rename_symbol 入口按 0-based LSP position 直传（lsp_position_from_byte
     // 不做 -1；1-based→0-based 换算历来在 CLI 层）。
     let report = match sup
-        .tool_rename_symbol(root, file, line - 1, col - 1, new_name, None)
+        .tool_rename_symbol(root, file, line - 1, col - 1, new_name, None, None, None)
         .await
     {
         Ok(r) => r,
@@ -1033,9 +1033,17 @@ async fn smart_edit_extract(
     let call = build_call_expr(new_name, &bindings);
     let indent = body_indent(&item, body_open);
     let original = format!("{}{{\n{indent}{call}\n}}", &item[..body_open],);
-    sup.tool_edit_insert_after_symbol(root, file, symbol, &format!("\n\n{new_fn}"), false, None)
-        .await?;
-    sup.tool_replace_body(root, file, symbol, &original, None)
+    sup.tool_edit_insert_after_symbol(
+        root,
+        file,
+        symbol,
+        &format!("\n\n{new_fn}"),
+        false,
+        None,
+        None,
+    )
+    .await?;
+    sup.tool_replace_body(root, file, symbol, &original, None, None)
         .await?;
     Ok(vec![
         (
