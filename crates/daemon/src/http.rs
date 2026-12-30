@@ -24,7 +24,7 @@ use serde_json::json;
 
 use crate::dto::{
     StatusRecentError, StatusResponse, ToolResponse, WireError, WireErrorCode,
-    wire_error_code_to_exit, wire_error_from_tool_error,
+    wire_error_code_to_exit, wire_error_with_invocation,
 };
 use crate::reaper::redact_path;
 
@@ -293,6 +293,9 @@ async fn tools_post(
     // 基线供差分（supervisor 默认实现恒 0 → false）。
     let cold_start = state.start_ts.elapsed() < COLD_START_WINDOW;
     let wait_gen = req.args.get("wait_gen").and_then(|v| v.as_u64());
+    // bd serena-rust-3bc6：参数形状签名在 args 所有权移交给 execute 前算好
+    // （键名 + 粗类型，零值）——错误可按「哪个参数形态」归因。
+    let args_shape = args_shape_of(&req.args);
     let cache_before = state.supervisor.cache_hits_total();
     // bd wy1：写类工具（undo::WRITE_TOOLS）断连 detach —— handler future 随客户端
     // 断开被 drop 时，半途取消会让 TxnGuard 兜底 abort，已落盘的写丢账（Q4 根因）。
@@ -367,6 +370,7 @@ async fn tools_post(
                     elapsed: started.elapsed(),
                     facts,
                     cold_start,
+                    args_shape,
                 },
             );
             // 7rh：token 估算 = 响应序列化字节 / 4（无 tokenizer 依赖）。tokens
@@ -402,7 +406,9 @@ async fn tools_post(
             (StatusCode::OK, Json(resp)).into_response()
         }
         Err(err) => {
-            let wire = wire_error_from_tool_error(&err);
+            // bd serena-rust-bhlb：失败响应带 invocation_id + retryable 重试指引
+            //（复用同一 id 重试 → 账本 retry_count 增长，重试风暴可观测）。
+            let wire = wire_error_with_invocation(&err, &invocation_id);
             let facts = CallFacts {
                 cache_hit: state.supervisor.cache_hits_total() > cache_before,
                 wait_gen,
@@ -419,6 +425,7 @@ async fn tools_post(
                     elapsed: started.elapsed(),
                     facts,
                     cold_start,
+                    args_shape,
                 },
             );
             let status = StatusCode::OK; // 工具级失败走 200（A5）
@@ -480,6 +487,9 @@ struct InvocationRecord<'a> {
     facts: CallFacts,
     /// 请求到达时 daemon 是否仍在冷启动窗（bd e1p）。
     cold_start: bool,
+    /// 参数形状签名（bd serena-rust-3bc6）：键名 + 粗类型，**零值**。
+    /// None = args 非对象形态 → 账本该字段缺席（旧消费方行为不变）。
+    args_shape: Option<String>,
 }
 
 /// bd xwi：invocations.jsonl 封顶轮转参数。单代大小/条数任一越限即轮转；
@@ -542,10 +552,58 @@ pub(crate) fn rotate_invocation_log_at_startup(path: &std::path::Path) {
     rotate_invocation_log_if_oversized(path, INVOCATION_LOG_MAX_BYTES, INVOCATION_LOG_KEEP);
 }
 
+/// 参数形状签名（bd serena-rust-3bc6）：**只记参数键名 + 粗类型，禁记任何值**
+/// （不记路径/查询串/写入内容/token——隐私面不得再扩）。
+///
+/// 形如 `file:str,start_line:u32,end_line:u32`。键按字典序（确定性：同形状
+/// 恒同串 → 账本可按形状聚合归因，如 read-file 的 BAD_ARGS 分「缺 FILE」与
+/// 「FILE 存在但形态不同」两类）。null 值视同未提供（键缺席）——CLI 把
+/// `Option` 缺省序列化成 null，记进签名会让「未传」与「显式传 null」混淆。
+/// 非对象 args → None（字段缺席，旧消费方行为不变）。
+fn args_shape_of(args: &serde_json::Value) -> Option<String> {
+    let obj = args.as_object()?;
+    let mut entries: Vec<(&str, &str)> = obj
+        .iter()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, v)| (k.as_str(), coarse_arg_type(v)))
+        .collect();
+    entries.sort_unstable();
+    Some(
+        entries
+            .into_iter()
+            .map(|(k, t)| format!("{k}:{t}"))
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
+
+/// JSON 值的粗类型（不取具体数值）：整数按可容纳范围粗分（u32/u64/i64），
+/// 其余按 JSON 形态命名（str/bool/f64/arr/obj/null）。
+fn coarse_arg_type(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "bool",
+        serde_json::Value::Number(n) => {
+            if n.is_f64() {
+                "f64"
+            } else if let Some(u) = n.as_u64() {
+                if u <= u32::MAX as u64 { "u32" } else { "u64" }
+            } else {
+                "i64"
+            }
+        }
+        serde_json::Value::String(_) => "str",
+        serde_json::Value::Array(_) => "arr",
+        serde_json::Value::Object(_) => "obj",
+    }
+}
+
 /// 追加一条工具调用记录到重放日志（d3a）。JSONL，行首键即 invocation_id
 /// （`grep <id> invocations.jsonl` 即索引）。写失败只 warn 不影响工具执行。
 /// bd e1p/dt1：尾部追加 cache_hit/wait_gen/pending/cold_start/retry_count——
 /// 旧消费者按键读取不受影响；retry_count = 同 id 在本 daemon 内的历史请求数。
+/// bd serena-rust-3bc6：追加**可选**字段 args_shape（参数键名 + 粗类型，零值）
+/// ——错误可按「哪个参数形态」归因（965 条 BAD_ARGS 人肉归因成本过高）。
 fn log_invocation(state: &AppState, rec: InvocationRecord<'_>) {
     // 记账先于路径判断：日志关断（空路径）时 /status 观测面仍计数。
     let retry_count = state
@@ -588,6 +646,9 @@ fn log_invocation(state: &AppState, rec: InvocationRecord<'_>) {
         "pending": rec.facts.pending,
         "cold_start": rec.cold_start,
         "retry_count": retry_count,
+        // bd serena-rust-3bc6：参数形状签名（键名 + 粗类型，零值）。
+        // Option<String> 走 serde：Some → 形状串，None（args 非对象）→ null。
+        "args_shape": rec.args_shape,
     });
     // shortcut: 每请求同步 open+append 在 tokio worker 上（perf-P2-2）——实测
     // /tools 平台 3.1k qps、现实 CLI 负载（19ms/次）余量 ~150×，非瓶颈；持久
@@ -682,6 +743,8 @@ pub fn not_found_tool(name: &str) -> Response {
         current_version: None,
         changed_since: None,
         candidates: None,
+        reason: None,
+        invocation_id: None,
     };
     (
         StatusCode::NOT_FOUND,
@@ -730,10 +793,21 @@ pub struct BatchResponse {
 /// `POST /batch`：并行执行工具数组，结果按请求顺序返回。生命周期与
 /// tools_post 同套（draining 503 / in_flight / note_activity）；空批与超限
 /// 走 200 + `{ok:false}` + 既有 BAD_ARGS 码——wire 契约 9 码不变。
-async fn batch_handler(State(state): State<AppState>, Json(req): Json<BatchRequest>) -> Response {
+async fn batch_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<BatchRequest>,
+) -> Response {
     if state.draining.load(std::sync::atomic::Ordering::Acquire) {
         return draining_response();
     }
+    // bd serena-rust-bhlb：batch 与 /tools 同款——失败响应带 invocation_id，
+    // 调用方可拿它重试（batch 请求体无 envelope，id 从 header 取，缺省生成）。
+    let invocation_id = headers
+        .get("X-Invocation-Id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+        .unwrap_or_else(new_invocation_id);
     // 尺寸校验在 in_flight 计数前：拒收不占排空窗口。
     let n = req.calls.len();
     if n == 0 || n > MAX_BATCH_SIZE {
@@ -751,6 +825,8 @@ async fn batch_handler(State(state): State<AppState>, Json(req): Json<BatchReque
             current_version: None,
             changed_since: None,
             candidates: None,
+            reason: None,
+            invocation_id: Some(invocation_id),
         };
         return (
             StatusCode::OK, // 工具级失败走 200（A5）；batch 尺寸违规同契约
@@ -772,21 +848,26 @@ async fn batch_handler(State(state): State<AppState>, Json(req): Json<BatchReque
     if let Some(root) = req.calls.last().map(|c| c.project_root.clone()) {
         *state.active_project.lock().unwrap() = Some(root);
     }
-    let results = run_batch(&state, req.calls).await;
+    let results = run_batch(&state, req.calls, &invocation_id).await;
     (StatusCode::OK, Json(BatchResponse { results })).into_response()
 }
 
 /// 并发执行（≤8 同时在飞）+ 顺序恢复：JoinSet 配 Semaphore 限流，收集
 /// (idx, result) 后按 idx 排序——JoinSet 完成序 ≠ 请求序。
-async fn run_batch(state: &AppState, calls: Vec<BatchCall>) -> Vec<BatchResult> {
+async fn run_batch(
+    state: &AppState,
+    calls: Vec<BatchCall>,
+    invocation_id: &str,
+) -> Vec<BatchResult> {
     let sem = Arc::new(tokio::sync::Semaphore::new(8));
     let mut set: tokio::task::JoinSet<(usize, BatchResult)> = tokio::task::JoinSet::new();
     for (idx, call) in calls.into_iter().enumerate() {
         let sem = Arc::clone(&sem);
         let sup = Arc::clone(&state.supervisor);
+        let invocation_id = invocation_id.to_owned();
         set.spawn(async move {
             let _permit = sem.acquire_owned().await.expect("semaphore never closed");
-            (idx, execute_batch_call(&sup, call).await)
+            (idx, execute_batch_call(&sup, call, &invocation_id).await)
         });
     }
     let mut results: Vec<(usize, BatchResult)> = Vec::with_capacity(set.len());
@@ -811,6 +892,8 @@ async fn run_batch(state: &AppState, calls: Vec<BatchCall>) -> Vec<BatchResult> 
                         current_version: None,
                         changed_since: None,
                         candidates: None,
+                        reason: None,
+                        invocation_id: Some(invocation_id.to_owned()),
                     }),
                 },
             )),
@@ -824,6 +907,7 @@ async fn run_batch(state: &AppState, calls: Vec<BatchCall>) -> Vec<BatchResult> 
 async fn execute_batch_call(
     sup: &Arc<dyn supervisor::SupervisorTrait>,
     call: BatchCall,
+    invocation_id: &str,
 ) -> BatchResult {
     // bd wy1：写类调用同样 detach —— batch_handler 的 run_batch JoinSet 在
     // 客户端断连（handler drop）时 abort 内含任务，写工具半途取消丢账；
@@ -856,7 +940,7 @@ async fn execute_batch_call(
             tool: call.tool,
             ok: false,
             value: None,
-            error: Some(wire_error_from_tool_error(&e)),
+            error: Some(wire_error_with_invocation(&e, invocation_id)),
         },
     }
 }
@@ -1841,6 +1925,157 @@ mod tests {
         assert_eq!(body["error"]["code"], "BAD_ARGS");
     }
 
+    /// bd serena-rust-bhlb：batch 失败结果同样带 invocation_id（与 /tools 同款
+    /// ——daemon HTTP 路径的失败响应一律可被调用方拿 id 去重试）。
+    #[tokio::test]
+    async fn batch_error_results_carry_invocation_id() {
+        let st = state("secret", MockSupervisor::echo_by_tool());
+        let (status, body) = oneshot_json(
+            router(st),
+            req_post_invocation(
+                "/batch",
+                Some("secret"),
+                "batch-id-3",
+                json!({"calls": [
+                    {"tool": "bad_gamma", "project_root": "D:/x", "args": {}, "lang": null},
+                ]}),
+            ),
+        )
+        .await;
+        assert_eq!(status, AxStatus::OK);
+        let body = body.expect("json body");
+        let results = body["results"].as_array().expect("results array");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["ok"], false);
+        assert_eq!(results[0]["error"]["invocation_id"], "batch-id-3");
+    }
+
+    // ── bd serena-rust-3bc6：invocations.jsonl 参数形状签名 ──
+
+    /// 纯函数层：类型映射全集 + null 视同未提供 + 非对象 args → None。
+    #[test]
+    fn args_shape_maps_types_and_drops_nulls() {
+        assert_eq!(
+            args_shape_of(&json!({
+                "s": "x", "i": 7, "neg": -1, "big": 4294967296u64,
+                "f": 1.5, "b": true, "arr": [1], "obj": {"k": 1},
+                "nul": null
+            })),
+            Some("arr:arr,b:bool,big:u64,f:f64,i:u32,neg:i64,obj:obj,s:str".to_owned())
+        );
+        // null 值视同未提供 → 键缺席（CLI 的 Option 缺省序列化成 null）。
+        assert_eq!(
+            args_shape_of(&json!({"a": null, "b": 1})),
+            Some("b:u32".to_owned())
+        );
+        // 空对象 → 空签名（字段在，值为 ""）。
+        assert_eq!(args_shape_of(&json!({})), Some(String::new()));
+        // 非对象 args → None（字段缺席）。
+        assert_eq!(args_shape_of(&json!(null)), None);
+        assert_eq!(args_shape_of(&json!([1, 2])), None);
+    }
+
+    /// args_shape 记「键名 + 粗类型」，**零值**：带独特标记的值不出现在账本行。
+    #[tokio::test]
+    async fn invocation_log_args_shape_records_types_but_no_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("invocations.jsonl");
+        let st = state_with_log("secret", MockSupervisor::ok(json!(null)), log.clone());
+        let (status, _) = oneshot_json(
+            router(st),
+            req_post(
+                "/tools/read-file",
+                Some("secret"),
+                json!({
+                    "project_root": "D:/x",
+                    "args": {
+                        "file": "ZZMARKERZZ/src/lib.rs",
+                        "start_line": 987654321,
+                        "text": "ZZCONTENTZZ"
+                    }
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, AxStatus::OK);
+        let rows = read_log(&log);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0]["args_shape"], "file:str,start_line:u32,text:str",
+            "只记键名 + 粗类型"
+        );
+        // 值零留存：路径 / 文本 / 数字都不得进账本行。
+        let raw = std::fs::read_to_string(&log).unwrap();
+        assert!(!raw.contains("ZZMARKERZZ"), "{raw}");
+        assert!(!raw.contains("ZZCONTENTZZ"), "{raw}");
+        assert!(!raw.contains("987654321"), "{raw}");
+    }
+
+    /// 同一工具的两种参数形态 → 两个不同 args_shape（错误可按形态归因）。
+    #[tokio::test]
+    async fn invocation_log_args_shape_distinguishes_param_forms_of_same_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("invocations.jsonl");
+        let st = state_with_log(
+            "secret",
+            MockSupervisor::ok_repeat(json!(null)),
+            log.clone(),
+        );
+        let router = router(st);
+        let call = |args: serde_json::Value| {
+            req_post(
+                "/tools/read-file",
+                Some("secret"),
+                json!({"project_root": "D:/x", "args": args}),
+            )
+        };
+        // 同形态两次 + 异形态一次。
+        oneshot_json(router.clone(), call(json!({"file": "a.rs"}))).await;
+        oneshot_json(router.clone(), call(json!({"file": "a.rs"}))).await;
+        oneshot_json(router, call(json!({"file": "a.rs", "line": 7}))).await;
+        let rows = read_log(&log);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["args_shape"], "file:str");
+        assert_eq!(rows[1]["args_shape"], "file:str");
+        assert_eq!(rows[2]["args_shape"], "file:str,line:u32");
+        assert_ne!(rows[0]["args_shape"], rows[2]["args_shape"]);
+    }
+
+    /// 既有字段一字未改 + 新字段可选（args 非对象 → null，不影响旧消费方）。
+    #[tokio::test]
+    async fn invocation_log_keeps_existing_fields_and_makes_args_shape_optional() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("invocations.jsonl");
+        let st = state_with_log("secret", MockSupervisor::ok(json!(null)), log.clone());
+        oneshot_json(
+            router(st),
+            req_post(
+                "/tools/overview",
+                Some("secret"),
+                json!({"project_root": "D:/x", "args": {}}),
+            ),
+        )
+        .await;
+        let rows = read_log(&log);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        // 既有字段全在（语义未改）。
+        assert!(row["invocation_id"].is_string());
+        assert!(row["ts_ms"].is_u64());
+        assert_eq!(row["tool"], "overview");
+        assert_eq!(row["project_root"], "D:/x");
+        assert_eq!(row["ok"], true);
+        assert!(row["error_code"].is_null());
+        assert!(row["duration_ms"].is_u64());
+        assert_eq!(row["cache_hit"], false);
+        assert!(row["wait_gen"].is_null());
+        assert!(row["pending"].is_null());
+        assert!(row["cold_start"].is_boolean());
+        assert_eq!(row["retry_count"], 0);
+        // 新字段：空 args → 空签名（无键可记），字段仍存在。
+        assert_eq!(row["args_shape"], "");
+    }
+
     // ── bd e1p/dt1：invocations.jsonl 观测字段 ──
 
     /// 追加字段形状：cache_hit/wait_gen/pending/cold_start/retry_count 恒在；
@@ -1898,6 +2133,108 @@ mod tests {
         assert_eq!(rows[1]["wait_gen"], 4);
         assert_eq!(rows[0]["retry_count"], 0, "首见 = 0");
         assert_eq!(rows[1]["retry_count"], 1, "同 id 第二次请求 = 1（bd dt1）");
+    }
+
+    /// bd serena-rust-bhlb：失败响应带本次 invocation_id（调用方拿它去重试）。
+    #[tokio::test]
+    async fn error_response_carries_invocation_id() {
+        let st = state(
+            "secret",
+            MockSupervisor::err(supervisor::ToolError::BadArgs {
+                detail: "missing pattern".into(),
+            }),
+        );
+        let (status, body) = oneshot_json(
+            router(st),
+            req_post_invocation(
+                "/tools/find-symbol",
+                Some("secret"),
+                "retry-me-1",
+                json!({"project_root": "D:/x", "args": {}}),
+            ),
+        )
+        .await;
+        assert_eq!(status, AxStatus::OK, "工具级失败走 200");
+        let body = body.expect("json body");
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["error"]["invocation_id"], "retry-me-1");
+        // 非 retryable → 不带重试指引（hint 语义不变：仅特定码带 hint）。
+        assert!(body["error"].get("hint").is_none(), "{body}");
+    }
+
+    /// bd serena-rust-bhlb：retryable 失败的载荷带「复用同一 --invocation-id 重试」
+    /// 指引——调用方照做，账本 retry_count 才会增长（重试风暴可观测）。
+    #[tokio::test]
+    async fn retryable_error_response_carries_retry_hint_with_invocation_id() {
+        let st = state(
+            "secret",
+            MockSupervisor::err(supervisor::ToolError::Core(
+                supervisor::CoreErrorWire::Timeout {
+                    method: "textDocument/definition".into(),
+                    secs: 30,
+                },
+            )),
+        );
+        let (status, body) = oneshot_json(
+            router(st),
+            req_post_invocation(
+                "/tools/def",
+                Some("secret"),
+                "retry-me-2",
+                json!({"project_root": "D:/x", "args": {}}),
+            ),
+        )
+        .await;
+        assert_eq!(status, AxStatus::OK);
+        let body = body.expect("json body");
+        assert_eq!(body["error"]["code"], "LS_TIMEOUT");
+        assert_eq!(body["error"]["retryable"], true);
+        assert_eq!(body["error"]["invocation_id"], "retry-me-2");
+        let hint = body["error"]["hint"]
+            .as_str()
+            .expect("retryable 必须带 hint");
+        assert!(hint.contains("--invocation-id retry-me-2"), "got: {hint}");
+    }
+
+    /// bd serena-rust-bhlb：同一 invocation_id 二次请求 → 账本 retry_count ≥ 1
+    /// （调用方复用 id 重试的可见性闭环）。
+    #[tokio::test]
+    async fn same_invocation_id_twice_increments_retry_count_in_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("invocations.jsonl");
+        let mut st1 = state_with_log(
+            "secret",
+            MockSupervisor::err(supervisor::ToolError::BadArgs {
+                detail: "missing pattern".into(),
+            }),
+            log.clone(),
+        );
+        let st2 = state_with_log(
+            "secret",
+            MockSupervisor::err(supervisor::ToolError::BadArgs {
+                detail: "missing pattern".into(),
+            }),
+            log.clone(),
+        );
+        st1.obs = st2.obs.clone();
+        let mk = || {
+            req_post_invocation(
+                "/tools/find-symbol",
+                Some("secret"),
+                "storm-id-7",
+                json!({"project_root": "D:/x", "args": {}}),
+            )
+        };
+        for st in [st1, st2] {
+            let (status, body) = oneshot_json(router(st), mk()).await;
+            assert_eq!(status, AxStatus::OK);
+            let body = body.expect("json body");
+            assert_eq!(body["error"]["invocation_id"], "storm-id-7");
+        }
+        let rows = read_log(&log);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["retry_count"], 0, "首见 = 0");
+        assert_eq!(rows[1]["retry_count"], 1, "同 id 二次 = 1（重试可见）");
     }
 
     /// 失败调用：错误码入 recent_errors 环，status 四字段形状（bd 7tk）。

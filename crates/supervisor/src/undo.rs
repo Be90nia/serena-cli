@@ -265,6 +265,7 @@ pub(crate) const WRITE_TOOLS: &[&str] = &[
     "insert-at-line",
     "replace-lines",
     "delete-lines",
+    "fuzzy-edit",
     "create-text-file",
 ];
 

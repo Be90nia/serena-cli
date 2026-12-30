@@ -177,6 +177,13 @@ async fn lang_override_skips_root_probe() {
 /// 批2-A：语义工具渐进首答——就绪预算耗尽 → 降级返回（degraded=semantic-pending
 /// + warmup 标记 + warning），不再死等；降级结果不入缓存（就绪后重查可拿全量）。
 /// 1ms 预算必超时（进程间往返 >1ms），不依赖冷启动时长 → 稳定。真 clangd。
+///
+/// GH#4 兜底合并（wssym 未就绪 → docsyn 层合并 + syntax-only 标注）的触发依赖
+/// wssym 真超时/真回空——clangd 预热后对 2 文件项目应答 <1ms，任何正预算都
+/// 赢不了 tokio 计时器竞态（0ms 实测同样，计时器粒度）→ 集成级确定性触发不可
+/// 得，接线覆盖走真机 e2e（大仓 RA 冷启 + SERENA_WARMUP_TIMEOUT_MS=1）。代码级
+/// 覆盖 = `docsym_fallback_hits`（lib.rs 单测）+ syntax-only wire 形态（attach
+/// 单测）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn find_symbol_degrades_to_semantic_pending_when_budget_expires() {
     if !has_clangd() {
@@ -207,8 +214,10 @@ async fn find_symbol_degrades_to_semantic_pending_when_budget_expires() {
         "人话 warning 必须在场（超时 warming / 请求失败 / 暖机窗口任一形态）: {warning}"
     );
 
-    // 就绪后重查（默认预算）：不再降级且有真结果（降级路径未污染缓存）。
+    // 就绪后重查（默认预算）：收敛到全量非降级结果（降级路径未污染缓存）。
     // clangd 小 fixture 就绪需数秒——轮询直到命中（同 partial-failure 测试形态）。
+    // GH#4：wssym 未就绪窗口可能先拿到 docsyn 兜底结果（syntax-only 标注）——
+    // 收敛判据升级为「全量非降级命中」；降级快照不入缓存 ⇒ 就绪后重查必达。
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         // clangd 把 TU 加进 workspace/symbol 索引需要 didOpen（既有测试同款预热：
@@ -219,16 +228,12 @@ async fn find_symbol_degrades_to_semantic_pending_when_budget_expires() {
             .tool_find_symbol(&root, "alpha_func", 50, None)
             .await
             .expect("warm requery");
-        if !hits.is_empty() {
-            assert!(
-                degraded.is_none(),
-                "warm requery must not degrade: {degraded:?}"
-            );
+        if !hits.is_empty() && degraded.is_none() {
             break;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "warm requery never hit within 60s (degraded cache pollution?)"
+            "warm requery never hit without degrade within 60s (degraded cache pollution?)"
         );
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }

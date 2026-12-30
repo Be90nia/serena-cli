@@ -22,7 +22,7 @@ use lsp_types::InitializeParams;
 
 use crate::{
     LanguageId, LanguageServerAdapter, ProjectCtx, ProjectRootSlot, RequestHooks,
-    not_installed_error, which_no_unc,
+    not_installed_error, ts_crash, which_no_unc,
 };
 
 const READY_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -119,7 +119,12 @@ impl LanguageServerAdapter for TypescriptLanguageServerAdapter {
         PROBE_ROOT.set(root);
     }
 
-    async fn on_server_ready(&self, session: &lsp_core::session::Session) -> anyhow::Result<()> {
+    /// `Arc` 变体覆写（trait 默认转发 [`Self::on_server_ready`]）：ts_crash 记账按
+    /// 会话指针身份，需要 `Arc` 才能降级为 `Weak`。
+    async fn on_session_ready(
+        &self,
+        session: &std::sync::Arc<lsp_core::session::Session>,
+    ) -> anyhow::Result<()> {
         // didOpen languageId per-file 覆盖（↖ mirror: typescript_language_server.py
         // @7a296833 `_get_language_id_for_file`：.tsx→typescriptreact / .jsx→
         // javascriptreact——不发对值则符号 range 在多行 JSX 处截断；deno.rs 先例）。
@@ -128,6 +133,11 @@ impl LanguageServerAdapter for TypescriptLanguageServerAdapter {
             ("tsx", "typescriptreact"),
             ("jsx", "javascriptreact"),
         ]);
+        // ↖ mirror: typescript_language_server.py@abb0a0f0 crash 检测接线（#1848；
+        // @187faa23 的 latch 前置由 [`Self::wait_for_cross_file_index`] 承担）：
+        // tsserver 异常退出只有 wrapper 的 window/logMessage(Error) 自报一条路，
+        // 不查则 crash 后跨文件查询恒空伪装成功。
+        ts_crash::arm(session);
         // 探针必须用 root 下真实文件：虚拟 URI 不触发 tsserver 的项目 lazy-load，
         // 首个真实工具请求就得独自承担全量扫描（cold-start hang 同根因，
         // 见 local/cold-start-hang-diagnosis.md）。失败也返回 Ok 让 supervisor 放行。
@@ -166,7 +176,18 @@ impl LanguageServerAdapter for TypescriptLanguageServerAdapter {
     ///          `$/progress` token（后开的新文件/新项目触发新一轮索引）则继续 drain；
     ///          旧版只有首查 latch，后续查询对在飞索引视而不见 → references 静默
     ///          空/部分。超时 warn 后放行（上游 permissive 语义）。
-    async fn wait_for_cross_file_index(&self, session: &lsp_core::session::Session) {
+    async fn wait_for_cross_file_index(
+        &self,
+        session: &std::sync::Arc<lsp_core::session::Session>,
+    ) {
+        // ↖ mirror: @187faa23 —— 检测前置于 latch：首查等待之后才观察到的 crash
+        // 否则永不上抛，查询以空结果伪装完成。出口 Δ：shutdown 打 Failed（后继
+        // 请求可见 Terminated + supervisor 重拉），上游等价物为逐查询 raise。
+        if let Some(cause) = ts_crash::take_crash(session) {
+            tracing::error!("typescript: {cause}; failing the session so requests error visibly");
+            session.shutdown().await;
+            return;
+        }
         let completed = if session.take_cross_file_first_query() {
             // 首查：等索引开始并 drain，或 grace 内证明无需索引。
             session
@@ -297,6 +318,7 @@ impl TypescriptLanguageServerAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::LanguageServerAdapter;
     use std::sync::Mutex;
 
     /// PROBE_ROOT 是进程级静态槽：cargo test 默认多线程并行，「set→use」会被另一

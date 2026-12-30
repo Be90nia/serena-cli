@@ -14,6 +14,8 @@ fixtures/typescript_demo/node_modules/
 
 # 本地工作材料(验收脚本/报告/日志/探针——不进 git)
 local/
+# 验收 e2e 存证（切片 verify 落点，PM 材料不进 git）
+verify/
 
 # jdtls per-project workspace data (auto-created at project root)
 .jdtls_workspace/

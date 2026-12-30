@@ -45,7 +45,7 @@ use serde_json::{Value, json};
 
 use crate::{
     LanguageId, LanguageServerAdapter, ProjectCtx, ProjectRootSlot, RequestHooks,
-    not_installed_error, which_no_unc,
+    not_installed_error, ts_crash, which_no_unc,
 };
 
 /// 主 LS 就绪探针超时（documentSymbol 对真实 .astro）。
@@ -331,6 +331,11 @@ impl LanguageServerAdapter for AstroAdapter {
             ("mjs", "javascript"),
             ("cjs", "javascript"),
         ]);
+        // ↖ mirror: typescript_language_server.py@abb0a0f0 crash 检测（#1848；上游
+        // AstroTypeScriptServer 继承 TS 基类机制）：伴生 tsls 的 tsserver 异常退出
+        // 只有 window/logMessage(Error) 自报一条路。消费方 = typescript adapter 的
+        // cross-file waiter（伴生会话 language_id 归 typescript 门路由）。
+        ts_crash::arm(&companion);
 
         // 2. 双向 configuration 应答 + 主 LS 的 applyEdit 拒绝（rename 时 astro LS
         //    发 workspace/applyEdit，回 {applied:false} ↖ mirror 上游 handler）。
@@ -413,7 +418,12 @@ impl LanguageServerAdapter for AstroAdapter {
     ///          `_wait_for_cross_file_references_if_needed`
     ///          ↖ mirror: @cf54869a 修订 —— 首查 latch 后，后续查询若仍有在飞
     ///          `$/progress` token 则继续 drain。超时 warn 后放行（上游 permissive）。
-    async fn wait_for_cross_file_index(&self, session: &lsp_core::session::Session) {
+    async fn wait_for_cross_file_index(
+        &self,
+        session: &std::sync::Arc<lsp_core::session::Session>,
+    ) {
+        // 本 waiter 服务主 astro LS（上游 SolidLanguageServer 系，无 tsserver crash
+        // 面）；伴生 tsls 的 crash 记录由 typescript adapter 的 waiter 消费。
         let completed = if session.take_cross_file_first_query() {
             // 首查：等索引开始并 drain，或 grace 内证明无需索引。
             session

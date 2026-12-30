@@ -131,6 +131,29 @@ pub(crate) fn load_external(path: &Path) -> Option<spec::ServersToml> {
 /// 逐条 warn 一行；负 priority = 显式让位内置，不告警。扩展名撞内置路由时内置优先，
 /// external 条目间互撞时命中未定义——均 warn 提醒。
 fn warn_external_conflicts(ext: &spec::ServersToml) {
+    let mut lines = Vec::new();
+    collect_conflict_warnings(ext, &CONFLICT_WARNINGS_EMITTED, &mut lines);
+    for line in lines {
+        eprintln!("{line}");
+    }
+}
+
+/// 进程级「已告警」位（bd serena-rust-fdwb ①）：首次加载收编全部冲突警告，后续
+/// 加载静默——`EXTERNAL` LazyLock 主路径天然每进程一次，此位兜住 `external_entries`
+/// fresh-load（ls-use 写后读需见新值）绕过缓存的重打（实测同命令 14 行）。
+static CONFLICT_WARNINGS_EMITTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 警告行收集（注入位可测锚）：首个拿到 `emitted` 的调用者产出全部警告行，后续
+/// 调用得空——「重复加载只告一次」的判据本体。
+fn collect_conflict_warnings(
+    ext: &spec::ServersToml,
+    emitted: &std::sync::atomic::AtomicBool,
+    out: &mut Vec<String>,
+) {
+    if emitted.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let mut seen_exts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for (eid, es) in &ext.servers {
         if es.priority >= 0
@@ -142,22 +165,22 @@ fn warn_external_conflicts(ext: &spec::ServersToml) {
                         .any(|l| es.languages.iter().any(|el| el.eq_ignore_ascii_case(l)))
             })
         {
-            eprintln!(
+            out.push(format!(
                 "warning: external-servers.toml `[servers.{eid}]` (priority {}) overrides built-in `[servers.{bid}]`",
                 es.priority
-            );
+            ));
         }
         for e in &es.extensions {
             let key = e.trim_start_matches('.').to_lowercase();
             if crate::EXT_TABLE.iter().any(|(be, _)| *be == key) {
-                eprintln!(
+                out.push(format!(
                     "warning: external-servers.toml `[servers.{eid}]` extension `.{key}` shadows built-in routing (built-in wins)"
-                );
+                ));
             }
             if !seen_exts.insert(key) {
-                eprintln!(
+                out.push(format!(
                     "warning: external-servers.toml `[servers.{eid}]` declares a duplicate extension; routing pick is unspecified"
-                );
+                ));
             }
         }
     }
@@ -599,6 +622,41 @@ pub fn platform_key(os: Os, arch: ls_runtime::deps::Arch) -> String {
     format!("{os}-{arch}")
 }
 
+/// 平台产物判定（bd serena-rust-yv7z）：该条目在给定平台**有无可用产物**。
+///
+/// - `download` 类：按 `url_per_platform` 判定——无该平台 URL = 上游没发这个平台的
+///   构建（不是「用户没装」）。
+/// - 其余安装形态（path_only / npm / uvx / dotnet / gem / source）：产物不按平台
+///   分发（用户自装或包管理器现取）→ 恒 `true`。
+pub fn platform_artifact_available(
+    spec: &ServerSpec,
+    os: Os,
+    arch: ls_runtime::deps::Arch,
+) -> bool {
+    let key = platform_key(os, arch);
+    // PM 代修（1 行，铁律 1 例外：单文件/无新依赖/不动公共 API）：scrutinee 取
+    // `&str` 形态，否则模式里的 `"download"` 字面量（`&'static str`）与
+    // `&String` 不匹配 → E0308（rustc 的 span 误指到下一行的 `contains_key`）。
+    match (spec.install.as_str(), &spec.download) {
+        ("download", Some(dl)) => dl.url_per_platform.contains_key(&key),
+        _ => true,
+    }
+}
+
+/// 「本平台无产物」消息（bd serena-rust-yv7z）。
+///
+/// 与「未安装」严格分流：**禁** "not installed" 措辞、**禁**暗示去装一个上游根本没
+/// 发这个平台的 LS——那会把用户导向永远失败的重装循环。出路只有两条：换一个支持该
+/// 平台的 LS，或注册自己已有的二进制。
+fn no_artifact_error(lang: &str, id: &str, key: &str) -> String {
+    format!(
+        "language server `{id}` has no published artifact for platform `{key}` — \
+         this platform is not supported for this language (not a missing installation); \
+         either use a language whose server ships for this platform, or register your \
+         own build with `serena-cli ls-use {lang} <absolute-path-to-ls-binary>`"
+    )
+}
+
 /// `ServerSpec → InstallSpec`（per-platform 解析；本层唯一映射点）。
 pub fn to_install_spec(
     spec: &ServerSpec,
@@ -848,13 +906,29 @@ pub fn ensure_launch(
 
     match spec.kind_table() {
         Some(crate::spec::KindRef::PathOnly(po)) => {
-            // PATH 探测（复用 ls-adapters 查找，去 UNC）。
+            // PATH 探测（复用 ls-adapters 查找，去 UNC + 常见安装目录兜底）。
             if let Some(found) = ls_adapters::which_path(&po.binary_name) {
                 let expanded = expand_exec(&spec.exec, &found);
                 return Ok((found, expanded));
             }
+            // bd serena-rust-yv7z：未命中 → 给**可直接粘贴的绝对路径**注册写法
+            // （用户自己猜 `%USERPROFILE%\.local\bin` 是盲测实录的主要卡点）。
+            let candidates = ls_adapters::candidate_install_paths(&po.binary_name);
+            let paths = if candidates.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; searched absolute paths: {}",
+                    candidates
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
             Err(format!(
-                "missing runtime `{}` not on PATH: {}",
+                "missing runtime `{}` not on PATH: {}{paths}; register it with \
+                 `serena-cli ls-use {lang} <absolute-path>`",
                 po.binary_name,
                 po.hint()
             ))
@@ -927,6 +1001,12 @@ pub fn ensure_launch(
         Some(crate::spec::KindRef::Download(dl)) => {
             let os = Os::current();
             let arch = ls_runtime::deps::Arch::current();
+            // bd serena-rust-yv7z：本平台无产物 ≠ 未安装——上游没发这个平台的构建，
+            // 提示用户去装一个永远装不上的 LS 是死路。判据先行（download 类按
+            // url_per_platform），文案分流在 `no_artifact_error`。
+            if !platform_artifact_available(spec, os, arch) {
+                return Err(no_artifact_error(lang, id, &platform_key(os, arch)));
+            }
             let install_spec = to_install_spec(spec, id, os, arch)?;
             let cache_root = dirs_cache_root();
             // 安装目录缓存命中（未触网）：{cache_root}/{id}/{version}/{bin_path}。
@@ -1684,6 +1764,33 @@ package = "@vue/language-server"
         );
     }
 
+    /// fdwb ①：重复加载只告一次——首个调用者收编全部冲突警告行，后续调用得空
+    ///（`external_entries` fresh-load 绕过 `EXTERNAL` LazyLock 的去重锚）。
+    #[test]
+    fn conflict_warnings_emitted_exactly_once_per_process_bit() {
+        let ext = parse(
+            "[servers.kotlin]\nlanguages = [\"kotlin\"]\nextensions = [\".kt\"]\n\
+             install = \"path_only\"\n[servers.kotlin.path_only]\nbinary_name = \"kls.exe\"\ninstall_hint = \"x\"\n",
+        )
+        .expect("valid synthetic external table");
+        let bit = std::sync::atomic::AtomicBool::new(false);
+        let mut first = Vec::new();
+        collect_conflict_warnings(&ext, &bit, &mut first);
+        assert!(
+            first
+                .iter()
+                .any(|l| l.contains("[servers.kotlin]") && l.contains("overrides built-in")),
+            "首次加载必须有覆盖警告: {first:?}"
+        );
+        assert!(
+            first.iter().any(|l| l.contains("shadows built-in routing")),
+            "首次加载必须有扩展名影子警告: {first:?}"
+        );
+        let mut second = Vec::new();
+        collect_conflict_warnings(&ext, &bit, &mut second);
+        assert!(second.is_empty(), "重复加载不得重打: {second:?}");
+    }
+
     /// §2 extension 路由核心：小写命中条目 `languages[0]`；大小写不敏感；未命中 None。
     #[test]
     fn match_external_ext_routes_to_first_language() {
@@ -2076,5 +2183,84 @@ install_hint = \"y\"
         assert!(!valid_block_id("../evil"));
         assert!(!valid_block_id("my.dsl"));
         assert!(!valid_block_id("a b"));
+    }
+
+    // ---- bd serena-rust-yv7z：平台产物判定 + 「未安装」vs「本平台无产物」分流 ----
+
+    /// toml（taplo）条目在 windows-x86_64 无产物（servers.toml 只登记 unix 组
+    /// URL）→ 判「本平台无产物」而非「未安装」。
+    #[test]
+    fn platform_artifact_available_distinguishes_unsupported_platform() {
+        let (id, spec) = builtin_spec_for("toml").expect("toml 条目在表内");
+        assert!(
+            !platform_artifact_available(spec, Os::Windows, ls_runtime::deps::Arch::X86_64),
+            "[{id}] windows-x86_64 无产物 → 判 false"
+        );
+        // unix 组有产物 → true（不能把「本机没装」误判成「平台不支持」）。
+        assert!(platform_artifact_available(
+            spec,
+            Os::Linux,
+            ls_runtime::deps::Arch::X86_64
+        ));
+    }
+
+    /// 非 download 形态（path_only/npm/uvx…）不按平台分发产物 → 恒 true
+    /// （否则 path_only 语言会被误报成「本平台不支持」）。
+    #[test]
+    fn platform_artifact_available_true_for_non_download_kinds() {
+        let po = parse(
+            "[servers.p]\nlanguages = [\"p\"]\ninstall = \"path_only\"\n\
+             [servers.p.path_only]\nbinary_name = \"p\"\ninstall_hint = \"h\"\n",
+        )
+        .unwrap();
+        assert!(platform_artifact_available(
+            &po.servers["p"],
+            Os::Windows,
+            ls_runtime::deps::Arch::Aarch64
+        ));
+    }
+
+    /// 「本平台无产物」消息：禁 "not installed" 措辞、禁暗示去装不存在的 LS，
+    /// 且给出 `ls-use` 注册出路。
+    #[test]
+    fn no_artifact_error_message_has_no_not_installed_wording() {
+        let msg = no_artifact_error("toml", "toml", "windows-x86_64");
+        assert!(
+            !msg.contains("not installed"),
+            "禁 'not installed' 措辞: {msg}"
+        );
+        assert!(
+            !msg.contains("serena-cli install"),
+            "禁暗示去装一个上游没发的 LS: {msg}"
+        );
+        assert!(
+            msg.contains("no published artifact")
+                && msg.contains("windows-x86_64")
+                && msg.contains("serena-cli ls-use toml"),
+            "消息须自述「本平台无产物」+ 给注册出路: {msg}"
+        );
+    }
+
+    /// ensure_launch 真机路径：toml 在本平台无产物 → 错误消息走「无产物」类，
+    /// 不带 "not installed"。
+    #[test]
+    fn ensure_launch_reports_no_artifact_for_unsupported_platform() {
+        // 用平台判定函数直接验证 toml 条目在本平台的分支（测试机平台各异，
+        // 故只在「本平台确无产物」时断言）。
+        let (id, spec) = builtin_spec_for("toml").expect("toml 条目在表内");
+        let os = Os::current();
+        let arch = ls_runtime::deps::Arch::current();
+        if platform_artifact_available(spec, os, arch) {
+            return; // 本平台有产物 → 不适用本断言
+        }
+        let err = ensure_launch("toml", None, false, false).expect_err("无产物 → Err");
+        assert!(
+            !err.contains("not installed"),
+            "禁 'not installed' 措辞: {err}"
+        );
+        assert!(
+            err.contains("no published artifact") && err.contains(id),
+            "须自述「本平台无产物」并点名条目: {err}"
+        );
     }
 }

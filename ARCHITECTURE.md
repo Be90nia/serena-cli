@@ -574,6 +574,8 @@ flowchart LR
 | `DAEMON_DRAINING` | daemon 排空关停中（ShutdownDraining 收尾窗口），拒绝新请求；仅出现在 503 body，不产生于 ToolError 映射（ADR-0008，bd xvs7）。CLI 客户端 ≤5s 窗口自愈、超窗 rc=3（bd serena-rust-g0m） | false | 3 |
 | `AMBIGUOUS_SYMBOL` | 裸符号名写寻址命中多候选，写已拒绝（绝不静默取首个，GitHub Be90nia/serena-cli#1 / ADR-0013）。适用 `replace-body` / `replace-text-in-symbol` / `insert-text-{before,after}-symbol` / `delete-text-in-symbol`。wire 附结构化 `candidates:[{name,kind,start_line,start_col,end_line,end_col,container[]}]`（1-based 坐标 + documentSymbol 容器链）+ `hint`（`--line/--col` 消歧指引）；坐标消歧成功 → 精准写入 + 响应 `warning` 列同名候选数（ADR-0013） | false（消歧后重放） | 2（usage 桶） |
 
+> **`reason` 可选判别字段**（bd serena-rust-jjn4）：`BAD_ARGS` 载荷可附 `reason`，同码不同因的场景由消费方按 reason 机器可读分流（如 `symbol_not_found` 符号名不存在 / `position_out_of_range` 位置或范围越界）；缺省省略该字段（向后兼容），既有 `code`/`message`/`retryable` 三键语义不变。同批错误分类配套（bd serena-rust-w1pp / 4fnm）：spawn 确定性失败（本平台无产物 / InvalidSpec）归 `LS_NOT_INSTALLED`（非 retryable）且不进 failure memo，其 message 前缀按根因分化为 "unavailable"（禁说 "not installed"）；能力型工具（document-link / moniker / format-range / inlay-hint / find-implementations / safe-delete-symbol）遇 `-32601` 归 `BAD_ARGS`（"language server does not support …"）。
+
 HTTP 层错误保留给传输语义：`404` 未知工具名、`503` daemon 关停中。**工具级失败走 200 + `{ok:false}`**，让 CLI 的分支只看 JSON，不看状态码二次判错。CLI exit：0 成功 / 1 工具失败（非 retryable）/ 2 用法错误 / 3 daemon 或传输故障（含 daemon 拉起失败）/ 4 `wait-ready` 超时（bd serena-rust-55m）/ 5 retryable 工具失败（瞬态可直接重试，bd 719——此前与 1 合桶，agent 需读 body 才知可重试）。转发路径对 `503 DAEMON_DRAINING`（stop-all 后 reaper 收尾窗口）做客户端侧自愈：≤5s 窗口内每 300ms 重试一次完整链路（重新探活 + lazy-spawn），超窗仍 draining 则原样报错 rc=3（bd serena-rust-g0m）。
 
 ### 6.4 daemon 环境变量（bd serena-rust-j8b / 7rh）

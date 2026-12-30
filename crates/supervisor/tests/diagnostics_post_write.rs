@@ -9,11 +9,13 @@
 //! 与 `diagnostics.rs::diagnostics_returns_error_on_bad_code` 共用同一 fixture 模式
 //! （类型错误 `const char* = int`）。无 clangd 即 skip（不构成 false failure）。
 //!
-//! **契约演进（perf-P1-1，d77b8f8）**：响应路径不再同步等 version 确认（旧行为
-//! replace-body p50=3029ms）——`post_diag_for_write` 恒返回 `{items:[], pending:true}`
-//! 快照，经 tfa3 瘦身压成 `"pending"` 字符串；确认动作走后台异步回查（仅 tracing
-//! 留痕）+ AI 显式 `diagnostics` 查询（wait_gen 通道）。本测试相应分两段：响应
-//! 挂字段形态 + 写后诊断经 `tool_diagnostics` 端到端确认可达。
+//! **契约演进（S1 写门消费，bd serena-rust-qyya / GH#9）**：perf-P1-1 的「立返
+//! pending + 后台回查」被盲测判为体验税（写后 items 已含 error 仍 applied:true，
+//! E0063 累积到 cargo 才暴露）。现恢复响应内同步确认（`tool_diagnostics(None)`
+//! 既有 5s push 窗 + pull 兜底）：确认快照原样挂载（pending:false + 非空 items）
+//! 并附计数 `diagnostics_errors`（error 级总数）与 `diagnostics_errors_new`
+//! （写前基线对比的新增数；基线未确认时缺席）。本测试相应分两段：响应消费形态
+//! + 写后诊断经 `tool_diagnostics` 端到端确认可达。
 
 use std::path::PathBuf;
 
@@ -80,16 +82,37 @@ async fn post_write_diagnostics_appears_in_tool_result() {
         .await
         .expect("replace-lines OK");
 
-    // 段 1（响应形态，perf-P1-1 契约）：响应路径不等确认——恒 pending 快照经
-    // tfa3 瘦身压成 "pending" 字符串（键必存在，写后反馈通道挂账）。
+    // 段 1（响应形态，S1 写门消费契约）：响应路径同步确认——clangd 对非法语法
+    // 必推错误 → 确认快照原样挂载（pending:false + 非空 items）+ 计数 ≥1。
     let diag = result
         .get("post_write_diagnostics")
         .expect("post_write_diagnostics 必须存在");
     assert_eq!(
-        diag,
-        &serde_json::json!("pending"),
-        "响应路径瘦身契约 = \"pending\" 字符串（确认走后台/显式查询）；got: {result}"
+        diag.get("pending").and_then(|v| v.as_bool()),
+        Some(false),
+        "确认快照必须 pending:false（items 即权威）；got: {result}"
     );
+    let receipt_items = diag
+        .get("items")
+        .and_then(|v| v.as_array())
+        .expect("确认快照必须带 items");
+    assert!(
+        !receipt_items.is_empty(),
+        "非法语法必带非空 items；got: {result}"
+    );
+    let errs = result
+        .get("diagnostics_errors")
+        .and_then(|v| v.as_u64())
+        .expect("确认成功必须带 diagnostics_errors 计数");
+    assert!(errs >= 1, "items 含 error 级 → 计数 ≥1；got: {result}");
+    if let Some(new) = result
+        .get("diagnostics_errors_new")
+        .and_then(|v| v.as_u64())
+    {
+        assert!(new <= errs, "新增数不得超总数；got: {result}");
+    }
+    // （diagnostics_errors_new 在基线未确认时缺席——既有 pending 双态语义，
+    // 见 post_diag_for_write_consumed doc；presence 不强断言防冷启动 flake。）
 
     // 段 2（端到端确认）：clangd 对非法语法必推非空错误——显式 `diagnostics`
     // 查询（wait_gen 自动基线 = 入口 generation+1）必须拿到已确认的新鲜诊断。

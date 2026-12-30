@@ -68,6 +68,25 @@ const PROBE_FALLBACK: &str = "file:///__vue_ls_ready_probe__";
 /// 懒式按需打开等真撞上大仓库再说。
 const MAX_VUE_FILES: usize = 200;
 
+/// didOpen languageId per-file 覆盖 —— 主/伴生两会话共用一表（↖ mirror:
+/// vue_language_server.py@abb0a0f0 `_get_language_id_for_file`（主 LS 与
+/// VueTypeScriptServer 两处同款映射）↖ mirror: @0a86d3ec，#2066/#1436 ——
+/// .tsx/.jsx 必须用 *react id：plain typescript/javascript 让 JSX 按 TS 解析，
+/// symbol range 在首个多行 JSX 表达式处静默截断；.vue 以 "vue" 打开是伴生侧
+/// Volar plugin 激活前提）。上游函数级 fallback（主 "typescript" / 伴生 "vue"）
+/// 表内不可表达，由 set_language_id 基础值承担。单测锁字面量。
+const LANGUAGE_IDS: &[(&str, &str)] = &[
+    ("vue", "vue"),
+    ("tsx", "typescriptreact"),
+    ("jsx", "javascriptreact"),
+    ("ts", "typescript"),
+    ("mts", "typescript"),
+    ("cts", "typescript"),
+    ("js", "javascript"),
+    ("mjs", "javascript"),
+    ("cjs", "javascript"),
+];
+
 /// 当前会话项目 root 表（per-project 键化，bd serena-rust-4y6）。adapter 是零字段
 /// 单例存不了实例状态 —— 会话级数据放静态槽，由 supervisor::session_for 在
 /// `on_server_ready` 前经 `set_project_root` 写入（读侧无键，走 get_last 相邻语义）。
@@ -373,6 +392,11 @@ impl LanguageServerAdapter for VueAdapter {
         })?;
         // 伴生也要 didOpen .vue 文件（跨文件引用），languageId 必须是 "vue"。
         companion.set_language_id(LanguageId::Vue.as_str());
+        // JSX 两态映射（↖ mirror @0a86d3ec）：主/伴生两路 didOpen 都可能收到
+        // ts/js 家族文档，上游两个 `_get_language_id_for_file` 同 commit 改齐
+        // ——两会话共用同表（表见 LANGUAGE_IDS 注）。
+        session.set_language_id_for_extensions(LANGUAGE_IDS);
+        companion.set_language_id_for_extensions(LANGUAGE_IDS);
 
         // 2. 双向 configuration 应答 + 主 LS 的 tsserver 桥。
         companion
@@ -554,5 +578,23 @@ mod tests {
         // 缺 items → None（默认 null 成功应答路径在 client 层）。
         let msg = JsonRpc::notification("workspace/configuration", json!({}));
         assert_eq!(configuration_reply(msg), None);
+    }
+
+    /// ↖ mirror: 上游 test_jsx_language_ids.py 同款回归面（#2066/#1436）——
+    /// 主/伴生共表映射回退在 CI 即红，无需真 LS。
+    #[test]
+    fn vue_tsx_jsx_use_react_language_ids() {
+        let id_of = |ext: &str| {
+            LANGUAGE_IDS
+                .iter()
+                .find(|(e, _)| *e == ext)
+                .map(|(_, id)| *id)
+        };
+        assert_eq!(id_of("tsx"), Some("typescriptreact"), "tsx");
+        assert_eq!(id_of("jsx"), Some("javascriptreact"), "jsx");
+        assert_eq!(id_of("vue"), Some("vue"), "vue plugin 激活 id");
+        // 家族分支不受映射波及（↖ mirror 上游其余分支）。
+        assert_eq!(id_of("ts"), Some("typescript"), "ts");
+        assert_eq!(id_of("js"), Some("javascript"), "js");
     }
 }

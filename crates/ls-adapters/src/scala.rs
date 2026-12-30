@@ -347,7 +347,10 @@ impl LanguageServerAdapter for ScalaAdapter {
         RequestHooks::default()
     }
 
-    async fn wait_for_cross_file_index(&self, session: &lsp_core::session::Session) {
+    async fn wait_for_cross_file_index(
+        &self,
+        session: &std::sync::Arc<lsp_core::session::Session>,
+    ) {
         // 上游单次 latch（`_has_waited_for_cross_file_references`）：仅首查等待；
         // Δ 不套用 cf54869a 的后续查询 drain 修订——metals 阶段交接窗口本就会把
         // token 集清空，逐查 drain 会在交接点提前放行，上游 Scala 即单次语义。

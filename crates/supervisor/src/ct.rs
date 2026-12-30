@@ -258,9 +258,10 @@ pub(crate) async fn ct_impact(
     }
     let (items, _, _) = sup.tool_find_symbol(root, symbol, 20, None).await?;
     let Some(hit) = items.iter().find(|i| i.name == symbol) else {
-        return Err(ToolError::BadArgs {
-            detail: format!("symbol `{symbol}` not found by workspace/symbol"),
-        });
+        return Err(crate::symbol_not_found(
+            format!("symbol `{symbol}` not found by workspace/symbol"),
+            Some(crate::near_candidates(symbol, &items)),
+        ));
     };
     let Some(path) = crate::uri_to_path(&hit.uri) else {
         return Err(ToolError::BadArgs {
@@ -544,7 +545,10 @@ pub(crate) struct DefHit {
 
 /// CT-3 确定性能力错误：LS/文本解析能力不覆盖该操作（码恒 BadArgs，detail
 /// 以 "language server does not support" 开头；计划 §2 批3 CT-3 规格）。
-fn unsupported(op: &str, why: String) -> ToolError {
+///
+/// Δ jjn4：升 `pub(crate)` —— S5 的 -32601 分类（能力型工具遇「LS 不实现此方法」）
+/// 复用本出口（同一话术体系，禁另造措辞）。
+pub(crate) fn unsupported(op: &str, why: String) -> ToolError {
     ToolError::BadArgs {
         detail: format!("language server does not support {op}: {why}"),
     }
@@ -559,9 +563,10 @@ pub(crate) async fn def_hit(
 ) -> Result<DefHit, ToolError> {
     let (items, _, _) = sup.tool_find_symbol(root, symbol, 20, None).await?;
     let Some(hit) = items.iter().find(|i| i.name == symbol) else {
-        return Err(ToolError::BadArgs {
-            detail: format!("symbol `{symbol}` not found by workspace/symbol"),
-        });
+        return Err(crate::symbol_not_found(
+            format!("symbol `{symbol}` not found by workspace/symbol"),
+            Some(crate::near_candidates(symbol, &items)),
+        ));
     };
     let Some(path) = crate::uri_to_path(&hit.uri) else {
         return Err(ToolError::BadArgs {
@@ -944,9 +949,10 @@ async fn smart_edit_rename(
 ) -> Result<Vec<(String, Value)>, ToolError> {
     let hits = sup.tool_overview(root, file, None).await?;
     let Some(h) = hits.iter().find(|h| h.name == symbol) else {
-        return Err(ToolError::BadArgs {
-            detail: format!("symbol `{symbol}` not found in {file}"),
-        });
+        return Err(crate::symbol_not_found(
+            format!("symbol `{symbol}` not found in {file}"),
+            Some(crate::near_candidates(symbol, &hits)),
+        ));
     };
     let def = DefHit {
         file: file.to_string(),

@@ -146,22 +146,44 @@ async fn find_file_glob_matches_names() {
 
     // bd 75k3：含通配符的 pattern 按相对路径匹配 —— `*.rs` 不跨目录，src/ 下的
     // 文件不命中。
-    let hits = fs_tools::find_file(&d, "*.rs", None, 100).unwrap();
+    let hits =
+        fs_tools::find_file(&d, "*.rs", None, 100, &fs_tools::FindFileOptions::default()).unwrap();
     assert_eq!(
         hits.len(),
         0,
         "top-level glob must not cross dirs: {hits:?}"
     );
     // `**/*.rs` 递归任意深度。
-    let hits = fs_tools::find_file(&d, "**/*.rs", None, 100).unwrap();
+    let hits = fs_tools::find_file(
+        &d,
+        "**/*.rs",
+        None,
+        100,
+        &fs_tools::FindFileOptions::default(),
+    )
+    .unwrap();
     assert_eq!(hits.len(), 2, "got {hits:?}");
     assert!(hits.iter().any(|p| p.ends_with("main.rs")), "got {hits:?}");
     assert!(hits.iter().any(|p| p.ends_with("lib.rs")), "got {hits:?}");
     // 纯文件名（无通配符）保持任意深度文件名匹配。
-    let hits = fs_tools::find_file(&d, "main.rs", None, 100).unwrap();
+    let hits = fs_tools::find_file(
+        &d,
+        "main.rs",
+        None,
+        100,
+        &fs_tools::FindFileOptions::default(),
+    )
+    .unwrap();
     assert_eq!(hits.len(), 1, "got {hits:?}");
     // 限定一层目录的 glob。
-    let hits = fs_tools::find_file(&d, "src/*.py", None, 100).unwrap();
+    let hits = fs_tools::find_file(
+        &d,
+        "src/*.py",
+        None,
+        100,
+        &fs_tools::FindFileOptions::default(),
+    )
+    .unwrap();
     assert_eq!(hits.len(), 1, "got {hits:?}");
     assert!(hits[0].ends_with("src/test.py"), "got {hits:?}");
 }
@@ -173,7 +195,8 @@ async fn find_file_top_level_glob_matches_root_files() {
     fs::write(d.join("top.rs"), "").unwrap();
     fs::write(d.join("src/nested.rs"), "").unwrap();
 
-    let hits = fs_tools::find_file(&d, "*.rs", None, 100).unwrap();
+    let hits =
+        fs_tools::find_file(&d, "*.rs", None, 100, &fs_tools::FindFileOptions::default()).unwrap();
     assert_eq!(hits.len(), 1, "got {hits:?}");
     assert_eq!(hits[0], "top.rs");
 }
@@ -181,7 +204,14 @@ async fn find_file_top_level_glob_matches_root_files() {
 #[tokio::test(flavor = "current_thread")]
 async fn find_file_invalid_glob_returns_glob_err() {
     let d = dir("find-bad");
-    let err = fs_tools::find_file(&d, "[invalid", None, 100).unwrap_err();
+    let err = fs_tools::find_file(
+        &d,
+        "[invalid",
+        None,
+        100,
+        &fs_tools::FindFileOptions::default(),
+    )
+    .unwrap_err();
     assert!(matches!(err, fs_tools::FsError::Glob { .. }), "got {err:?}");
 }
 
@@ -191,7 +221,8 @@ async fn find_file_respects_max_results() {
     for i in 0..10 {
         fs::write(d.join(format!("f{i}.txt")), "").unwrap();
     }
-    let hits = fs_tools::find_file(&d, "*.txt", None, 3).unwrap();
+    let hits =
+        fs_tools::find_file(&d, "*.txt", None, 3, &fs_tools::FindFileOptions::default()).unwrap();
     assert_eq!(hits.len(), 3, "should cap at 3, got {hits:?}");
 }
 
@@ -242,10 +273,145 @@ async fn find_file_skips_builtin_ignore_dirs() {
     fs::write(d.join("target/debug/foo.rs"), "x").unwrap();
     fs::write(d.join("src/foo.rs"), "x").unwrap();
 
-    let hits = fs_tools::find_file(&d, "foo.rs", None, 100).unwrap();
+    let hits = fs_tools::find_file(
+        &d,
+        "foo.rs",
+        None,
+        100,
+        &fs_tools::FindFileOptions::default(),
+    )
+    .unwrap();
     assert_eq!(hits.len(), 1, "only src/foo.rs expected, got {hits:?}");
     assert!(
         hits[0].replace('\\', "/").contains("src/foo.rs"),
         "got {hits:?}"
+    );
+}
+// ---- bd serena-rust-v4tg：find-file 三旗（hidden / no_ignore / type）----
+
+#[tokio::test(flavor = "current_thread")]
+async fn find_file_hidden_flag_includes_dotfiles() {
+    let d = dir("find-hidden");
+    fs::write(d.join(".probe.rs"), "").unwrap();
+    fs::write(d.join("visible.rs"), "").unwrap();
+    // 内置 ignore 表项（.git）即使 --hidden 也不进结果（防 hidden 全关的根因回归）。
+    fs::create_dir_all(d.join(".git/objects")).unwrap();
+    fs::write(d.join(".git/objects/leak.rs"), "").unwrap();
+
+    let hits =
+        fs_tools::find_file(&d, "*.rs", None, 100, &fs_tools::FindFileOptions::default()).unwrap();
+    assert_eq!(
+        hits,
+        vec!["visible.rs".to_string()],
+        "default must stay hidden-excluded, got {hits:?}"
+    );
+
+    let opts = fs_tools::FindFileOptions {
+        hidden: true,
+        ..Default::default()
+    };
+    let hits = fs_tools::find_file(&d, "*.rs", None, 100, &opts).unwrap();
+    assert!(
+        hits.contains(&".probe.rs".to_string()),
+        "--hidden must surface dotfiles, got {hits:?}"
+    );
+    assert!(
+        !hits.iter().any(|p| p.starts_with(".git/")),
+        ".git/ must stay excluded even with --hidden, got {hits:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn find_file_no_ignore_flag_bypasses_ignore_rules() {
+    let d = dir("find-noignore");
+    fs::write(d.join("ignored.rs"), "").unwrap();
+    fs::write(d.join("keep.rs"), "").unwrap();
+    // 既有先例（list_dir_respects_ignore）：tempdir 非真 git 仓，.gitignore 吃
+    // require_git 门不生效，fixture 用 .ignore。
+    fs::write(d.join(".ignore"), "ignored.rs\n").unwrap();
+    fs::write(d.join(".hidden.rs"), "").unwrap();
+
+    let hits =
+        fs_tools::find_file(&d, "*.rs", None, 100, &fs_tools::FindFileOptions::default()).unwrap();
+    assert!(
+        hits.contains(&"keep.rs".to_string()) && !hits.contains(&"ignored.rs".to_string()),
+        "default must respect .ignore, got {hits:?}"
+    );
+    assert!(
+        !hits.contains(&".hidden.rs".to_string()),
+        "default must stay hidden-excluded, got {hits:?}"
+    );
+
+    // --no-ignore：.ignore 绕过；hidden 仍排除（对齐 search 同名旗语义）。
+    let opts = fs_tools::FindFileOptions {
+        no_ignore: true,
+        ..Default::default()
+    };
+    let hits = fs_tools::find_file(&d, "*.rs", None, 100, &opts).unwrap();
+    assert!(
+        hits.contains(&"ignored.rs".to_string()),
+        "--no-ignore must bypass .ignore, got {hits:?}"
+    );
+    assert!(
+        !hits.contains(&".hidden.rs".to_string()),
+        "--no-ignore alone must keep hidden excluded, got {hits:?}"
+    );
+
+    // 两旗叠加：两者都进。
+    let opts = fs_tools::FindFileOptions {
+        hidden: true,
+        no_ignore: true,
+        ..Default::default()
+    };
+    let hits = fs_tools::find_file(&d, "*.rs", None, 100, &opts).unwrap();
+    assert!(
+        hits.contains(&".hidden.rs".to_string()) && hits.contains(&"ignored.rs".to_string()),
+        "combined flags must surface both, got {hits:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn find_file_type_filter_multi_value_or() {
+    let d = dir("find-type");
+    fs::write(d.join("a.rs"), "").unwrap();
+    fs::write(d.join("D.RS"), "").unwrap();
+    fs::write(d.join("b.py"), "").unwrap();
+    fs::write(d.join("c.txt"), "").unwrap();
+
+    let opts = fs_tools::FindFileOptions {
+        types: vec!["rs".into()],
+        ..Default::default()
+    };
+    let hits = fs_tools::find_file(&d, "*", None, 100, &opts).unwrap();
+    assert!(
+        hits.contains(&"a.rs".to_string()) && hits.contains(&"D.RS".to_string()),
+        "ext filter is case-insensitive, got {hits:?}"
+    );
+    assert!(
+        !hits.contains(&"b.py".to_string()) && !hits.contains(&"c.txt".to_string()),
+        "non-matching extensions filtered out, got {hits:?}"
+    );
+
+    // 可重复给，多值 OR（对齐 search --path 多值先例）。
+    let opts = fs_tools::FindFileOptions {
+        types: vec!["rs".into(), "py".into()],
+        ..Default::default()
+    };
+    let hits = fs_tools::find_file(&d, "*", None, 100, &opts).unwrap();
+    assert!(
+        hits.contains(&"b.py".to_string()) && hits.contains(&"a.rs".to_string()),
+        "multi-value OR, got {hits:?}"
+    );
+    assert!(!hits.contains(&"c.txt".to_string()), "got {hits:?}");
+
+    // 容忍前导点。
+    let opts = fs_tools::FindFileOptions {
+        types: vec![".rs".into()],
+        ..Default::default()
+    };
+    let hits = fs_tools::find_file(&d, "*", None, 100, &opts).unwrap();
+    assert!(
+        hits.contains(&"a.rs".to_string()),
+        "leading dot tolerated, got {hits:?}"
     );
 }

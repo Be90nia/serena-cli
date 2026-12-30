@@ -103,6 +103,8 @@ const TOOL_NAMES: &[&str] = &[
     "insert-at-line",
     "replace-lines",
     "delete-lines",
+    // 内容寻址编辑（omp edit 语义，bd serena-rust-294o）。
+    "fuzzy-edit",
     "completion",
     "containing-symbol",
     "defining-symbol",
@@ -290,6 +292,8 @@ const PATH_FIRST_TOOLS: &[&str] = &[
     "delete-lines",
     // 新建文件：首位置参数同样是路径。undo/redo 无位置参数，不入此表。
     "create-text-file",
+    // 内容寻址编辑（omp edit 语义，bd serena-rust-294o）：首位置参同为路径。
+    "fuzzy-edit",
     "completion",
     "containing-symbol",
     "defining-symbol",

@@ -142,7 +142,15 @@ pub async fn collect(
         Ok(h) => h,
         // bd serena-rust-37nl：嵌套名（A.b / A::b）在 documentSymbol 里按平铺
         // 短名检索，not-found 补短名提示；瞬态错（LS_TIMEOUT 等）原样上抛。
-        Err(ToolError::BadArgs { detail }) => {
+        // Δ jjn4：symbol-body 的 not-found 形态升级为 BadArgsWithReason（带
+        // reason=symbol_not_found）；此处仍归一为 BadArgs（本工具契约不变）。
+        Err(e) => {
+            let detail = match &e {
+                ToolError::BadArgs { detail } | ToolError::BadArgsWithReason { detail, .. } => {
+                    detail.clone()
+                }
+                _ => return Err(e),
+            };
             let nested = symbol.contains('.') || symbol.contains("::");
             return Err(ToolError::BadArgs {
                 detail: if nested {
@@ -154,7 +162,6 @@ pub async fn collect(
                 },
             });
         }
-        Err(e) => return Err(e),
     };
     let (s0, e0) = range_from_symbol_cache(sup, root, file, symbol, lang).unwrap_or((0, 0));
     let body_line_0based = s0;

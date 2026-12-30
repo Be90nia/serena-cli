@@ -48,7 +48,7 @@
 
 | error.code | retryable | CLI exit |
 |---|---|---|
-| `BAD_ARGS` | false | 2 |
+| `BAD_ARGS` | false | 2（载荷可附**可选判别字段** `reason`：如 `symbol_not_found` 符号不存在 / `position_out_of_range` 位置越界，缺省省略、既有三键语义不变——bd serena-rust-jjn4，详见 `ARCHITECTURE.md §6.3` 注） |
 | `LS_NOT_INSTALLED` | false | 1 |
 | `LS_SPAWN_FAILED` | true | 5 |
 | `LS_NOT_READY` | true | 5 |
@@ -81,6 +81,7 @@ HTTP 保留：`404` 未知工具名、`503` daemon 关停中（CLI 自愈 ≤5s 
 - **`pending` in diagnostics**：`diagnostics --wait-gen` 返回 `{items, pending}`，`pending` = 真值判断，详见 README §Reading `pending`
 - **`post_write_diagnostics` snapshot**：写工具响应附带诊断快照，详见 README 同节
 - **CLI 输出可能带 `[warn]` 人读行**（python json.load 直接炸——先 `find('{')` 切再 parse）
+- **replace-lines 语义（GH#8 补文档）**：行号 **1-based 含端点**（`end < start` 或越 EOF = 参数错）；`content`（位置参 / `--with`）整体替换区间并**末尾强制补行终止符**——因此**空串 `--with ""` = 区间置成一个空行**（不是删行；删行走 `delete-lines`）；写入行尾跟随宿主主导行尾（CRLF 宿主不漂移 mixed）。写类四命令（replace-body / replace-text-in-symbol / insert-text-{before,after}-symbol）另支持 `--with-file <PATH>`：CLI 层读文件全文当内容传入，与 `--with`/位置参同给 = `BAD_ARGS`
 
 ## 8. 破坏性变更通告
 

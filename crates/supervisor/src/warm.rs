@@ -107,6 +107,9 @@ pub(crate) async fn warm(
     let params = json!({ "textDocument": { "uri": uri } });
     let deadline = t0 + timeout;
     let mut ready = false;
+    // GH#4：轮询途中捕获最新 `$/progress` 快照——就绪判定出循环后索引可能仍在
+    // 飞（documentSymbol 非空 ≠ Indexing end），输出带最新进度而非事后空快照。
+    let mut progress = session.index_progress_snapshot();
     while Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(Instant::now());
         match session
@@ -117,7 +120,10 @@ pub(crate) async fn warm(
                 ready = true;
                 break;
             }
-            _ => tokio::time::sleep(RETRY_PAUSE).await,
+            _ => {
+                progress = session.index_progress_snapshot().or(progress);
+                tokio::time::sleep(RETRY_PAUSE).await;
+            }
         }
     }
 
@@ -132,6 +138,17 @@ pub(crate) async fn warm(
             .unwrap_or(&entry)
             .to_string_lossy(),
     });
+    // GH#4：进度快照 additive（无在飞索引 = null，wire 兼容既有消费者）。
+    out["progress"] = progress
+        .map(|p| {
+            json!({
+                "active": p.active_tokens,
+                "title": p.title,
+                "message": p.message,
+                "percentage": p.percentage,
+            })
+        })
+        .unwrap_or(serde_json::Value::Null);
     // bd serena-rust-sgc0：解码失败被跳过的文件显式带出——可见的降级，不静默。
     if !skipped.is_empty() {
         out["warnings"] = json!(

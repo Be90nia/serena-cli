@@ -13,7 +13,7 @@ description: 用 serena-cli 做符号级代码检索与编辑（LSP 后端，按
 1. serena-cli overview <file>                    # 顶层符号列表；禁 read 整文件
 2. serena-cli edit-context <file> <symbol>       # 改前一次拿齐 body+callers+doc+tests（符号名也可 --symbol <NAME>）
 3. serena-cli symbol-body <file> <symbol>        # 按名取函数体（免行号往返；符号名也可 --symbol <NAME>）
-4. serena-cli replace-body <file> <symbol> --with <NEW>   # 换体（写门+hash 对账+原子写）
+4. serena-cli replace-body <file> <symbol> --with <NEW>   # 换体（写门+hash 对账+原子写）；大替换体/含特殊字符走 `--with-file <PATH>`（CLI 读文件当 --with，与 --with 同给 rc=2）
 5. serena-cli find-referencing-symbols <file> <line> <col>  # 改前影响面
 6. serena-cli diagnostics <file> --wait-gen 1    # 收尾验证（等新一轮诊断）
 7. serena-cli undo                               # 改坏了回滚（IDE 级事务 undo）
@@ -28,7 +28,10 @@ description: 用 serena-cli 做符号级代码检索与编辑（LSP 后端，按
 - **`--lang <lang>`** 显式指定语言当扩展名有歧义（如 .ts 项目里的 .js）。
 - **`--symbol <NAME>`** 三命令通用符号名直查：find-referencing-code-snippets / symbol-body / edit-context（后两者的位置第二参保留兼容，二选一）。
 - **ls-use 已知语言**（如 `ls-use python <bin>`）按二进制名智能匹配内置 server：唯一命中自动选（回显生效 id + 启动命令形态）；零/多命中拒改并列候选——想继承某内置条目请显式点名 server id（如 `ls-use jedi <bin>`）。注册条目重启 daemon 后**接管该语言会话启动**（T2 适配器让位，bd 9z0x）；doctor/ls-list 同步反映注册态。
-- JSON 解析：stdout 首行可能是 `[warn] ...` 人读行——解析前先切出第一个 `{`。
+- **`install` / `ls-use` 可加 `--restart-daemon`**：命令成功后自动 `stop-all`（注册/安装即时生效）；默认不重启，只给 `[hint][DAEMON_RESTART]` 提醒手动收尾。
+- **JSON 解析**：工具调用类命令的 stdout = 纯 JSON 单流（`[warn]`/`[hint]`/`[error]` 全走 stderr，不混 stdout）——直接 `json.loads(stdout)` 即可。仅当把 stderr 合并进 stdout（`2>&1`、或工具把两流拼一起）时，首行才是 `[warn] ...` 人读行，此时才需先切出第一个 `{` 再解析。
+- **`ls-use`/`ls-list` 的 `[warn]` 混流**：external-servers.toml 有覆盖/扩展名影子时，这些命令的 stderr 含多条 `warning: ... [servers.x] ...` 行（`2>&1` 合并后混进 JSON 流）——JSON 只按**行首 `{`** 切出（`[servers.x]` 警告行不含 `{`），别让 `json.loads` 撞上首条 `[warn]`。
+- **重试带同一 `--invocation-id`**：失败响应带 `invocation_id`（全局旗 `--invocation-id <ID>` 可显式指定，缺省自动生成 UUID）。重试时**复用响应里那个 id**——账本 `invocations.jsonl` 按 id 记出现次数，`retry_count` 才会增长，重试风暴（同一操作被连打）才在遥测里可观测；每次新生成 id = 账本里多一条互不相干的独立调用。retryable 错误的 `hint` 会直接写明该用哪个 id 重试。
 - **写类命令对无 LS 的文件类型拒写**（如 .txt → BAD_ARGS，带扩展名时报 `unsupported extension .<ext>: <file> (pass --lang <lang> to override)`，无扩展名保持 `file not supported` + `--lang` 提示）——纯文本用普通文件工具。
 - 大改/不确定结果 → 改完跑 `undo` 验证能回滚再继续；`undo --list` 看栈。rename 改多文件 = 一个事务，undo 一次全回滚。
 - 深度语义 call-hierarchy 依赖全量索引热身（分钟级），冷会话可能返空——改用 `refs` 拼接。`repo-map` 主源 documentSymbol + 文本兜底，冷会话可用（bd serena-rust-fj17）。
@@ -47,11 +50,11 @@ description: 用 serena-cli 做符号级代码检索与编辑（LSP 后端，按
 | 符号(8) | find-symbol · symbol-body · def · refs · find-implementations · find-referencing-symbols · find-referencing-code-snippets（语义零引用时附 `degraded:"semantic-only"` + warning——**零引用≠零出现**（孤儿文件不在语义图内），用 `search` 文本层复核） · containing-symbol |
 | 上下文聚合(4) | edit-context(改前必备) · repo-map(全 project 按文件顶层符号清单，LS 免热身) · defining-symbol · signature-help |
 | 诊断(2) | diagnostics(--wait-gen N；N=0 立即返回当前快照——暖会话毫秒级，冷启动首次拉取仍需 LS 往返) · workspace-diagnostic(LS 不支持时指路逐文件 diagnostics) |
-| 编辑(11) | replace-body · replace-text-in-symbol · insert-text-{before,after}-symbol · delete-text-in-symbol（**裸符号名命中同名多候选 → 拒写 `AMBIGUOUS_SYMBOL` rc=2 并回候选清单——绝不静默取首个；同名时按回传 candidates 的 1-based 坐标加 `--line/--col` 消歧重放**） · insert-at-line · replace-lines · delete-lines(start>end 报「顺序错」非「越界」) · rename-symbol(跨文件自动同步；语义未就绪窗口 -32602 改判 LS_NOT_READY retryable rc=5 带 wait-ready 指引；**语义已就绪仍拒 = 位置不可 resolve → BAD_ARGS rc=2 不重试**，别再等就绪；改名后 `string_literal_hits` 列文本层残留——孤儿文件（未被 mod 声明）的引用不在语义图内) · safe-delete-symbol(有引用拒删) · create-text-file |
+| 编辑(12) | replace-body · replace-text-in-symbol · insert-text-{before,after}-symbol · delete-text-in-symbol（**裸符号名命中同名多候选 → 拒写 `AMBIGUOUS_SYMBOL` rc=2 并回候选清单——绝不静默取首个；同名时按回传 candidates 的 1-based 坐标加 `--line/--col` 消歧重放**） · fuzzy-edit(`<FILE> --old <STR> --new <STR>`：内容寻址唯一命中替换，空白/缩进模糊+基座对齐重缩进；多命中拒改回行:列清单、零命中回相似度近邻、`--replace-all` 全替换+计数；**注意 `--new` 尾部 `\n` 会在替换点后产生空行**——omp edit 同语义非 bug；dry-run/undo/diff 全支持) · insert-at-line · replace-lines · delete-lines(start>end 报「顺序错」非「越界」) · rename-symbol(跨文件自动同步；语义未就绪窗口 -32602 改判 LS_NOT_READY retryable rc=5 带 wait-ready 指引；**语义已就绪仍拒 = 位置不可 resolve → BAD_ARGS rc=2 不重试**，别再等就绪；改名后 `string_literal_hits` 列文本层残留——孤儿文件（未被 mod 声明）的引用不在语义图内) · refs(位置参 `refs <FILE> <LINE> <COL>`，1-based；angular 双服务器下 .ts 引用为 ng+主会话并集，含模板侧 .html 命中) · safe-delete-symbol(有引用拒删) · create-text-file |
 | undo/redo(2) | undo(--steps N / --list；空栈返 nothing_to_undo:true，rc=0 非报错；--list 回显 stack_limits 与累计 evicted_count，逐出账跨 daemon 重续) · redo —— 事务级：rename 多文件一次回滚；新建文件 undo 即删；文件被外部改过则拒绝(WRITE_CONFLICT)；栈 20 步/200MB/30 天，重启升级不丢 |
 | recipe 工作流(4) | `test <target> [name]`(cargo/npm 双后端跑测试+解析失败清单) · `diff [txn-id] [--patch]`(写事务写前写后对照，--patch 出 unified hunk) · `find-test <sym>`(也收 `--symbol <NAME>`，与 symbol-body 同形) · `recipe <name> [args]`(8 工作流编排，见下) |
 | 补全/长尾(13) | completion · code-action · format · format-range · inlay-hint · folding-range · document-highlight · semantic-tokens · code-lens · call-hierarchy · type-hierarchy · moniker · document-link |
-| 管理(14) | status · project-info · change-history(--symbol 走 git -L 符号级) · warm · wait-ready(--stage symbol\|semantic\|def\|indexing；RA 真就绪=Indexing progress end) · stop-all · install <lang> · uninstall <lang> · ls-use <lang\|id> <path> · ls-list · ls-remove <id> · doctor · shell(JSONL 长连接) · lint-shell |
+| 管理(14) | status · project-info · change-history(--symbol 走 git -L 符号级) · warm · wait-ready(--stage symbol\|semantic\|def\|indexing；RA 真就绪=Indexing progress end；语义/def 档探针每次 15s 封顶，连续 3 次超时或到总上限 → `{"ready":false,"reason":"probe_timeout"}` exit 4——文件可能是孤儿（不在 mod 树），换接线文件或查 mod 声明) · stop-all · install <lang> · uninstall <lang> · ls-use <lang\|id> <path> · ls-list · ls-remove <id> · doctor · shell(JSONL 长连接) · lint-shell |
 
 ## recipe 工作流（8 个，单命令多步编排）
 
@@ -70,7 +73,7 @@ description: 用 serena-cli 做符号级代码检索与编辑（LSP 后端，按
 
 ## 错误契约
 
-stdout = 纯 JSON 单流：成功 = data 载荷；失败 = 裸 error 对象 `{"code","message","retryable"}`（clap 用法错 rc=2 与工具级错误**同流同形**，无 `tool error:` 类人读前缀——前缀语义在 stderr `[error]` 行）。stderr = 人读诊断通道（`[warn]`/`[hint]`/`[error]`/clap usage/lazy-spawn 进度），永不混 JSON——解析只看 stdout。高频码：`BAD_ARGS`(参数/文件类型错，不重试) · `AMBIGUOUS_SYMBOL`(裸符号名同名多候选，拒写 rc=2——按 candidates 的 1-based 坐标加 `--line/--col` 重放，**不是**重试可解) · `WRITE_CONFLICT`(盘上内容与预期不符，先重读) · `LS_TIMEOUT`(retryable，重试) · `LS_NOT_INSTALLED`/`LS_SPAWN_FAILED`(环境问题，走下方处置流程)。退出码 **0**=成功 **1**=工具错(不可重试) **2**=参数错 **3**=INTERNAL(daemon/传输/序列化/IO 故障——重试同参大概率再败，先 `doctor`/`status` 查环境) **4**=就绪超时 **5**=可重试工具错(LS_TIMEOUT/LS_TERMINATED/LS_SPAWN_FAILED/LS_NOT_READY 瞬态，直接重试)。
+stdout = 纯 JSON 单流：成功 = data 载荷；失败 = 裸 error 对象 `{"code","message","retryable"}`（+ 可选 `ls`/`hint`/`expected_version`/`current_version`/`changed_since`/`candidates`/`invocation_id`——`invocation_id` 每次失败必带，重试时复用它；`--direct` 与转发模式字段形状逐键一致，一套解析代码吃两种模式）（clap 用法错 rc=2 与工具级错误**同流同形**，无 `tool error:` 类人读前缀——前缀语义在 stderr `[error]` 行）。stderr = 人读诊断通道（`[warn]`/`[hint]`/`[error]`/clap usage/lazy-spawn 进度），永不混 JSON——解析只看 stdout。高频码：`BAD_ARGS`(参数/文件类型错，不重试) · `AMBIGUOUS_SYMBOL`(裸符号名同名多候选，拒写 rc=2——按 candidates 的 1-based 坐标加 `--line/--col` 重放，**不是**重试可解) · `WRITE_CONFLICT`(盘上内容与预期不符，先重读) · `LS_TIMEOUT`(retryable，重试) · `LS_NOT_INSTALLED`/`LS_SPAWN_FAILED`(环境问题，走下方处置流程)。退出码 **0**=成功 **1**=工具错(不可重试) **2**=参数错 **3**=INTERNAL(daemon/传输/序列化/IO 故障——重试同参大概率再败，先 `doctor`/`status` 查环境) **4**=就绪超时 **5**=可重试工具错(LS_TIMEOUT/LS_TERMINATED/LS_SPAWN_FAILED/LS_NOT_READY 瞬态，直接重试)。
 
 ### stderr 消费契约（PowerShell / 编排脚本）
 
@@ -120,4 +123,5 @@ else { Parse-Json $out; switch -Wildcard ($err) { "[hint][DAEMON_STALE]*" { stop
 
 - 首次命令 lazy-spawn 后台 daemon（~5s），之后毫秒级；闲置 10 分钟 LS 被收割、15 分钟 daemon 自退（`SERENA_IDLE_TIMEOUT_SECS=0` 可禁）。
 - 测试/冒烟的 fixture **必须放 workspace 外**（独立目录），workspace 内的散文件语义层会静默返空。
+- serena-cli 是 bin-only crate（单测全在 `src/main.rs`）：跑 `cargo test -p serena-cli --bin serena-cli`（workspace 根 `cargo test --bin serena-cli` 同效；`--lib` 无目标）。
 - 项目记忆：`.serena/memories/*.md` 直接用文件工具读写，不走 CLI。

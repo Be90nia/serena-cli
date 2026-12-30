@@ -126,6 +126,16 @@ pub struct WireError {
     /// 起止 1-based 行:列/容器链。其余错误码 None（省略，向后兼容——三要素同款）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidates: Option<Vec<supervisor::SymbolCandidate>>,
+    /// 机器可读判别原因（bd serena-rust-jjn4）：同码不同因的场景靠它分流
+    /// （如 BAD_ARGS + `symbol_not_found` = 符号名不存在，非参数形状错）。
+    /// 可选字段，缺失时消费方行为不变（既有三键语义一字不改）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// 本次调用的 invocation_id（bd serena-rust-bhlb）：失败响应必带，让调用方
+    /// 拿它去重试——复用同一 id 重试，账本 `invocations.jsonl` 的 `retry_count`
+    /// 才会增长，重试风暴在遥测里可见。成功响应不带（可选字段，向后兼容）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation_id: Option<String>,
 }
 
 /// bd 7tk：`recent_errors` 环条目（daemon 侧最近 N 条工具级失败）。
@@ -195,6 +205,9 @@ pub fn wire_error_from_tool_error(err: &supervisor::ToolError) -> WireError {
     use supervisor::ToolError;
     let (code, message) = match err {
         ToolError::BadArgs { detail } => (WireErrorCode::BadArgs, detail.clone()),
+        // bd serena-rust-jjn4：同码 + 结构化判别原因（reason 走可选字段，禁塞进
+        // message 字符串——消费方要机器可读分流「符号不存在」vs「参数形状错」）。
+        ToolError::BadArgsWithReason { detail, .. } => (WireErrorCode::BadArgs, detail.clone()),
         // NotInstalled 走 Display 全文（含 hint + ls-use 注册指引，bd serena-rust-4ux）
         // ——手拼 `{language}: {hint}` 会绕过中央注入点，agent 消费的 wire 消息拿不到指引。
         ToolError::NotInstalled { .. } => (WireErrorCode::LsNotInstalled, err.to_string()),
@@ -303,6 +316,24 @@ pub fn wire_error_from_tool_error(err: &supervisor::ToolError) -> WireError {
         );
         candidates = Some(c.clone());
     }
+    // bd serena-rust-jjn4：机器可读判别原因（可选字段；仅 BadArgsWithReason 带）。
+    let reason = match err {
+        ToolError::BadArgsWithReason { reason, .. } => Some(reason.to_string()),
+        _ => None,
+    };
+    // 符号不存在时的近名候选（复用 GH#1 的 SymbolCandidate 管道）——有候选时
+    // 附一步可执行的消歧指引（挑候选里的名字重放）。
+    if let ToolError::BadArgsWithReason {
+        candidates: Some(c),
+        ..
+    } = err
+    {
+        candidates = Some(c.clone());
+        hint = Some(
+            "near-name candidates are listed in `candidates`; re-run with one of those exact names"
+                .to_string(),
+        );
+    }
     WireError {
         code,
         message,
@@ -313,7 +344,35 @@ pub fn wire_error_from_tool_error(err: &supervisor::ToolError) -> WireError {
         current_version: stale.1,
         changed_since: stale.2,
         candidates,
+        reason,
+        // bd serena-rust-bhlb：id 由 wire_error_with_invocation 补（此处无 id 上下文）。
+        invocation_id: None,
     }
+}
+
+/// bd serena-rust-bhlb：失败响应附 invocation_id + retryable 重试指引。
+///
+/// 调用方拿 `invocation_id` 去重试时**复用同一 id**，daemon 账本
+/// `invocations.jsonl` 的 `retry_count` 才会增长——重试风暴（同一逻辑操作被
+/// 连打）从「N 条互不相干的独立 invocation」变成「一条 id 的多次尝试」。
+///
+/// 既有三键（code/message/retryable）语义一字不改；`invocation_id` 为新增
+/// 可选字段（缺失时消费方行为不变）。
+pub fn wire_error_with_invocation(err: &supervisor::ToolError, invocation_id: &str) -> WireError {
+    let mut wire = wire_error_from_tool_error(err);
+    wire.invocation_id = Some(invocation_id.to_owned());
+    if wire.retryable {
+        // 指引与既有 hint 风格一致（动作 + 怎么做）：复用同一 id 重试。
+        let guidance = format!(
+            "retry with the same --invocation-id {invocation_id} so repeated attempts \
+             stay linked to one operation"
+        );
+        wire.hint = Some(match wire.hint.take() {
+            Some(existing) => format!("{existing}; {guidance}"),
+            None => guidance,
+        });
+    }
+    wire
 }
 
 /// ARCH §6.3 表的 CLI exit code 列。
@@ -473,6 +532,8 @@ mod tests {
             current_version: None,
             changed_since: None,
             candidates: None,
+            reason: None,
+            invocation_id: None,
         };
         let j = serde_json::to_string(&e).unwrap();
         assert!(j.contains("\"code\":\"WRITE_CONFLICT\""), "got: {j}");
@@ -535,6 +596,8 @@ mod tests {
                 current_version: None,
                 changed_since: None,
                 candidates: None,
+                reason: None,
+                invocation_id: None,
             },
         };
         let j = serde_json::to_string(&resp).unwrap();
@@ -824,5 +887,56 @@ mod tests {
             )
         );
         assert_eq!(back.recent_agents, vec!["orca-ab12".to_string()]);
+    }
+
+    /// bd serena-rust-jjn4：BAD_ARGS 载荷新增可选判别字段 `reason`——同码不同因
+    /// 的场景（符号不存在 vs 参数形状错）由消费方按 reason 机器可读分流。
+    /// 码与 exit 桶不变（BAD_ARGS / 2）；reason 键序列化出键；既有三键
+    /// code/message/retryable 语义不变；无 reason 的既有错误不序列化该键
+    /// （skip_serializing_if，向后兼容）。
+    #[test]
+    fn bad_args_with_reason_wire_contract() {
+        let e = supervisor::ToolError::BadArgsWithReason {
+            detail: "symbol `NoSuchSymbolXyz` not found".into(),
+            reason: "symbol_not_found",
+            candidates: None,
+        };
+        let w = wire_error_from_tool_error(&e);
+        assert_eq!(w.code, WireErrorCode::BadArgs, "码不变，仍 BAD_ARGS");
+        assert!(!w.retryable);
+        assert_eq!(wire_error_code_to_exit(w.code), 2, "exit 桶不变");
+        assert_eq!(w.message, "symbol `NoSuchSymbolXyz` not found");
+        let j = serde_json::to_value(&w).unwrap();
+        assert_eq!(j["reason"], "symbol_not_found", "reason 机器可读分流键");
+        assert_eq!(j["code"], "BAD_ARGS");
+        assert_eq!(j["retryable"], false);
+
+        // 无 reason 的既有错误：reason 键不上 wire。
+        let plain = supervisor::ToolError::BadArgs {
+            detail: "missing pattern".into(),
+        };
+        let j2 = serde_json::to_value(wire_error_from_tool_error(&plain)).unwrap();
+        assert!(j2.get("reason").is_none(), "{j2}");
+
+        // 附近名候选（S2）：candidates 结构化透出 + hint 给一步可执行指引。
+        let near = supervisor::ToolError::BadArgsWithReason {
+            detail: "symbol `NoSuchSymbolXyz` not found".into(),
+            reason: "symbol_not_found",
+            candidates: Some(vec![supervisor::SymbolCandidate {
+                name: "NoSuchSymbolXyz2".into(),
+                kind: "Method".into(),
+                start_line: 5,
+                start_col: 8,
+                end_line: 7,
+                end_col: 2,
+                container: vec!["impl Foo".into()],
+            }]),
+        };
+        let j3 = serde_json::to_value(wire_error_from_tool_error(&near)).unwrap();
+        assert_eq!(j3["candidates"][0]["name"], "NoSuchSymbolXyz2", "{j3}");
+        assert!(
+            j3["hint"].as_str().unwrap().contains("candidates"),
+            "hint 指引从 candidates 挑名重放: {j3}"
+        );
     }
 }

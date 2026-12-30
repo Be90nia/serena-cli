@@ -65,11 +65,11 @@ const BEFORE_HELP_GUIDE: &str = "\
 
 /// 杠精 ke2a：65 个功能子命令无分组导读 → AI 一次 help 定位候选命令，减少盲猜轮次。
 const AFTER_HELP_GUIDE: &str = "\
-按用途找命令（全 65 个，不含 help 元命令；用法细节 `<cmd> --help`）:
+按用途找命令（全 66 个，不含 help 元命令；用法细节 `<cmd> --help`）:
   读/导航      overview symbol-tree read-file list-dir find-file search find-symbol symbol-body edit-context containing-symbol defining-symbol repo-map
   语义查询     def refs hover find-implementations find-referencing-symbols find-referencing-code-snippets completion signature-help code-action document-highlight call-hierarchy type-hierarchy moniker document-link inlay-hint folding-range semantic-tokens code-lens
   诊断         diagnostics workspace-diagnostic
-  写/编辑      replace-body replace-text-in-symbol insert-text-before-symbol insert-text-after-symbol delete-text-in-symbol insert-at-line replace-lines delete-lines rename-symbol safe-delete-symbol create-text-file format format-range
+  写/编辑      replace-body replace-text-in-symbol fuzzy-edit insert-text-before-symbol insert-text-after-symbol delete-text-in-symbol insert-at-line replace-lines delete-lines rename-symbol safe-delete-symbol create-text-file format format-range
   事务/工作流  undo redo diff find-test test recipe
   LS/环境      status project-info change-history warm wait-ready stop-all install uninstall ls-use ls-list ls-remove doctor shell lint-shell
 
@@ -232,9 +232,19 @@ enum Cmd {
     /// workspace/search：跨文件正则搜索。
     Search {
         pattern: String,
-        /// glob 过滤文件路径（如 **/*.cpp）。
-        #[arg(long)]
+        /// glob 过滤文件路径（如 **/*.cpp）。`--glob` 短别名（GH#8：猜错旗标名 =
+        /// rc=2 一轮浪费调用；`--help` 与未知旗标提示两处均可见两形态）。
+        #[arg(long = "path-glob", visible_alias = "glob")]
         path_glob: Option<String>,
+        /// 限定搜索范围（bd qpuo）：可重复、可混用——具体文件（只搜该文件）/
+        /// 目录（只搜该子树）/ glob（同 --path-glob 语法，不含 `/` 时任意深度），
+        /// 多值取并集。路径不存在或越出项目根 = BAD_ARGS rc=2（禁静默空结果）。
+        #[arg(long, value_name = "PATH")]
+        path: Vec<String>,
+        /// 跳过前 N 条命中再取 --max-results（分页 = --skip N + --max-results）。
+        /// 作用于扫描层原始命中流（--comments-only / --distinct-symbols 后过滤之前）。
+        #[arg(long, default_value_t = 0, value_name = "N")]
+        skip: u32,
         /// 最大结果数（默认 50；批1-B 防噪硬上限）。
         #[arg(long, default_value_t = 50)]
         max_results: u32,
@@ -286,6 +296,15 @@ enum Cmd {
     FindFile {
         /// glob 模式（如 main.cpp）。
         name_pattern: String,
+        /// 包含点开头隐藏文件/目录（`.git/` 等内置 ignore 表项仍排除）。
+        #[arg(long)]
+        hidden: bool,
+        /// 逃生：不尊重 .gitignore/.ignore 族（hidden 与内置 ignore 目录仍排除，同 search）。
+        #[arg(long)]
+        no_ignore: bool,
+        /// 按扩展名过滤（可多次，OR；如 `rs`，容忍前导点，大小写不敏感）。
+        #[arg(long = "type", value_name = "EXT")]
+        types: Vec<String>,
     },
     /// 所有引用 + 每个 ref 落在哪个外层符号里。line/col 为 1-based。
     FindReferencingSymbols {
@@ -366,6 +385,10 @@ enum Cmd {
             default_value_t = 20
         )]
         top_n: u32,
+        /// fdwb②：误传 FILE 的隐藏捕获位——工具本身不吃文件，接住后报确定性
+        /// BAD_ARGS + overview/--project 指引（None = 正常全库形态，wire 不变）。
+        #[arg(value_name = "FILE", hide = true)]
+        file: Option<String>,
     },
     /// 预热 LS + 索引：开工前一发，首个真实工具调用免吃冷启动。
     /// 超时返 partial:true（LS 已启动、索引未确认），不阻塞。
@@ -401,15 +424,24 @@ enum Cmd {
         /// 仍可能空窗，紧接着要跑 def/refs 的用这档）。
         #[arg(long, value_enum, default_value_t = WaitStage::Semantic)]
         stage: WaitStage,
+        /// GH#4：同步阻塞到就绪——抑制语义探针 3 连超时的早降级出口（1aon），
+        /// 一次调用等到就绪或总超时，调用方免轮询循环。每轮进度行带 LS 索引进度
+        /// （$/progress 快照：message/percentage）。
+        #[arg(long)]
+        wait_until_ready: bool,
     },
     /// 替换符号整个定义块（含 doc/属性/签名行，非仅函数体；写门 + hash 对账 + 原子写）。
     ReplaceBody {
         file: String,
         symbol: String,
         /// 新定义块完整文本（起点=符号定义行，old 全文可先 `symbol-body` 取回改完传回；
-        /// `--new-body` 同义别名，与 recipe fix-bug 互通）。
+        /// `--new-body` 同义别名，与 recipe fix-bug 互通）。GH#8：`--with-file <PATH>`
+        /// 从文件读全文替代（大替换体/特殊字符免 shell 转义；与 --with 同给 BAD_ARGS）。
         #[arg(long = "with", visible_alias = "new-body")]
-        new_body: String,
+        new_body: Option<String>,
+        /// 新定义的文件全文来源（替代 --with，二选一；文件不存在 = BAD_ARGS）。
+        #[arg(long, value_name = "PATH")]
+        with_file: Option<String>,
         /// 可选：上次读/写响应的 content_version，与账本不符拒写（STALE_READ，
         /// hint=re-read then re-apply）。作用域 = daemon 生命周期（重启归零、
         /// 外部编辑不 bump）。
@@ -428,8 +460,12 @@ enum Cmd {
         symbol: String,
         /// 待替换原文。
         old_text: String,
-        /// 新文。
-        new_text: String,
+        /// 新文。GH#8：`--with-file <PATH>` 从文件读全文替代（大文本免 shell 转义；
+        /// 与位置参 NEW_TEXT 同给 BAD_ARGS）。
+        new_text: Option<String>,
+        /// 替换文的文件全文来源（替代位置参 NEW_TEXT，二选一）。
+        #[arg(long, value_name = "PATH")]
+        with_file: Option<String>,
         /// 可选：content_version 防覆盖（STALE_READ 拒写；作用域 daemon 生命周期）。
         #[arg(long)]
         expected_version: Option<u64>,
@@ -440,13 +476,17 @@ enum Cmd {
         col: Option<u32>,
     },
     /// 在 symbol 开头插入 text。
-    /// 文本可走位置参数或 `--with`（与 replace-body 同形）。
+    /// 文本可走位置参数或 `--with`（与 replace-body 同形）；GH#8：`--with-file <PATH>`
+    /// 从文件读全文（三来源恰好其一，同给 BAD_ARGS）。
     InsertTextBeforeSymbol {
         file: String,
         symbol: String,
         text: Option<String>,
         #[arg(long = "with")]
         with: Option<String>,
+        /// 插入文本的文件全文来源（替代位置参/--with，恰好其一）。
+        #[arg(long, value_name = "PATH")]
+        with_file: Option<String>,
         /// 可选：content_version 防覆盖（STALE_READ 拒写；作用域 daemon 生命周期）。
         #[arg(long)]
         expected_version: Option<u64>,
@@ -456,13 +496,17 @@ enum Cmd {
         #[arg(long)]
         col: Option<u32>,
     },
-    /// 在 symbol 末尾插入 text。文本可走位置参数或 `--with`。
+    /// 在 symbol 末尾插入 text。文本可走位置参数或 `--with`；GH#8：`--with-file <PATH>`
+    /// 从文件读全文（三来源恰好其一，同给 BAD_ARGS）。
     InsertTextAfterSymbol {
         file: String,
         symbol: String,
         text: Option<String>,
         #[arg(long = "with")]
         with: Option<String>,
+        /// 插入文本的文件全文来源（替代位置参/--with，恰好其一）。
+        #[arg(long, value_name = "PATH")]
+        with_file: Option<String>,
         /// 可选：content_version 防覆盖（STALE_READ 拒写；作用域 daemon 生命周期）。
         #[arg(long)]
         expected_version: Option<u64>,
@@ -505,7 +549,8 @@ enum Cmd {
         expected_version: Option<u64>,
     },
     /// 用新内容替换 [start_line, end_line]（1-based 含端）。
-    /// 文本可走位置参数或 `--with`。
+    /// 文本可走位置参数或 `--with`。GH#8 语义实锤：空串 `--with ""` = 区间置成一个
+    /// 空行（末尾强制补行终止符，非删行——删行走 delete-lines）。
     ReplaceLines {
         file: String,
         start_line: u32,
@@ -525,6 +570,35 @@ enum Cmd {
         file: String,
         start_line: u32,
         end_line: u32,
+        /// 可选：上次 read-file 返回的全文 hash，不符拒写。
+        #[arg(long)]
+        expected_hash: Option<String>,
+        /// 可选：content_version 防覆盖（STALE_READ 拒写；作用域 daemon 生命周期）。
+        #[arg(long)]
+        expected_version: Option<u64>,
+    },
+    /// 文件全域内容寻址替换（omp edit 语义）：old_string 唯一命中（行尾归一，再
+    /// 空白模糊）→ 替换为 new_string；多命中拒改并列候选；`--replace-all` 全部
+    /// 替换并回传计数；零命中拒改并附最近候选。模糊命中时替换内容按宿主缩进
+    /// 落位，行尾跟随宿主主导行尾。新文可走位置参 / `--with` / `--with-file`
+    /// （GH#8 先例，恰好其一）。全局 --dry-run 可预览；undo/redo 事务自动记账。
+    FuzzyEdit {
+        file: String,
+        /// 待替换原文（多行可带缩进/空行差异，模糊层会归一匹配）。
+        old_string: String,
+        /// 新文（三来源恰好其一：位置参 / --with / --with-file）。
+        new_string: Option<String>,
+        #[arg(long = "with")]
+        with: Option<String>,
+        /// 新文的文件全文来源（替代位置参/--with，二选一）。
+        #[arg(long, value_name = "PATH")]
+        with_file: Option<String>,
+        /// 全部命中替换（缺省 >1 命中即拒改并列候选）。
+        #[arg(long)]
+        replace_all: bool,
+        /// 关闭空白模糊层（严格字节匹配）。
+        #[arg(long)]
+        exact: bool,
         /// 可选：上次 read-file 返回的全文 hash，不符拒写。
         #[arg(long)]
         expected_hash: Option<String>,
@@ -935,6 +1009,18 @@ async fn cli_main() -> ExitCode {
         return bad_args_exit("--max-tokens must be >= 1 (got 0)");
     }
 
+    // fdwb②：repo-map 是全库工具（--project 定根）——FILE 位置参是误用（大概率
+    // 想要单文件概览）。隐藏位置参接住后给确定性 BAD_ARGS + 指引，替代 clap
+    // 泛化的 unexpected argument（零指引，AI 原地打转）。纯参数层判定，零 daemon
+    // 往返。
+    if let Some(Cmd::RepoMap {
+        top_n: _,
+        file: Some(f),
+    }) = cli.cmd.as_ref()
+    {
+        return bad_args_exit(&repo_map_file_rejected_msg(f));
+    }
+
     // 批3 可发现性：warm 位置参双形态——`warm <LANG>` 与 `warm --lang <LANG>`
     // 等价（两来源二选一归一；子命令级 --lang 值由 global 回灌 cli.lang，bd z260）；
     // 皆缺才走下方项目清单探测。
@@ -1114,7 +1200,18 @@ async fn cli_main() -> ExitCode {
             file,
             timeout,
             stage,
-        }) => return cmd_wait_ready(&cli, file.as_deref(), *timeout, *stage, &lock_path).await,
+            wait_until_ready,
+        }) => {
+            return cmd_wait_ready(
+                &cli,
+                file.as_deref(),
+                *timeout,
+                *stage,
+                *wait_until_ready,
+                &lock_path,
+            )
+            .await;
+        }
         Some(Cmd::Shell) => {}
         _ => {}
     }
@@ -1155,6 +1252,12 @@ async fn run_direct(cli: &Cli) -> ExitCode {
         return ExitCode::from(2);
     };
     inject_private_args(&mut args, cli);
+    // bd serena-rust-bhlb：--direct 错误载荷与 daemon 转发路径同形（同一消费方
+    // 一套解析代码）——错误行必带 invocation_id，调用方可拿它重试。
+    let invocation_id = cli
+        .invocation_id
+        .clone()
+        .unwrap_or_else(daemon::http::new_invocation_id);
     let sup = match Supervisor::direct().await {
         Ok(s) => s,
         Err(e) => {
@@ -1191,39 +1294,41 @@ async fn run_direct(cli: &Cli) -> ExitCode {
             match print_json(&data) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
-                    eprintln!("{}", direct_error_line(&e));
+                    eprintln!("{}", direct_error_line(&e, &invocation_id));
                     ExitCode::from(tool_error_exit(&e))
                 }
             }
         }
         Err(e) => {
             let exit = tool_error_exit(&e);
-            eprintln!("{}", direct_error_line(&e));
+            eprintln!("{}", direct_error_line(&e, &invocation_id));
             ExitCode::from(exit)
         }
     }
 }
 
-/// --direct 工具错误行：wire 同款 {code,message,retryable} 单行 JSON 落 stderr
+/// --direct 工具错误行：wire 同款单行 JSON 落 stderr
 /// （bd serena-rust-ed3q：裸 Display 的 `core error: …` 对 JSON 解析方不可消费，
 /// 与 07u5-1 BAD_ARGS JSON 化同理；rc 语义仍由 `tool_error_exit` 决定）。
-fn direct_error_line(e: &ToolError) -> String {
-    let wire = daemon::dto::wire_error_from_tool_error(e);
-    let mut obj = serde_json::json!({ "code": wire.code, "message": wire.message, "retryable": wire.retryable });
-    // AMBIGUOUS_SYMBOL（GitHub #1）：hint 消歧指引 + 结构化候选随 --direct 同出
-    //（与 daemon 转发路径 wire 载荷同源）。
-    if let Some(h) = &wire.hint {
-        obj["hint"] = serde_json::json!(h);
-    }
-    if let Some(c) = &wire.candidates {
-        obj["candidates"] = serde_json::to_value(c).unwrap_or(serde_json::Value::Null);
-    }
-    obj.to_string()
+///
+/// bd serena-rust-bhlb：整份 `WireError` 序列化（不再手挑三键）——与 daemon
+/// 转发路径的错误载荷字段形状逐键一致（code/message/retryable + 可选
+/// ls/hint/stale 三要素/candidates/invocation_id），同一消费方一套解析代码
+/// 吃两种模式。`invocation_id` 让调用方拿它重试（复用同一 id → 账本
+/// retry_count 增长）。
+fn direct_error_line(e: &ToolError, invocation_id: &str) -> String {
+    let wire = daemon::dto::wire_error_with_invocation(e, invocation_id);
+    serde_json::to_string(&wire).unwrap_or_else(|err| {
+        // 序列化失败（理论不可达：无 map key）仍给可解析的单行 JSON。
+        format!(r#"{{"code":"INTERNAL","message":"serialize failed: {err}","retryable":false}}"#)
+    })
 }
 
 fn tool_error_exit(e: &ToolError) -> u8 {
     match e {
         ToolError::BadArgs { .. } => 2,
+        // bd serena-rust-jjn4：同码 BadArgs + 结构化 reason —— exit 桶不变（2）。
+        ToolError::BadArgsWithReason { .. } => 2,
         // GitHub Be90nia/serena-cli#1：多候选拒写 = 用法级错（消歧后重放），同桶 2。
         ToolError::AmbiguousSymbol { .. } => 2,
         // bd serena-rust-1282：写被拒（需重读重放），WRITE_CONFLICT 同桶 exit 1。
@@ -1237,31 +1342,46 @@ fn tool_error_exit(e: &ToolError) -> u8 {
 }
 
 /// bd serena-rust-ed3q：--direct 错误行 JSON 形态锁（wire 三键 + 单行可解析）。
+/// bd serena-rust-bhlb：错误行增带 invocation_id（调用方拿它重试）。
 #[cfg(test)]
 mod direct_error_json_tests {
     use super::*;
 
     #[test]
     fn core_terminated_maps_to_wire_shape_retryable() {
-        let line = direct_error_line(&ToolError::Core(supervisor::CoreErrorWire::Terminated {
-            ls: "sqls".into(),
-            cause: "panicked".into(),
-        }));
+        let line = direct_error_line(
+            &ToolError::Core(supervisor::CoreErrorWire::Terminated {
+                ls: "sqls".into(),
+                cause: "panicked".into(),
+            }),
+            "inv-1",
+        );
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(v["code"], "LS_TERMINATED");
         assert_eq!(v["retryable"], true);
         assert!(v["message"].as_str().unwrap().contains("sqls"));
         assert!(!line.contains('\n'), "必须单行: {line}");
+        // bhlb：失败行必带 invocation_id（调用方据此重试）。
+        assert_eq!(v["invocation_id"], "inv-1");
+        // retryable → 带「复用同一 id 重试」指引。
+        let hint = v["hint"].as_str().expect("retryable 必须带 hint");
+        assert!(hint.contains("--invocation-id inv-1"), "got: {hint}");
     }
 
     #[test]
     fn bad_args_maps_flat_non_retryable() {
-        let line = direct_error_line(&ToolError::BadArgs {
-            detail: "col=0".into(),
-        });
+        let line = direct_error_line(
+            &ToolError::BadArgs {
+                detail: "col=0".into(),
+            },
+            "inv-2",
+        );
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(v["code"], "BAD_ARGS");
         assert_eq!(v["retryable"], false);
+        assert_eq!(v["invocation_id"], "inv-2");
+        // 非 retryable → 无重试指引（既有 hint 语义不变：仅特定码带 hint）。
+        assert!(v.get("hint").is_none(), "{v}");
     }
 }
 
@@ -1393,6 +1513,119 @@ fn wait_ready_timeout_secs(explicit: Option<u64>, env_raw: Option<&str>) -> u64 
 /// 探测退避：500ms 起步指数退避，2s 封顶（避免打爆 daemon）。
 fn wait_ready_backoff(round: usize) -> Duration {
     Duration::from_millis(500u64 << round.min(2) as u32)
+}
+
+/// bd serena-rust-1aon：探针单次调用上限——悬死 LS 的一个 hover/def/overview 请求
+/// 此前吃满 FORWARD_TIMEOUT(300s)，一轮就能烧穿用户整个等待窗；封顶后轮末的
+/// deadline 检查才是真上限。
+const PROBE_CALL_TIMEOUT: Duration = Duration::from_secs(15);
+/// 语义探针连续 N 次尝试单次超时 → 确定性降级（probe_timeout JSON + 孤儿文件
+/// hint，exit 4 既有码）。空响应不计——探针位置的空 hover 恒带 we0 pending
+/// warning，与冷启动未就绪同形，计入会把正常冷启动的 ready 路径砍成假超时；
+/// 空 case 由总上限到顶的 probe_timeout JSON 兜底。
+const PROBE_TIMEOUT_EXIT_AFTER: usize = 3;
+/// probe_timeout 降级结果的人读 hint（stdout JSON 同文）。
+const PROBE_TIMEOUT_HINT: &str =
+    "file may be orphaned (not in module tree); try a wired file or check mod declarations";
+
+/// 探针调用失败二分：Timeout 进连续超时计数；Other 走既有瞬态路径
+/// （not-installed / unsupported / keep-waiting）。
+enum ProbeFailure {
+    Timeout { tool: &'static str, cap: Duration },
+    Other(String),
+}
+
+/// probe_tool_call 加单次尝试上限的封装（bd serena-rust-1aon）。
+async fn probe_tool_call_capped(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    root: &Path,
+    tool: &'static str,
+    args: serde_json::Value,
+    lang: Option<&str>,
+) -> Result<serde_json::Value, ProbeFailure> {
+    let fut = probe_tool_call(client, base, token, root, tool, args, lang);
+    match tokio::time::timeout(PROBE_CALL_TIMEOUT, fut).await {
+        Ok(r) => r.map_err(ProbeFailure::Other),
+        Err(_) => Err(ProbeFailure::Timeout {
+            tool,
+            cap: PROBE_CALL_TIMEOUT,
+        }),
+    }
+}
+
+/// WaitStage 的 wire 名（probe_timeout JSON 的 stage 字段）。
+fn wait_stage_name(stage: WaitStage) -> &'static str {
+    match stage {
+        WaitStage::Symbol => "symbol",
+        WaitStage::Semantic => "semantic",
+        WaitStage::Def => "def",
+        WaitStage::Indexing => "indexing",
+    }
+}
+
+/// bd serena-rust-1aon：确定性降级结果（stdout 机器读；reason + hint 固定形态）。
+fn probe_timeout_payload(stage: WaitStage) -> serde_json::Value {
+    json!({
+        "stage": wait_stage_name(stage),
+        "ready": false,
+        "reason": "probe_timeout",
+        "hint": PROBE_TIMEOUT_HINT,
+    })
+}
+
+/// 1aon 早降级出口判定（GH#4 `--wait-until-ready`）：旗标置位时抑制 3 连超时
+/// 早退——调用方要的是「一次阻塞到就绪或总超时」，探针级抖动不算终态。
+fn probe_timeout_exit_due(wait_until_ready: bool, consecutive: usize) -> bool {
+    !wait_until_ready && consecutive >= PROBE_TIMEOUT_EXIT_AFTER
+}
+
+/// GH#4：ready 行尾的最后索引进度注脚（运行中无进度采样 → 空串）。
+fn ready_progress_note(last: Option<&str>) -> String {
+    match last {
+        Some(t) => format!("; last index progress: {t}"),
+        None => String::new(),
+    }
+}
+
+/// GH#4：探针响应 `warmup.progress`（$/progress 快照）的人读形态，进度行尾附。
+/// null / 缺省 → None（不造假进度）。
+fn index_progress_text(data: &serde_json::Value) -> Option<String> {
+    progress_object_text(data.get("warmup")?.get("progress")?)
+}
+
+/// GH#4：进度快照对象（`$/progress` 快照 / `warm` 输出的 `progress` 键）的人读
+/// 形态。null / 全空载荷 → None（不造假进度）。title/message/percentage 任一
+/// 有效即拼行；全空时仅在有在飞 token 时给计数兜底。
+fn progress_object_text(p: &serde_json::Value) -> Option<String> {
+    if p.is_null() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for key in ["title", "message"] {
+        if let Some(s) = p
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            parts.push(s.to_string());
+        }
+    }
+    if let Some(pct) = p.get("percentage").and_then(|v| v.as_u64()) {
+        parts.push(format!("{pct}%"));
+    }
+    if parts.is_empty()
+        && let Some(active) = p.get("active").and_then(|v| v.as_u64())
+        && active > 0
+    {
+        parts.push(format!("{active} in-flight"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
 }
 
 /// hover 响应就绪判定（we0 语义的 CLI 侧镜像，`hover_is_empty` + warning 判据）：
@@ -1739,6 +1972,7 @@ async fn cmd_wait_ready(
     file: Option<&str>,
     timeout: Option<u64>,
     stage: WaitStage,
+    wait_until_ready: bool,
     lock_path: &Path,
 ) -> ExitCode {
     let timeout_secs = wait_ready_timeout_secs(
@@ -1786,7 +2020,13 @@ async fn cmd_wait_ready(
     // bd fakewait：探针失败后下一轮重跑 ensure_daemon——stop-all 发生在循环
     // 中途（或 ensure 之后就撞上）时，不重探活会拿死 base 空转满超时窗。
     let mut reensure = false;
+    // bd serena-rust-1aon：语义探针连续单次超时计数——任何一次有答案即清零。
+    let mut probe_timeouts = 0usize;
+    // GH#4：最近一轮探针响应里的索引进度（warmup.progress）人读形态 + 跨轮留底
+    // （ready 行带最后进度，运行中每轮进度行实时刷新）。
+    let mut last_progress: Option<String> = None;
     loop {
+        let mut round_progress: Option<String> = None;
         if reensure {
             reensure = false;
             match ensure_daemon(lock_path).await {
@@ -1798,7 +2038,7 @@ async fn cmd_wait_ready(
             }
         }
         // 段 1：符号索引——overview 首符号位置（LSP 0-based，wire 契约直接透传）。
-        let overview = probe_tool_call(
+        let overview = probe_tool_call_capped(
             &client,
             &base,
             &token,
@@ -1808,22 +2048,58 @@ async fn cmd_wait_ready(
             lang.as_deref(),
         )
         .await;
-        if let Err(e) = &overview {
-            if let Some(code) = not_installed_exit(e, lang.as_deref()) {
-                ls_env_mismatch_hint(lang.as_deref(), &root).await;
-                return code;
+        match &overview {
+            Err(ProbeFailure::Other(e)) => {
+                if let Some(code) = not_installed_exit(e, lang.as_deref()) {
+                    ls_env_mismatch_hint(lang.as_deref(), &root).await;
+                    return code;
+                }
+                // P0-3：-32601 类确定性「方法不支持」→ 立即失败，禁无限轮询。
+                if let Some(reason) = unsupported_probe_reason(None, Some(e)) {
+                    ls_env_mismatch_hint(lang.as_deref(), &root).await;
+                    return unsupported_exit(&reason, lang.as_deref());
+                }
+                // 7m8 观测补口：.ok() 静默吞错会让「恒 symbol-pending」无法与「真未就绪」
+                // 区分（实例：token 失配 403 / LS spawn 失败被误读为索引未就绪）。
+                eprintln!("probe overview error (keep waiting): {e}");
+                reensure = true;
             }
-            // P0-3：-32601 类确定性「方法不支持」→ 立即失败，禁无限轮询。
-            if let Some(reason) = unsupported_probe_reason(None, Some(e)) {
-                ls_env_mismatch_hint(lang.as_deref(), &root).await;
-                return unsupported_exit(&reason, lang.as_deref());
+            Err(ProbeFailure::Timeout { tool, cap }) => {
+                eprintln!(
+                    "probe {tool} timed out after {}s (keep waiting)",
+                    cap.as_secs()
+                );
+                reensure = true;
             }
-            // 7m8 观测补口：.ok() 静默吞错会让「恒 symbol-pending」无法与「真未就绪」
-            // 区分（实例：token 失配 403 / LS spawn 失败被误读为索引未就绪）。
-            eprintln!("probe overview error (keep waiting): {e}");
-            reensure = true;
+            Ok(_) => {}
+        }
+        if let Ok(data) = &overview
+            && let Some(t) = index_progress_text(data)
+        {
+            last_progress = Some(t.clone());
+            round_progress = Some(t);
         }
         let overview = overview.ok();
+        // GH#4：进度探针——`warm timeout_secs=0` 即时 `$/progress` 快照（会话缓存
+        // 后毫秒级）。装载窗口的 overview **成功**载荷不带降级标记（成功响应保持
+        // 干净 wire），索引进度只有从这里可见——GH#4 原诉「运行中输出进度」。
+        // 探针失败不影响等待主链（进度是附加信息，静默跳过本轮）。
+        if let Some(l) = lang.as_deref()
+            && let Ok(data) = probe_tool_call_capped(
+                &client,
+                &base,
+                &token,
+                &root,
+                "warm",
+                json!({"lang": l, "timeout_secs": 0}),
+                lang.as_deref(),
+            )
+            .await
+            && let Some(t) = data.get("progress").and_then(progress_object_text)
+        {
+            last_progress = Some(t.clone());
+            round_progress = Some(t);
+        }
         // P0-3：overview_skipped（LS 不实现 documentSymbol）= 符号索引探针永久失效，
         // 各档位判据全建立在 overview 上——立即失败并明说，禁继续轮询。
         if let Some(reason) = unsupported_probe_reason(overview.as_ref(), None) {
@@ -1847,12 +2123,20 @@ async fn cmd_wait_ready(
             // 等待收敛（end 到达 / 分档超时 + documentSymbol 兜底），本调用返回即屏障
             // 已过 —— 载荷不判形，就绪语义在服务端等待而非响应内容。
             if overview.is_some() {
-                eprintln!("ready (indexing) in {}s", started.elapsed().as_secs());
+                eprintln!(
+                    "ready (indexing) in {}s{}",
+                    started.elapsed().as_secs(),
+                    ready_progress_note(last_progress.as_deref())
+                );
                 return ExitCode::SUCCESS;
             }
         } else if symbol_up.is_some() {
             if stage == WaitStage::Symbol {
-                eprintln!("ready (symbol) in {}s", started.elapsed().as_secs());
+                eprintln!(
+                    "ready (symbol) in {}s{}",
+                    started.elapsed().as_secs(),
+                    ready_progress_note(last_progress.as_deref())
+                );
                 return ExitCode::SUCCESS;
             }
             // 段 2：类型分析——标识符偏移探针（bd serena-rust-7m8）：hover 逐符号打在
@@ -1879,7 +2163,7 @@ async fn cmd_wait_ready(
                     // bd serena-rust-y3c1：def 同层探针——F2 实锤 hover ready 0s 后
                     // def 仍 items:[]（两能力不同层）。就绪判据直接用 def 非空，
                     // ready 承诺 = def/refs 可开干。
-                    match probe_tool_call(
+                    let probe = probe_tool_call_capped(
                         &client,
                         &base,
                         &token,
@@ -1888,19 +2172,47 @@ async fn cmd_wait_ready(
                         json!({"file": rel, "line": line, "col": col}),
                         lang.as_deref(),
                     )
-                    .await
+                    .await;
+                    // GH#4：pending 载荷带 warmup.progress → 每轮进度行实时刷新。
+                    if let Ok(data) = &probe
+                        && let Some(t) = index_progress_text(data)
                     {
+                        last_progress = Some(t.clone());
+                        round_progress = Some(t);
+                    }
+                    match probe {
                         Ok(data) if def_ready(&data) => {
-                            eprintln!("ready (def) in {}s", started.elapsed().as_secs());
+                            eprintln!(
+                                "ready (def) in {}s{}",
+                                started.elapsed().as_secs(),
+                                ready_progress_note(last_progress.as_deref())
+                            );
                             return ExitCode::SUCCESS;
                         }
                         Ok(data) => {
+                            probe_timeouts = 0;
                             // P0-3：空结果 + 「不支持」warning = 永久态，禁续等。
                             if let Some(reason) = unsupported_probe_reason(Some(&data), None) {
                                 return unsupported_exit(&reason, lang.as_deref());
                             }
                         }
-                        Err(e) => {
+                        Err(ProbeFailure::Timeout { tool, cap }) => {
+                            probe_timeouts += 1;
+                            eprintln!(
+                                "probe {tool} timed out after {}s (keep waiting)",
+                                cap.as_secs()
+                            );
+                            if probe_timeout_exit_due(wait_until_ready, probe_timeouts) {
+                                return probe_timeout_exit(
+                                    stage,
+                                    symbol_up.is_some(),
+                                    probe_count,
+                                    &rel,
+                                );
+                            }
+                        }
+                        Err(ProbeFailure::Other(e)) => {
+                            probe_timeouts = 0;
                             if let Some(code) = not_installed_exit(&e, lang.as_deref()) {
                                 ls_env_mismatch_hint(lang.as_deref(), &root).await;
                                 return code;
@@ -1914,7 +2226,7 @@ async fn cmd_wait_ready(
                     }
                     continue;
                 }
-                match probe_tool_call(
+                let probe = probe_tool_call_capped(
                     &client,
                     &base,
                     &token,
@@ -1923,19 +2235,47 @@ async fn cmd_wait_ready(
                     json!({"file": rel, "line": line, "col": col}),
                     lang.as_deref(),
                 )
-                .await
+                .await;
+                // GH#4：pending 载荷带 warmup.progress → 每轮进度行实时刷新。
+                if let Ok(data) = &probe
+                    && let Some(t) = index_progress_text(data)
                 {
+                    last_progress = Some(t.clone());
+                    round_progress = Some(t);
+                }
+                match probe {
                     Ok(data) if hover_ready(&data) => {
-                        eprintln!("ready in {}s", started.elapsed().as_secs());
+                        eprintln!(
+                            "ready in {}s{}",
+                            started.elapsed().as_secs(),
+                            ready_progress_note(last_progress.as_deref())
+                        );
                         return ExitCode::SUCCESS;
                     }
                     Ok(data) => {
+                        probe_timeouts = 0;
                         // P0-3：空结果 + 「不支持」warning = 永久态，禁续等。
                         if let Some(reason) = unsupported_probe_reason(Some(&data), None) {
                             return unsupported_exit(&reason, lang.as_deref());
                         }
                     }
-                    Err(e) => {
+                    Err(ProbeFailure::Timeout { tool, cap }) => {
+                        probe_timeouts += 1;
+                        eprintln!(
+                            "probe {tool} timed out after {}s (keep waiting)",
+                            cap.as_secs()
+                        );
+                        if probe_timeout_exit_due(wait_until_ready, probe_timeouts) {
+                            return probe_timeout_exit(
+                                stage,
+                                symbol_up.is_some(),
+                                probe_count,
+                                &rel,
+                            );
+                        }
+                    }
+                    Err(ProbeFailure::Other(e)) => {
+                        probe_timeouts = 0;
                         if let Some(code) = not_installed_exit(&e, lang.as_deref()) {
                             ls_env_mismatch_hint(lang.as_deref(), &root).await;
                             return code;
@@ -1959,7 +2299,7 @@ async fn cmd_wait_ready(
                 .unwrap_or("")
                 .to_string();
             if !stem.is_empty() {
-                match probe_tool_call(
+                match probe_tool_call_capped(
                     &client,
                     &base,
                     &token,
@@ -1972,8 +2312,9 @@ async fn cmd_wait_ready(
                 {
                     Ok(data) if data.get("raw_count").and_then(|v| v.as_u64()).unwrap_or(0) > 0 => {
                         eprintln!(
-                            "ready (symbol, find-symbol `{stem}`) in {}s",
-                            started.elapsed().as_secs()
+                            "ready (symbol, find-symbol `{stem}`) in {}s{}",
+                            started.elapsed().as_secs(),
+                            ready_progress_note(last_progress.as_deref())
                         );
                         return ExitCode::SUCCESS;
                     }
@@ -1984,7 +2325,14 @@ async fn cmd_wait_ready(
                             return unsupported_exit(&reason, lang.as_deref());
                         }
                     }
-                    Err(e) => {
+                    Err(ProbeFailure::Timeout { tool, cap }) => {
+                        eprintln!(
+                            "probe {tool} timed out after {}s (keep waiting)",
+                            cap.as_secs()
+                        );
+                        reensure = true;
+                    }
+                    Err(ProbeFailure::Other(e)) => {
                         if let Some(code) = not_installed_exit(&e, lang.as_deref()) {
                             ls_env_mismatch_hint(lang.as_deref(), &root).await;
                             return code;
@@ -2002,6 +2350,11 @@ async fn cmd_wait_ready(
         }
         let progress = wait_ready_progress(stage, symbol_up.is_some(), probe_count, &rel);
         if Instant::now() >= deadline {
+            // bd serena-rust-mvns：deadline 到顶出口恒发确定性载荷（stdout JSON）
+            // —— daemon 存活与否、stage 档位都不得改道（探针连接错误只计
+            // 「未就绪」，控制流照常落到本分支；1aon 的 Semantic|Def 门撤除，
+            // 四档同形）。空 stdout 是原诉；exit 4 = 既有就绪超时码，wire 不新增。
+            println!("{}", probe_timeout_payload(stage));
             // bd fdmj-F5：超时消息带最后一次探测的具体症状（等哪层 pending /
             // 探针有无落点），不再只给裸秒数让用户盲猜「再等等还是坏了」。
             eprintln!("wait-ready: not ready within {timeout_secs}s; last probe: {progress}");
@@ -2013,8 +2366,12 @@ async fn cmd_wait_ready(
             return ExitCode::from(4);
         }
         // bd fdmj-F5：进度行带累计等待秒数，与超时预算对照可见，盲等变可估。
+        // GH#4：本轮探针响应携带的 LS 索引进度（$/progress 快照）附在行尾。
+        let index_note = round_progress
+            .map(|t| format!(" index={t}"))
+            .unwrap_or_default();
         eprintln!(
-            "wait-ready: probe #{round} {progress} (elapsed {}s/{timeout_secs}s)",
+            "wait-ready: probe #{round} {progress}{index_note} (elapsed {}s/{timeout_secs}s)",
             started.elapsed().as_secs()
         );
         tokio::time::sleep(wait_ready_backoff(round)).await;
@@ -2041,6 +2398,25 @@ fn wait_ready_progress(stage: WaitStage, symbol_up: bool, probe_count: usize, re
         // 逻辑上不可达（symbol_up 即 return），穷尽性兜底保持符号层语义。
         (true, WaitStage::Indexing | WaitStage::Symbol) => "symbol-ok".to_string(),
     }
+}
+
+/// bd serena-rust-1aon：语义探针连续单次超时的确定性降级出口——stdout JSON
+/// （机器读 reason/hint）+ stderr 人读行；exit 4 = 既有就绪超时码，不新增。
+fn probe_timeout_exit(
+    stage: WaitStage,
+    symbol_up: bool,
+    probe_count: usize,
+    rel: &str,
+) -> ExitCode {
+    eprintln!(
+        "wait-ready: {} probes timed out after {} consecutive attempts; last probe: {}",
+        wait_stage_name(stage),
+        PROBE_TIMEOUT_EXIT_AFTER,
+        wait_ready_progress(stage, symbol_up, probe_count, rel)
+    );
+    println!("{}", probe_timeout_payload(stage));
+    eprintln!("hint: {PROBE_TIMEOUT_HINT}");
+    ExitCode::from(4)
 }
 
 /// 转发模式：探活 → 转发；死 lock → lazy-spawn --daemon → 轮询就绪 → 转发。
@@ -2151,6 +2527,7 @@ fn autodetect_lang(cli: &Cli) -> Option<String> {
         Some(Cmd::InsertAtLine { file, .. }) => Some(file),
         Some(Cmd::ReplaceLines { file, .. }) => Some(file),
         Some(Cmd::DeleteLines { file, .. }) => Some(file),
+        Some(Cmd::FuzzyEdit { file, .. }) => Some(file),
         // call-hierarchy/type-hierarchy 的 prepare 模式才有 file
         Some(Cmd::CallHierarchy { op, file, .. }) if op == "prepare" => file.as_deref(),
         Some(Cmd::TypeHierarchy { op, file, .. }) if op == "prepare" => file.as_deref(),
@@ -2403,6 +2780,8 @@ fn tool_request(cmd: &Option<Cmd>) -> Option<(&'static str, serde_json::Value)> 
         ),
         Some(Cmd::Search {
             pattern,
+            path,
+            skip,
             path_glob,
             max_results,
             comments_only,
@@ -2411,9 +2790,8 @@ fn tool_request(cmd: &Option<Cmd>) -> Option<(&'static str, serde_json::Value)> 
             exclude,
             no_ignore,
             format,
-        }) => (
-            "search",
-            json!({
+        }) => {
+            let mut a = json!({
                 "pattern": pattern,
                 "path_glob": path_glob,
                 "max_results": max_results,
@@ -2423,8 +2801,16 @@ fn tool_request(cmd: &Option<Cmd>) -> Option<(&'static str, serde_json::Value)> 
                 "exclude": exclude,
                 "no_ignore": no_ignore,
                 "format": format,
-            }),
-        ),
+            });
+            // bd qpuo：additive 键——未给旗时 wire 零扰动（与 max_depth/files_only 同款）。
+            if !path.is_empty() {
+                a["path"] = json!(path);
+            }
+            if *skip > 0 {
+                a["skip"] = json!(skip);
+            }
+            ("search", a)
+        }
         Some(Cmd::ReadFile {
             file,
             start_line,
@@ -2441,9 +2827,22 @@ fn tool_request(cmd: &Option<Cmd>) -> Option<(&'static str, serde_json::Value)> 
             }),
         ),
         Some(Cmd::ListDir { path }) => ("list-dir", json!({"path": path})),
-        Some(Cmd::FindFile { name_pattern }) => {
-            ("find-file", json!({"name_pattern": name_pattern}))
-        }
+        Some(Cmd::FindFile {
+            name_pattern,
+            hidden,
+            no_ignore,
+            types,
+        }) => (
+            "find-file",
+            // bd serena-rust-v4tg：additive 三键；默认值 = 旧行为（hidden 排除、
+            // ignore 尊重、无类型过滤）。
+            json!({
+                "name_pattern": name_pattern,
+                "hidden": hidden,
+                "no_ignore": no_ignore,
+                "type": types,
+            }),
+        ),
         Some(Cmd::FindReferencingSymbols {
             file,
             line,
@@ -2513,7 +2912,7 @@ fn tool_request(cmd: &Option<Cmd>) -> Option<(&'static str, serde_json::Value)> 
             }
             ("edit-context", a)
         }
-        Some(Cmd::RepoMap { top_n }) => ("repo-map", json!({"top_n": top_n})),
+        Some(Cmd::RepoMap { top_n, .. }) => ("repo-map", json!({"top_n": top_n})),
         Some(Cmd::Warm {
             lang, timeout_secs, ..
         }) => ("warm", json!({"lang": lang, "timeout_secs": timeout_secs})),
@@ -2524,10 +2923,11 @@ fn tool_request(cmd: &Option<Cmd>) -> Option<(&'static str, serde_json::Value)> 
             expected_version,
             line,
             col,
+            ..
         }) => (
             "replace-body",
             // line/col = 消歧坐标（normalize_positions 已 1-based → 0-based）。
-            json!({"file": file, "symbol": symbol, "new_body": new_body, "expected_version": expected_version, "line": line, "col": col}),
+            json!({"file": file, "symbol": symbol, "new_body": new_body.as_deref().expect("resolved by resolve_with_alias"), "expected_version": expected_version, "line": line, "col": col}),
         ),
         Some(Cmd::ReplaceTextInSymbol {
             file,
@@ -2537,9 +2937,10 @@ fn tool_request(cmd: &Option<Cmd>) -> Option<(&'static str, serde_json::Value)> 
             expected_version,
             line,
             col,
+            ..
         }) => (
             "replace-text-in-symbol",
-            json!({"file": file, "symbol": symbol, "old_text": old_text, "new_text": new_text, "expected_version": expected_version, "line": line, "col": col}),
+            json!({"file": file, "symbol": symbol, "old_text": old_text, "new_text": new_text.as_deref().expect("resolved by resolve_with_alias"), "expected_version": expected_version, "line": line, "col": col}),
         ),
         Some(Cmd::InsertTextBeforeSymbol {
             file,
@@ -2630,6 +3031,28 @@ fn tool_request(cmd: &Option<Cmd>) -> Option<(&'static str, serde_json::Value)> 
                 "file": file,
                 "start_line": start_line,
                 "end_line": end_line,
+                "expected_hash": expected_hash,
+                "expected_version": expected_version,
+            }),
+        ),
+        Some(Cmd::FuzzyEdit {
+            file,
+            old_string,
+            new_string,
+            replace_all,
+            exact,
+            expected_hash,
+            expected_version,
+            ..
+        }) => (
+            "fuzzy-edit",
+            // --with / --with-file 别名已由 resolve_with_alias 落回 new_string。
+            json!({
+                "file": file,
+                "old_string": old_string,
+                "new_string": new_string.as_deref().expect("resolved by resolve_with_alias"),
+                "replace_all": replace_all,
+                "exact": exact,
                 "expected_hash": expected_hash,
                 "expected_version": expected_version,
             }),
@@ -2916,6 +3339,20 @@ fn unknown_tool_hint(err: &serde_json::Value) -> Option<&'static str> {
     )
 }
 
+/// bd serena-rust-fdwb ③：`path escapes root` 类 detail 组装在 supervisor
+///（fs_tools 的 "path escapes root" / path_guard 的 "path escapes project root"，
+/// 消息带 `read_file: bad args:` 类工具前缀，故用 contains），本单禁改
+/// supervisor——客户端渲染层补 `--project` 指引（unknown_tool_hint 同款
+/// wire 错误文案锚模式）。
+fn path_escapes_hint(err: &serde_json::Value) -> Option<&'static str> {
+    let code = err.get("code").and_then(|c| c.as_str())?;
+    let msg = err.get("message").and_then(|m| m.as_str())?;
+    let escapes = msg.contains("path escapes root") || msg.contains("escapes project root");
+    (code == "BAD_ARGS" && escapes).then_some(
+        "the file must live under the project root — rerun with `--project <ROOT>` pointing at the project that owns the file",
+    )
+}
+
 /// bd serena-rust-c6pb + p2zp：daemon 报 LS_NOT_INSTALLED 时客户端同层复算
 /// （probe_launch：T2 launch_info / ensure_launch，与 daemon 冷启动同一判定层）
 /// ——客户端可拉起而 daemon 说不 installed = daemon spawn 环境（PATH 快照 /
@@ -2938,6 +3375,9 @@ async fn ls_env_mismatch_hint(lang: Option<&str>, root: &Path) {
             "[hint][DAEMON_STALE] `{lang}` LS is launchable from this shell, but the daemon reports LS_NOT_INSTALLED — daemon was spawned with a different PATH (or by an older binary). \
              Fix: run `serena-cli stop-all` and retry your command."
         ),
+        // 永久类（本平台无产物/规格无效，bd serena-rust-fdwb ②）：install 是死路、
+        // ls-use 指引 stdout wire message 已带一次——stderr 只标状态，不重复指引。
+        Err(e) if probe_err_is_permanent(&e) => eprintln!("{}", ls_unavailable_hint_text(lang)),
         Err(_) => eprintln!(
             "[hint][LS_MISSING] `{lang}` LS is not installed (this shell can't launch it either). \
              Fix: install it via `serena-cli install {lang}` or `serena-cli doctor --fix`, \
@@ -2945,6 +3385,22 @@ async fn ls_env_mismatch_hint(lang: Option<&str>, root: &Path) {
              `serena-cli ls-use {lang} <path>` so the daemon picks it up after restart."
         ),
     }
+}
+
+/// 永久类判据（bd serena-rust-fdwb ②）：与 supervisor `not_installed_kind` 同源
+/// 的错误文案锚——「装不上」而非「没装」，重试/安装均无意义。
+fn probe_err_is_permanent(e: &str) -> bool {
+    e.contains("not a missing installation")
+        || e.contains("has no published artifact")
+        || e.contains("InvalidSpec")
+}
+
+/// 永久类 hint 文案（可测锚）：禁 install 死路指引、禁 ls-use 重复（stdout 已带）。
+fn ls_unavailable_hint_text(lang: &str) -> String {
+    format!(
+        "[hint][LS_UNAVAILABLE] `{lang}` LS is unavailable on this platform (no published artifact) — \
+         this is permanent, not a missing binary; the stdout error payload lists the alternatives."
+    )
 }
 
 /// 按子命令转发 HTTP。
@@ -3095,7 +3551,7 @@ async fn forward(
             // 解析）——改打 `code: message` 人读摘要，JSON 本体只在 stdout 单份。
             eprintln!("[error] {}", error_human_line(&err));
             println!("{err}");
-            if let Some(hint) = unknown_tool_hint(&err) {
+            if let Some(hint) = unknown_tool_hint(&err).or_else(|| path_escapes_hint(&err)) {
                 eprintln!("[hint] {hint}");
             }
             // Δ 43ae021：exit 码按 wire code 取（ARCH §6.3 / dto::wire_error_code_to_exit），
@@ -4706,10 +5162,7 @@ async fn cmd_stop_all(lock_path: &Path) -> ExitCode {
         .await;
     match res {
         Ok(r) if r.status().is_success() => {
-            println!(
-                "daemon draining (pid {}); lock will be removed by reaper",
-                entry.pid
-            );
+            println!("{}", draining_message(entry.pid));
             ExitCode::SUCCESS
         }
         Ok(r) => {
@@ -4732,6 +5185,17 @@ async fn cmd_stop_all(lock_path: &Path) -> ExitCode {
             ExitCode::from(3)
         }
     }
+}
+
+/// draining 过渡态文案（bd serena-rust-fdwb ①）：与残留态（[`residual_warn_msg`]，
+/// 不会自退、需手动 kill）可辨——明示自退 + 收尾窗口内 exe 仍被锁（cargo build
+/// 撞 os error 5），等 reaper 收尾再 build。
+fn draining_message(pid: u32) -> String {
+    format!(
+        "daemon draining (pid {pid}): exiting automatically within seconds, lock removed by reaper; \
+         the exe stays locked until teardown completes (cargo build hits os error 5 meanwhile) — \
+         wait for the reaper to finish before rebuilding"
+    )
 }
 
 /// bd 3ab：锁不在但端口仍有 listener = 残留 daemon（lazy-spawn 被 kill 脱管/超时
@@ -4880,12 +5344,18 @@ fn kill_process(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-/// 无法自动清理时的 stderr 告警（pid 反查失败走手动 netstat 分支）。
+/// 无法自动清理时的 stderr 告警（pid 反查失败走手动 netstat 分支）。英文与 CLI
+/// 其余人读行统一（bd serena-rust-fdwb ④）；与 draining 过渡态可辨：这里明确
+/// 「不会自退、需手动 kill」。
 fn residual_warn_msg(pid: Option<u32>, port: u16) -> String {
     match pid {
-        Some(p) => format!("残留 daemon pid={p} 仍占端口 {port}，请手动 taskkill /F /PID {p}"),
+        Some(p) => format!(
+            "residual daemon pid={p} still holds port {port} and will NOT exit on its own — \
+             kill it manually (taskkill /F /PID {p} on Windows, kill -9 {p} on Unix)"
+        ),
         None => format!(
-            "端口 {port} 仍有 listener 但反查 PID 失败，请手动 netstat -ano 查占并 taskkill"
+            "port {port} still has a listener but PID lookup failed — find the holder with \
+             `netstat -ano` (Windows) / `lsof -nP -iTCP:{port}` (Unix) and kill it manually"
         ),
     }
 }
@@ -5209,6 +5679,8 @@ where
         | "insert-at-line"
         | "replace-lines"
         | "delete-lines"
+        // 内容寻址编辑（omp edit 语义，bd serena-rust-294o）。
+        | "fuzzy-edit"
         // IDE undo/redo（事务版快照栈）+ 新建文件 —— supervisor 侧 tool 层实现。
         | "create-text-file"
         | "undo"
@@ -5360,7 +5832,11 @@ mod discoverability_batch3_tests {
             let Some(Cmd::ReplaceBody { new_body, .. }) = cli.cmd else {
                 panic!("expected replace-body ({flag})");
             };
-            assert_eq!(new_body, "NEW", "{flag} 必须归一到 new_body 字段");
+            assert_eq!(
+                new_body.as_deref(),
+                Some("NEW"),
+                "{flag} 必须归一到 new_body 字段"
+            );
         }
     }
 
@@ -5480,6 +5956,7 @@ mod with_alias_tests {
             symbol: "f".into(),
             text: None,
             with: Some("body".into()),
+            with_file: None,
             expected_version: None,
             line: None,
             col: None,
@@ -5489,6 +5966,256 @@ mod with_alias_tests {
             panic!("variant changed")
         };
         assert_eq!(text.as_deref(), Some("body"));
+    }
+    // ==== GH#8 gohe：search --glob 别名 / --with-file 文件预读 / 双给拒 ====
+
+    #[test]
+    fn search_glob_alias_parses_identical_to_path_glob() {
+        use clap::Parser as _;
+        for flag in ["--glob", "--path-glob"] {
+            let cli = Cli::try_parse_from(["serena-cli", "search", "patt", flag, "*.py"])
+                .unwrap_or_else(|e| panic!("{flag}: {e}"));
+            let Some(Cmd::Search { path_glob, .. }) = cli.cmd else {
+                panic!("expected search ({flag})");
+            };
+            assert_eq!(
+                path_glob.as_deref(),
+                Some("*.py"),
+                "{flag} 必须落到同一 path_glob 字段"
+            );
+        }
+    }
+
+    // ==== bd qpuo：--path 可重复混值 + --skip 解析 ====
+
+    #[test]
+    fn search_path_repeatable_mixed_and_skip_parse() {
+        use clap::Parser as _;
+        let cli = Cli::try_parse_from([
+            "serena-cli",
+            "search",
+            "patt",
+            "--path",
+            "a.rs",
+            "--path",
+            "src",
+            "--path",
+            "*.py",
+            "--skip",
+            "2",
+        ])
+        .unwrap();
+        let Some(Cmd::Search { path, skip, .. }) = cli.cmd else {
+            panic!("expected search");
+        };
+        assert_eq!(path, vec!["a.rs", "src", "*.py"], "三形态按序落 Vec");
+        assert_eq!(skip, 2);
+    }
+
+    #[test]
+    fn with_file_reads_full_text_as_with_value() {
+        use clap::Parser as _;
+        let tmp = std::env::temp_dir().join(format!("serena-with-file-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let body = tmp.join("body.txt");
+        std::fs::write(&body, "fn patched() {}\n").unwrap();
+        let path = body.to_string_lossy().to_string();
+
+        // replace-body：--with-file 全文落 new_body（等价 --with）。
+        let mut rb = Cli::try_parse_from([
+            "serena-cli",
+            "replace-body",
+            "a.py",
+            "sym",
+            "--with-file",
+            &path,
+        ])
+        .unwrap();
+        resolve_with_alias(rb.cmd.as_mut().unwrap()).unwrap();
+        let Some(Cmd::ReplaceBody { new_body, .. }) = rb.cmd else {
+            panic!("expected replace-body");
+        };
+        assert_eq!(new_body.as_deref(), Some("fn patched() {}\n"));
+
+        // insert-text-after-symbol：--with-file 等价 --with。
+        let mut ins = Cli::try_parse_from([
+            "serena-cli",
+            "insert-text-after-symbol",
+            "a.py",
+            "sym",
+            "--with-file",
+            &path,
+        ])
+        .unwrap();
+        resolve_with_alias(ins.cmd.as_mut().unwrap()).unwrap();
+        let Some(Cmd::InsertTextAfterSymbol { text, .. }) = ins.cmd else {
+            panic!("expected insert-text-after-symbol");
+        };
+        assert_eq!(text.as_deref(), Some("fn patched() {}\n"));
+
+        // 文件不存在 → BAD_ARGS 文案含旗标名与路径。
+        let mut missing = Cmd::InsertTextAfterSymbol {
+            file: "a.py".into(),
+            symbol: "sym".into(),
+            text: None,
+            with: None,
+            with_file: Some("no/such/file.txt".into()),
+            expected_version: None,
+            line: None,
+            col: None,
+        };
+        let err = resolve_with_alias(&mut missing).unwrap_err();
+        assert!(
+            err.contains("--with-file") && err.contains("no/such/file.txt"),
+            "{err}"
+        );
+
+        let _ = std::fs::remove_file(&body);
+        let _ = std::fs::remove_dir(&tmp);
+    }
+
+    #[test]
+    fn with_and_with_file_both_given_rejected_naming_both() {
+        // --with x --with-file f：insert-text-* / replace-body 双给必拒且报错含两旗标名。
+        let mut ins = Cmd::InsertTextAfterSymbol {
+            file: "a.py".into(),
+            symbol: "sym".into(),
+            text: None,
+            with: Some("x".into()),
+            with_file: Some("body.txt".into()),
+            expected_version: None,
+            line: None,
+            col: None,
+        };
+        let err = resolve_with_alias(&mut ins).unwrap_err();
+        assert!(err.contains("--with"), "{err}");
+        assert!(err.contains("--with-file"), "{err}");
+
+        let mut rb = Cmd::ReplaceBody {
+            file: "a.py".into(),
+            symbol: "sym".into(),
+            new_body: Some("x".into()),
+            with_file: Some("body.txt".into()),
+            expected_version: None,
+            line: None,
+            col: None,
+        };
+        let err = resolve_with_alias(&mut rb).unwrap_err();
+        assert!(
+            err.contains("--with") && err.contains("--with-file"),
+            "{err}"
+        );
+
+        // replace-text-in-symbol：位置 NEW_TEXT 与 --with-file 同给同拒。
+        let mut rt = Cmd::ReplaceTextInSymbol {
+            file: "a.py".into(),
+            symbol: "sym".into(),
+            old_text: "a".into(),
+            new_text: Some("b".into()),
+            with_file: Some("body.txt".into()),
+            expected_version: None,
+            line: None,
+            col: None,
+        };
+        let err = resolve_with_alias(&mut rt).unwrap_err();
+        assert!(
+            err.contains("NEW_TEXT") && err.contains("--with-file"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn fuzzy_edit_new_string_sources_and_wire_shape() {
+        use clap::Parser as _;
+        // 位置参形态：解析 + 归一 + wire args 形状（tool_request 与 forward/--direct 共用）。
+        let mut cli = Cli::try_parse_from([
+            "serena-cli",
+            "fuzzy-edit",
+            "a.py",
+            "old text",
+            "new text",
+            "--replace-all",
+            "--exact",
+            "--expected-hash",
+            "h1",
+            "--expected-version",
+            "7",
+        ])
+        .unwrap();
+        resolve_with_alias(cli.cmd.as_mut().unwrap()).unwrap();
+        let (tool, args) = tool_request(&cli.cmd).expect("tool request");
+        assert_eq!(tool, "fuzzy-edit");
+        assert_eq!(args["file"], "a.py");
+        assert_eq!(args["old_string"], "old text");
+        assert_eq!(args["new_string"], "new text");
+        assert_eq!(args["replace_all"], true);
+        assert_eq!(args["exact"], true);
+        assert_eq!(args["expected_hash"], "h1");
+        assert_eq!(args["expected_version"], 7);
+
+        // --with 形态落回 new_string（GH#8 resolve_with_alias 纪律）。
+        let mut with =
+            Cli::try_parse_from(["serena-cli", "fuzzy-edit", "a.py", "old", "--with", "new"])
+                .unwrap();
+        resolve_with_alias(with.cmd.as_mut().unwrap()).unwrap();
+        let Some(Cmd::FuzzyEdit { new_string, .. }) = with.cmd else {
+            panic!("expected fuzzy-edit")
+        };
+        assert_eq!(new_string.as_deref(), Some("new"));
+
+        // --with-file 读文件全文落 new_string。
+        let tmp =
+            std::env::temp_dir().join(format!("serena-fuzzy-with-file-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let body = tmp.join("new.txt");
+        std::fs::write(&body, "replacement body\n").unwrap();
+        let mut from_file = Cli::try_parse_from([
+            "serena-cli",
+            "fuzzy-edit",
+            "a.py",
+            "old",
+            "--with-file",
+            body.to_string_lossy().as_ref(),
+        ])
+        .unwrap();
+        resolve_with_alias(from_file.cmd.as_mut().unwrap()).unwrap();
+        let Some(Cmd::FuzzyEdit { new_string, .. }) = from_file.cmd else {
+            panic!("expected fuzzy-edit")
+        };
+        assert_eq!(new_string.as_deref(), Some("replacement body\n"));
+
+        // 双来源同给必拒（报错含旗标名）；三来源全缺必拒。
+        let mut both = Cmd::FuzzyEdit {
+            file: "a.py".into(),
+            old_string: "old".into(),
+            new_string: Some("x".into()),
+            with: Some("y".into()),
+            with_file: Some("body.txt".into()),
+            replace_all: false,
+            exact: false,
+            expected_hash: None,
+            expected_version: None,
+        };
+        let err = resolve_with_alias(&mut both).unwrap_err();
+        assert!(
+            err.contains("--with") && err.contains("--with-file"),
+            "{err}"
+        );
+        let mut neither = Cmd::FuzzyEdit {
+            file: "a.py".into(),
+            old_string: "old".into(),
+            new_string: None,
+            with: None,
+            with_file: None,
+            replace_all: false,
+            exact: false,
+            expected_hash: None,
+            expected_version: None,
+        };
+        assert!(resolve_with_alias(&mut neither).is_err());
+
+        let _ = std::fs::remove_file(&body);
+        let _ = std::fs::remove_dir(&tmp);
     }
 
     #[test]
@@ -5906,6 +6633,38 @@ mod blindfix_c_tests {
             })
         ));
     }
+
+    /// GH#4：`--wait-until-ready` 可解析；缺省 false（既有调用形态 wire 不变）。
+    #[test]
+    fn clap_parses_wait_ready_wait_until_ready_flag() {
+        use clap::Parser as _;
+        let cli = Cli::try_parse_from([
+            "serena-cli",
+            "--project",
+            ".",
+            "wait-ready",
+            "--wait-until-ready",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Some(Cmd::WaitReady {
+                wait_until_ready: true,
+                ..
+            })
+        ));
+        let cli = Cli::try_parse_from(["serena-cli", "--project", ".", "wait-ready"]).unwrap();
+        assert!(
+            matches!(
+                cli.cmd,
+                Some(Cmd::WaitReady {
+                    wait_until_ready: false,
+                    ..
+                })
+            ),
+            "缺省 = false"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -6048,10 +6807,98 @@ fn resolve_with_alias(cmd: &mut Cmd) -> Result<(), String> {
             (None, None) => Ok(()),
         }
     }
+    // GH#8 gohe：--with-file 预读——CLI 层读文件全文落回既定内容字段（wire 键名
+    // 不变，纯 CLI 面）；与主来源同给 = BAD_ARGS（CreateTextFile --content-file
+    // 四来源同款纪律，报错文案必含两来源名）。
+    fn merge_with_file(
+        content: &mut Option<String>,
+        file_path: &mut Option<String>,
+        what: &str,
+        primary: &str,
+    ) -> Result<(), String> {
+        // 双来源冲突先于文件 IO 判定——否则 `--with x --with-file 打错的路径`
+        // 报 os error 2 误导排查（冲突才是根本错误，且让报错不依赖盘面状态）。
+        if content.is_some() && file_path.is_some() {
+            return Err(format!(
+                "provide the {what} via only one of {primary} / --with-file"
+            ));
+        }
+        match (content.take(), file_path.take()) {
+            (Some(t), None) => {
+                *content = Some(t);
+                Ok(())
+            }
+            (None, Some(p)) => {
+                let t = std::fs::read_to_string(&p).map_err(|e| format!("--with-file {p}: {e}"))?;
+                *content = Some(t);
+                Ok(())
+            }
+            (None, None) => Err(format!(
+                "missing {what}: pass it via {primary} or --with-file"
+            )),
+            (Some(_), Some(_)) => unreachable!("conflict checked above"),
+        }
+    }
     match cmd {
-        Cmd::InsertTextBeforeSymbol { text, with, .. }
-        | Cmd::InsertAtLine { text, with, .. }
-        | Cmd::ReplaceLines { text, with, .. } => merge(text, with, "text", "with"),
+        // GH#8 gohe：insert-text-* 的 --with-file——三来源恰好其一（位置参 / --with /
+        // --with-file）；文件在场时先于 --with 归一裁决，双给报错含两旗标名。
+        Cmd::InsertTextBeforeSymbol {
+            text,
+            with,
+            with_file,
+            ..
+        }
+        | Cmd::InsertTextAfterSymbol {
+            text,
+            with,
+            with_file,
+            ..
+        } => {
+            if with_file.is_some() {
+                if with.is_some() {
+                    return Err(
+                        "provide the text via only one of positional / --with / --with-file".into(),
+                    );
+                }
+                merge_with_file(text, with_file, "text", "positional")
+            } else {
+                merge(text, with, "text", "with")
+            }
+        }
+        Cmd::InsertAtLine { text, with, .. } | Cmd::ReplaceLines { text, with, .. } => {
+            merge(text, with, "text", "with")
+        }
+        // GH#8 gohe：fuzzy-edit 新文三来源恰好其一（位置参 / --with / --with-file）。
+        Cmd::FuzzyEdit {
+            new_string,
+            with,
+            with_file,
+            ..
+        } => {
+            if with_file.is_some() {
+                if with.is_some() {
+                    return Err(
+                        "provide the new_string via only one of positional / --with / --with-file"
+                            .into(),
+                    );
+                }
+                merge_with_file(new_string, with_file, "new_string", "positional")
+            } else {
+                merge(new_string, with, "new_string", "with")
+            }
+        }
+        // GH#8 gohe：replace-body 新定义二选一（--with/--new-body 或 --with-file）。
+        Cmd::ReplaceBody {
+            new_body,
+            with_file,
+            ..
+        } => merge_with_file(new_body, with_file, "new definition", "--with"),
+        // GH#8 gohe：replace-text-in-symbol 替换文二选一（位置参 NEW_TEXT 或 --with-file）。
+        Cmd::ReplaceTextInSymbol {
+            new_text,
+            with_file,
+            ..
+        } => merge_with_file(new_text, with_file, "new text", "positional NEW_TEXT"),
         // bd serena-rust-kdye：symbol-body / edit-context 符号名旗标归一——与位置
         // 第二参等价二选一，wire args 键名不变。
         Cmd::SymbolBody {
@@ -6131,7 +6978,6 @@ fn resolve_with_alias(cmd: &mut Cmd) -> Result<(), String> {
                 ),
             }
         }
-        Cmd::InsertTextAfterSymbol { text, with, .. } => merge(text, with, "text", "with"),
         _ => Ok(()),
     }
 }
@@ -6182,6 +7028,16 @@ fn bad_args_exit(detail: &str) -> ExitCode {
         serde_json::json!({"code": "BAD_ARGS", "message": detail, "retryable": false})
     );
     ExitCode::from(2)
+}
+
+/// fdwb②：repo-map 拒收 FILE 的消息（BAD_ARGS wire 与人读同文）。锚三件：
+/// repo-map / --project / overview —— 单测与 e2e 按此断言。
+fn repo_map_file_rejected_msg(file: &str) -> String {
+    format!(
+        "repo-map takes no FILE argument (got `{file}`); it maps the whole project \
+         rooted at --project (default: cwd) — for a single-file overview use \
+         `overview {file}`"
+    )
 }
 
 /// forward 错误臂 stderr 人读行：`code: message` 摘要（盲测 P2——原样打 JSON 全文
@@ -6483,7 +7339,8 @@ mod tests {
         let mut cmd = Cmd::ReplaceBody {
             file: "fixture.rs".into(),
             symbol: "new".into(),
-            new_body: "X".into(),
+            new_body: Some("X".into()),
+            with_file: None,
             expected_version: None,
             line: Some(13),
             col: Some(9),
@@ -6499,7 +7356,8 @@ mod tests {
             file: "f.rs".into(),
             symbol: "s".into(),
             old_text: "a".into(),
-            new_text: "b".into(),
+            new_text: Some("b".into()),
+            with_file: None,
             expected_version: None,
             line: Some(3),
             col: None,
@@ -6524,6 +7382,7 @@ mod tests {
             symbol: "s".into(),
             text: Some("x".into()),
             with: None,
+            with_file: None,
             expected_version: None,
             line: None,
             col: None,
@@ -6868,6 +7727,96 @@ mod net_retry_tests {
         assert!(hover_ready(&json!({"contents": [{"value": "x"}]})));
         assert!(hover_ready(&json!({"contents": "plain text"})));
     }
+    // ---- bd serena-rust-1aon：probe_timeout 确定性降级 ----
+
+    #[test]
+    fn probe_timeout_exit_due_suppressed_by_wait_until_ready_flag() {
+        // 1aon 既有语义：默认 3 连超时即早降级出口。
+        assert!(probe_timeout_exit_due(false, 3));
+        assert!(probe_timeout_exit_due(false, 5));
+        assert!(!probe_timeout_exit_due(false, 2), "不足 3 连不出口");
+        // GH#4：--wait-until-ready 抑制早退——阻塞到就绪或总超时。
+        assert!(!probe_timeout_exit_due(true, 3));
+        assert!(!probe_timeout_exit_due(true, 99));
+    }
+
+    #[test]
+    fn index_progress_text_formats_snapshot_and_rejects_empty() {
+        // RA 形态：title + message + percentage。
+        let data = json!({"warmup": {"progress": {
+            "active": 1, "title": "Indexing", "message": "12/45", "percentage": 26,
+        }}});
+        assert_eq!(
+            index_progress_text(&data).as_deref(),
+            Some("Indexing 12/45 26%")
+        );
+        // 仅在飞计数（LS 不发 message/percentage）：计数兜底。
+        let data = json!({"warmup": {"progress": {"active": 3}}});
+        assert_eq!(index_progress_text(&data).as_deref(), Some("3 in-flight"));
+        // null / 缺省 / 全空载荷 → None（不造假进度）。
+        assert_eq!(
+            index_progress_text(&json!({"warmup": {"progress": null}})),
+            None
+        );
+        assert_eq!(index_progress_text(&json!({})), None);
+        assert_eq!(
+            index_progress_text(&json!({"warmup": {"progress": {"active": 0}}})),
+            None
+        );
+    }
+
+    #[test]
+    fn progress_object_text_formats_warm_output_shape() {
+        // `warm` 工具输出的 progress 键（wait-ready 进度探针直读顶层）。
+        let p = json!({"active": 2, "title": "Loading", "message": "45/120", "percentage": 37});
+        assert_eq!(
+            progress_object_text(&p).as_deref(),
+            Some("Loading 45/120 37%")
+        );
+        assert_eq!(progress_object_text(&json!(null)), None);
+        assert_eq!(progress_object_text(&json!({})), None);
+    }
+
+    #[test]
+    fn ready_progress_note_empty_without_sampled_progress() {
+        assert_eq!(ready_progress_note(None), "");
+        assert_eq!(
+            ready_progress_note(Some("Indexing 12/45 26%")),
+            "; last index progress: Indexing 12/45 26%"
+        );
+    }
+
+    #[test]
+    fn probe_timeout_payload_carries_stage_ready_false_reason_and_orphan_hint() {
+        let v = probe_timeout_payload(WaitStage::Semantic);
+        assert_eq!(v["stage"], "semantic");
+        assert!(!v["ready"].as_bool().unwrap());
+        assert_eq!(v["reason"], "probe_timeout");
+        assert!(
+            v["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("orphaned") && h.contains("mod declarations")),
+            "hint 必须点名孤儿文件与 mod 接线: {}",
+            v["hint"]
+        );
+    }
+
+    #[test]
+    fn probe_timeout_payload_stage_tracks_wait_stage() {
+        assert_eq!(probe_timeout_payload(WaitStage::Def)["stage"], "def");
+        assert_eq!(probe_timeout_payload(WaitStage::Symbol)["stage"], "symbol");
+        assert_eq!(wait_stage_name(WaitStage::Indexing), "indexing");
+    }
+
+    #[test]
+    fn consecutive_probe_timeouts_exit_lands_within_default_window() {
+        // 早降级必须在默认窗内可达（3 × 15s < 120s）：超上限则 probe_timeout
+        // 形态永远轮不到在 deadline 前触发，「永钟」就回来了。
+        assert!(
+            (PROBE_TIMEOUT_EXIT_AFTER as u64) * PROBE_CALL_TIMEOUT.as_secs()
+                < WAIT_READY_DEFAULT_TIMEOUT_SECS
+        );
+    }
 
     // ---- bd serena-rust-7m8：semantic 探针标识符偏移 ----
 
@@ -7209,6 +8158,29 @@ mod residual_reap_tests {
         );
         let m = residual_warn_msg(None, 7860);
         assert!(m.contains("7860") && m.contains("netstat"), "{m}");
+    }
+    /// fdwb ①/④：draining（自退）与残留（不自退）文案可辨 + 残留文案统一英文。
+    #[test]
+    fn draining_and_residual_messages_are_distinguishable_and_english() {
+        let drain = draining_message(4092);
+        assert!(drain.contains("exiting automatically"), "{drain}");
+        assert!(drain.contains("os error 5"), "{drain}");
+        assert!(drain.contains("reaper"), "{drain}");
+        let resid = residual_warn_msg(Some(4092), 7860);
+        assert!(resid.contains("will NOT exit on its own"), "{resid}");
+        assert!(
+            !resid
+                .chars()
+                .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+            "residual 告警必须纯英文: {resid}"
+        );
+        let resid_none = residual_warn_msg(None, 7860);
+        assert!(
+            !resid_none
+                .chars()
+                .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+            "residual 告警必须纯英文: {resid_none}"
+        );
     }
 
     #[test]
@@ -8054,13 +9026,13 @@ mod fix_p2_output_hygiene_tests {
     #[test]
     fn repo_map_accepts_max_symbols_alias_as_top_n() {
         let cli = Cli::try_parse_from(["serena-cli", "repo-map", "--max-symbols", "5"]).unwrap();
-        let Some(Cmd::RepoMap { top_n }) = cli.cmd else {
+        let Some(Cmd::RepoMap { top_n, .. }) = cli.cmd else {
             panic!("expected repo-map");
         };
         assert_eq!(top_n, 5, "--max-symbols 归一到 top_n");
         // 既有主名不回退。
         let cli = Cli::try_parse_from(["serena-cli", "repo-map", "--top-n", "7"]).unwrap();
-        assert!(matches!(cli.cmd, Some(Cmd::RepoMap { top_n: 7 })));
+        assert!(matches!(cli.cmd, Some(Cmd::RepoMap { top_n: 7, .. })));
     }
 
     /// 别名必须在 help 里可见（盲测痛点 = 用户猜不到可用 flag）。
@@ -8077,5 +9049,133 @@ mod fix_p2_output_hygiene_tests {
             help.contains("--max-tokens"),
             "帮助写清与 --max-tokens 的区别"
         );
+    }
+}
+
+/// bd serena-rust-fdwb ②③：hint 纯函数锚（永久类判据 / 永久类文案禁死路 /
+/// path-escapes `--project` 指引）。
+#[cfg(test)]
+mod fdwb_cli_hint_tests {
+    use super::*;
+
+    #[test]
+    fn permanent_probe_errors_classified_by_documented_anchors() {
+        assert!(probe_err_is_permanent(
+            "language server `toml` has no published artifact for platform `windows-x86_64` — not a missing installation"
+        ));
+        assert!(probe_err_is_permanent("spec broken: InvalidSpec"));
+        // 瞬态类（真没装）不走永久分支。
+        assert!(!probe_err_is_permanent("clangd not found in PATH"));
+    }
+
+    #[test]
+    fn unavailable_hint_has_no_install_or_ls_use_dead_ends() {
+        let h = ls_unavailable_hint_text("toml");
+        assert!(h.contains("[hint][LS_UNAVAILABLE]"), "{h}");
+        assert!(
+            !h.to_lowercase().contains("install"),
+            "禁 install 死路指引: {h}"
+        );
+        assert!(
+            !h.contains("ls-use"),
+            "禁 ls-use 重复（stdout wire 已带）: {h}"
+        );
+    }
+
+    #[test]
+    fn path_escapes_hint_fires_only_for_bad_args_root_escape() {
+        // 真 wire 形态 1：fs_tools 变体（带工具前缀，read-file 实测）。
+        let fs_tools = serde_json::json!({
+            "code": "BAD_ARGS",
+            "message": "read_file: bad args: path escapes root: C:/tmp/x.md",
+            "retryable": false
+        });
+        let h = path_escapes_hint(&fs_tools).expect("escape 类错误必须给 --project 指引");
+        assert!(h.contains("--project"), "{h}");
+        // 真 wire 形态 2：path_guard 变体（find-symbol 等语义工具）。
+        let path_guard = serde_json::json!({
+            "code": "BAD_ARGS",
+            "message": "path escapes project root: C:/tmp/x.md",
+            "retryable": false
+        });
+        assert!(path_escapes_hint(&path_guard).is_some());
+        let other = serde_json::json!({"code": "BAD_ARGS", "message": "col=0"});
+        assert!(path_escapes_hint(&other).is_none());
+        let wrong_code = serde_json::json!({
+            "code": "INTERNAL",
+            "message": "path escapes project root: x"
+        });
+        assert!(path_escapes_hint(&wrong_code).is_none());
+    }
+}
+
+/// bd serena-rust-fdwb② + mvns：repo-map FILE 误用指引 + deadline 出口形态。
+#[cfg(test)]
+mod final_micro_fdwb_mvns_tests {
+    use super::*;
+
+    // ---- fdwb②：repo-map FILE 误用 ----
+
+    /// 隐藏位置参捕获：FILE 落位（不再 clap 层炸零指引错误），无 FILE 形态不变。
+    #[test]
+    fn clap_captures_repo_map_stray_file_positional() {
+        let cli = Cli::try_parse_from(["serena-cli", "repo-map", "src/lib.rs"]).expect("parse ok");
+        let Some(Cmd::RepoMap { top_n, file }) = cli.cmd else {
+            panic!("expected repo-map");
+        };
+        assert_eq!(top_n, 20, "缺省 top_n 不变");
+        assert_eq!(file.as_deref(), Some("src/lib.rs"), "FILE 落隐藏捕获位");
+        let cli = Cli::try_parse_from(["serena-cli", "repo-map"]).unwrap();
+        assert!(
+            matches!(cli.cmd, Some(Cmd::RepoMap { file: None, .. })),
+            "无 FILE 时保持既有形状"
+        );
+    }
+
+    /// 指引锚：全库范围（--project）+ 单文件替代（overview）+ 原参数回显。
+    #[test]
+    fn repo_map_file_rejection_names_project_scope_and_overview() {
+        let m = repo_map_file_rejected_msg("src/lib.rs");
+        for anchor in ["repo-map", "src/lib.rs", "--project", "overview"] {
+            assert!(m.contains(anchor), "消息缺锚 `{anchor}`: {m}");
+        }
+    }
+
+    // ---- mvns：deadline 出口形态（daemon 丢失不改道） ----
+
+    /// 连接错误（stop-all 打断后探针的实测形态）三分类全为「未就绪/瞬态」：
+    /// 不落 wire code、不触发 exit-1 两改道（not_installed / unsupported）——
+    /// 控制流只能继续轮询至 deadline 分支（stdout 载荷 + exit 4）。
+    #[test]
+    fn deadline_exit_contract_connection_errors_cannot_divert() {
+        let refused =
+            "overview: error sending request for url (http://127.0.0.1:7860/tools/overview)";
+        assert_eq!(wire_err_code(refused), None, "连接错误非 wire code");
+        assert_eq!(not_installed_exit(refused, Some("python")), None);
+        assert_eq!(unsupported_probe_reason(None, Some(refused)), None);
+        // draining 503 变体（draining 窗口 listener 仍 accept、工具必 503）零改道。
+        let draining = r#"transport 503 Service Unavailable: {"error":{"code":"NOT_READY"}}"#;
+        assert_eq!(wire_err_code(draining), None);
+        assert_eq!(not_installed_exit(draining, None), None);
+        assert_eq!(unsupported_probe_reason(None, Some(draining)), None);
+    }
+
+    /// mvns 契约：deadline 载荷与 stage 档位无关，四档同形（ready:false +
+    /// reason:probe_timeout + hint）——deadline 出口 stdout 恒非空。
+    #[test]
+    fn deadline_payload_is_deterministic_for_every_stage() {
+        for stage in [
+            WaitStage::Symbol,
+            WaitStage::Semantic,
+            WaitStage::Def,
+            WaitStage::Indexing,
+        ] {
+            let v = probe_timeout_payload(stage);
+            let name = wait_stage_name(stage);
+            assert_eq!(v["reason"], "probe_timeout", "stage={name}");
+            assert_eq!(v["ready"], false, "stage={name}");
+            assert_eq!(v["stage"], name);
+            assert!(v.get("hint").is_some(), "stage={name}");
+        }
     }
 }

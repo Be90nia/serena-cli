@@ -17,7 +17,7 @@
 // serde_json::json! 47 个嵌套对象超过默认 128 递归上限；catalog.rs 必需。
 #![recursion_limit = "512"]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,6 +39,7 @@ pub mod root_finder;
 
 pub mod catalog;
 mod ct;
+mod lang_evidence;
 pub mod recipe;
 pub mod recipe_ops;
 pub mod ref_tools;
@@ -159,6 +160,17 @@ fn parse_warmup_env() -> Option<Duration> {
 /// 写类工具（rename / replace-body）入口的索引等待上限，与 on_server_ready 的 30s
 /// 对齐（PLAN Phase 3.2）。超时只 warn 不阻断 —— 工具自身请求负责最终报错。
 const INDEX_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// 写前基线快照上限（`write_diag_baseline`）：温会话走 push 缓存毫秒级；上限只
+/// 约束冷启动的 LS 拉起/首分析——超时按「无可靠证据」处理（S3 闸跳过、S1 归因
+/// 禁用），绝不阻塞写路径本身。
+const BASELINE_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+/// 冷会话「确认干净」快照的 settle 窗：LS 对新打开/换会话后的文件会先推 version
+/// 匹配的「早推空」再推真分析（本机 rust-analyzer 实锤 didOpen 1.9s confirmed-empty、
+/// ~6s 才见真实语法错误）——早推空会骗过 S3 闸（漏拒破损文件首写）与 S1 计数
+/// （假 0）。判据复用既有 doctrine：语义层未自证（`semantic_ok=false`，本 root 从
+/// 未拿到过非空语义结果）时空快照不可信 → settle 后重读一次缓存，变非空即采用。
+/// 温会话零成本直通。
+const COLD_SNAPSHOT_SETTLE: Duration = Duration::from_secs(3);
 
 /// 工具层错误（ARCH §6.1 supervisor thiserror 边界）。
 ///
@@ -169,12 +181,27 @@ pub enum ToolError {
     #[error("bad args: {detail}")]
     BadArgs { detail: String },
 
+    /// 带机器可读判别原因的错误（wire 同码 + `reason` 可选字段）。
+    /// 既有 `BadArgs { detail }` 形状不变（向后兼容）——本变体只新增结构化
+    /// 判别信息，让调用方（agent）能区分「参数形状错」与「符号不存在」这类
+    /// 同码不同因的场景（bd serena-rust-jjn4）。wire 侧映射仍为 BAD_ARGS
+    /// （exit 2 不变），`reason` 走可选字段透出（禁塞进 message 字符串）。
+    #[error("{detail}")]
+    BadArgsWithReason {
+        detail: String,
+        reason: &'static str,
+        /// 近名候选（复用 GH#1 的 `SymbolCandidate` 管道；无候选时 None）。
+        candidates: Option<Vec<SymbolCandidate>>,
+    },
+
     /// LS 未安装（PATH 找不到）—— exit 1 + install_hint。中央注入点：所有语言的
     /// NOT_INSTALLED 都走本 Display，在此追加 ls-use 指引即覆盖全部语言
     /// （bd serena-rust-4ux；用户自装 LS 免重装下载）。
-    #[error(
-        "language server for `{language}` not installed: {hint}; if you already have the LS binary on disk, register it with `serena-cli ls-use <lang> <path-to-ls-binary>`"
-    )]
+    ///
+    /// Δ jjn4：前缀按错误类分化——永久类（本平台无产物 / InvalidSpec）**禁**说
+    /// "not installed"（hint 自述 "not a missing installation"，硬编码前缀与之
+    /// 自相矛盾）；注册指引去重（hint 内已有 ls-use 写法时不再追加泛化句）。
+    #[error("{}", not_installed_message(.language, .hint))]
     NotInstalled { language: String, hint: String },
 
     /// lsp-core 错误冒泡 —— 此后调用方可判定是否 LS 崩溃 / RPC / 超时。
@@ -221,6 +248,215 @@ pub enum ToolError {
         candidates: Vec<SymbolCandidate>,
         detail: String,
     },
+}
+
+/// LS 未安装类错误的**文案分类**（bd serena-rust-w1pp）。
+///
+/// 同一 wire 码（LS_NOT_INSTALLED）下有两种根因，措辞必须分开：
+/// - Missing：二进制不在 PATH —— 可装可注册，"not installed" 措辞正确。
+/// - Unavailable：本平台无产物 / 规格无效 —— **不是**"没装"，说
+///   "not installed" 与 hint 自述的 "not a missing installation" 自相矛盾。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotInstalledKind {
+    /// 二进制不在 PATH（可安装/可注册）。
+    Missing,
+    /// 本平台无产物 / 规格无效（永久类，重试无意义）。
+    Unavailable,
+}
+
+/// NOT_INSTALLED 根因分类（判据来自 ls-registry 的错误文案 —— wave1-B 只读不改）。
+///
+/// 永久类文案自述 "not a missing installation" / "has no published artifact" /
+/// "InvalidSpec"：这些是「装不上」而非「没装」，重试与 stop-all 均无意义
+/// （bd serena-rust-w1pp / 6quh 残段）。
+fn not_installed_kind(hint: &str) -> NotInstalledKind {
+    if hint.contains("not a missing installation")
+        || hint.contains("has no published artifact")
+        || hint.contains("InvalidSpec")
+    {
+        NotInstalledKind::Unavailable
+    } else {
+        NotInstalledKind::Missing
+    }
+}
+
+/// NOT_INSTALLED 的对外文案（中央注入点，禁各调用点各造措辞）。
+///
+/// Δ w1pp 两处修正：
+/// 1. 前缀按错误类分化 —— 永久类（无产物/规格无效）禁说 "not installed"；
+/// 2. 注册指引去重 —— hint 内已有绝对路径写法时，尾部不再追加泛化句
+///    （旧文案把同一件事说两遍，agent 只需一条可执行指引）。
+fn not_installed_message(language: &str, hint: &str) -> String {
+    let mut msg = match not_installed_kind(hint) {
+        NotInstalledKind::Missing => {
+            format!("language server for `{language}` not installed: {hint}")
+        }
+        NotInstalledKind::Unavailable => {
+            format!("language server for `{language}` unavailable: {hint}")
+        }
+    };
+    // 泛化注册句只在 hint 未给具体指引时追加（去重）。
+    if !hint.contains("ls-use") {
+        msg.push_str(
+            "; if you already have the LS binary on disk, register it with \
+             `serena-cli ls-use <lang> <path-to-ls-binary>`",
+        );
+    }
+    msg
+}
+
+/// 「符号不存在」→ BAD_ARGS + 机器可读 reason（bd serena-rust-jjn4 S2）。
+///
+/// 码与 exit 不变（仍 BAD_ARGS / exit 2），只是把「符号不存在」与「参数形状错」
+/// 这类同码不同因的场景分开：调用方（agent）按 reason 分流，不必去猜 message 文本。
+pub(crate) fn symbol_not_found(
+    detail: String,
+    candidates: Option<Vec<SymbolCandidate>>,
+) -> ToolError {
+    ToolError::BadArgsWithReason {
+        detail,
+        reason: "symbol_not_found",
+        candidates,
+    }
+}
+
+/// 近名候选（bd serena-rust-jjn4 S2）——复用 GH#1 的 `SymbolCandidate` 管道
+/// （名/kind/起止 1-based 行:列/容器链）。
+///
+/// 判据：候选名与请求名**互含**（忽略大小写）——命中「同一个词的大小写/前后缀
+/// 差异」这一最常见笔误形态。上限 10（与 `AMBIGUITY_CANDIDATES_SHOWN` 同档）。
+pub(crate) fn near_candidates(symbol: &str, hits: &[SymbolHit]) -> Vec<SymbolCandidate> {
+    let want = symbol.to_lowercase();
+    hits.iter()
+        .filter(|h| {
+            let n = h.name.to_lowercase();
+            n != want && (n.contains(&want) || want.contains(&n))
+        })
+        .take(10)
+        .map(|h| SymbolCandidate {
+            name: h.name.clone(),
+            kind: h.kind.label(),
+            start_line: h.range.start.line + 1,
+            start_col: h.range.start.character + 1,
+            end_line: h.range.end.line + 1,
+            end_col: h.range.end.character + 1,
+            container: h.container.clone().into_iter().collect(),
+        })
+        .collect()
+}
+
+/// 位置/范围类 RPC 错的语义判定（bd serena-rust-jjn4 S1/S5）。
+///
+/// `-32603` 在 JSON-RPC 里是 InternalError，但 LS 实际用它回报「位置/范围越界」
+/// （rust-analyzer "Invalid offset LineCol { .. }"、clangd "Invalid Range"）。
+/// 只把**位置/范围语义**的 -32603 归参数错；真内部错维持 RPC_ERROR（别把 LS 崩了
+/// 说成用户参数错）。
+fn is_position_range_rpc(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    m.contains("offset") || m.contains("range") || m.contains("position")
+}
+
+/// 位置/范围越界的对外文案（bd serena-rust-jjn4 S1）。
+///
+/// 含工具名/文件/行:列 + 可执行指引（先 read-file 确认总行数）；**禁**外泄 LS
+/// 内部结构体（"Invalid offset LineCol { line: .., col: .. }" 之类噪音）。
+fn position_range_detail(tool: &str, args: &serde_json::Value) -> String {
+    let file = args
+        .get("file")
+        .and_then(|v| v.as_str())
+        .unwrap_or("<file>");
+    // args 里 line/col 是 LSP 0-based（CLI 已 -1）→ 对外报 1-based。
+    let line = args.get("line").and_then(|v| v.as_u64());
+    let col = args.get("col").and_then(|v| v.as_u64());
+    let start = args.get("start_line").and_then(|v| v.as_u64());
+    let end = args.get("end_line").and_then(|v| v.as_u64());
+    let loc = match (line, col) {
+        (Some(l), Some(c)) => format!(" at line {}, column {} (1-based)", l + 1, c + 1),
+        _ => match (start, end) {
+            (Some(s), Some(e)) => format!(" over lines {}-{} (1-based)", s + 1, e + 1),
+            _ => String::new(),
+        },
+    };
+    format!(
+        "{tool}: position or range out of bounds in {file}{loc} — the language server \
+         rejected it. The file may have fewer lines or columns than requested: run \
+         `serena-cli read-file {file}` to check the total line count, then retry with a \
+         position inside the file."
+    )
+}
+
+/// 能力型工具清单（bd serena-rust-4fnm S5）——这些工具调的是**可选能力**方法
+/// （LS 不实现即回 -32601），遇 -32601 归「该 LS 不实现此方法」出口。
+///
+/// 语义探针类工具（hover/def/overview/find-symbol）**不在**此列：它们的 -32601
+/// 走 P0-3 永久态探测出口（CLI wait-ready 按 wire code=RPC_ERROR 判「永久不收敛」
+/// 并快速失败；改了会让 wait-ready 退化成无限等待）。
+const CAPABILITY_TOOLS: &[&str] = &[
+    "document-link",
+    "moniker",
+    "format-range",
+    "inlay-hint",
+    "find-implementations",
+    "safe-delete-symbol",
+];
+
+/// bd serena-rust-mffe：workspace 级工具（以 project root 为工作区语义，与单文件/
+/// 单符号工具相对）——成功响应附可选 `project_root`（见 execute_tool 出口）。
+/// 数组型响应（overview 默认 / find-file / list-dir）加不了键 → 缺省省略。
+const WORKSPACE_TOOLS: &[&str] = &[
+    "find-symbol",
+    "symbol-tree",
+    "overview",
+    "repo-map",
+    "search",
+    "warm",
+    "find-file",
+    "list-dir",
+    "batch-read",
+    "workspace-diagnostic",
+];
+
+/// LS RPC 错 → 工具层分类（bd serena-rust-jjn4 S1/S5）。
+///
+/// - `-32601`（方法未实现）且工具属能力型 → 既有「该 LS 不实现此方法」出口
+///   （ct::unsupported：detail 以 "language server does not support" 开头），
+///   **禁**裸 RPC_ERROR，**禁**「warming/未就绪」话术（该形态是永久态，等不出来）。
+/// - `-32603` 且属位置/范围语义（LS 用 InternalError 码回报越界）→ 参数错
+///   （BAD_ARGS + reason=position_out_of_range），禁外泄 LS 内部结构体噪音。
+///   真内部错（非位置语义）维持 RPC_ERROR。
+fn classify_rpc_error(tool: &str, args: &serde_json::Value, err: ToolError) -> ToolError {
+    match err {
+        ToolError::Core(CoreError::Rpc {
+            code: -32601,
+            message,
+        }) if CAPABILITY_TOOLS.contains(&tool) => ct::unsupported(tool, message),
+        ToolError::Core(CoreError::Rpc {
+            code: -32603,
+            message,
+        }) if is_position_range_rpc(&message) => ToolError::BadArgsWithReason {
+            detail: position_range_detail(tool, args),
+            reason: "position_out_of_range",
+            candidates: None,
+        },
+        other => other,
+    }
+}
+
+/// LS 启动失败的**根因分类**（bd serena-rust-w1pp S3）。
+///
+/// 确定性失败（重试无意义）vs 瞬态失败（重试可能收敛）——两者 wire 语义不同：
+/// 确定性 → 非 retryable 既有码；瞬态 → `Launch`（LS_SPAWN_FAILED，retryable）。
+///
+/// 判据（message 形态来自 ls-adapters / ls-registry 的既有文案）：
+/// - "not found in PATH"：二进制不在 PATH（装/注册才能修）→ 确定性。
+/// - "has no published artifact" / "InvalidSpec"：本平台无产物 / 规格无效
+///   （换语言或自注册才能修）→ 确定性。
+/// - 其余（进程起不来 / 资源不足 / 握手失败）→ 瞬态。
+fn launch_failure_is_deterministic(msg: &str) -> bool {
+    msg.contains("not found in PATH")
+        || msg.contains("has no published artifact")
+        || msg.contains("InvalidSpec")
+        || msg.contains("not a missing installation")
 }
 
 /// supervisor 公共结果类型（库层 Result 别名）。
@@ -366,62 +602,41 @@ fn symbol_cache_put_impl(
     cache.insert(key, hits);
 }
 
-/// root 下（depth ≤3，标准 ignore 过滤）源码文件的 (max mtime, lang 集合)。
+/// root 下（深度 ≤10，标准 ignore 过滤）源码文件的 (max mtime, 语言证据)。
 ///
-/// 单次 walk 同时收集 max mtime 与 lang 集合 —— 原实现 `tool_find_symbol` miss
+/// 单次 walk 同时收集 max mtime 与语言证据 —— 原实现 `tool_find_symbol` miss
 /// 路径会再走一遍只为收集 lang，重复 stat 风暴。一次 walk 两用。
 ///
-/// 只 stat 能被 `resolve_lang_name` 识别的文件（非源码文件变化不该失效符号缓存）。
+/// 语言判据见 [`lang_evidence`]：按源文件计数投票（bd serena-rust-qrho / GH#2）——
+/// 旧的「深度 ≤3 扩展名普查」既漏真源码（`crates/*/src/*.rs` 深度 4）又把
+/// `.md`/`.toml`/`.json`/夹具里的 `.adb`/`.al` 当语言目标 → 裸 find-symbol 拉起
+/// 10+ 个 LS（实测 24~37s + stderr 10.9KB `not installed` 噪音），结果恒空。
+///
+/// 只 stat 能被 resolve_lang_name 识别的文件（非源码文件变化不该失效符号缓存）。
 /// 删除文件不推进 max —— 残留已知边界，重启 daemon 兜底。
-/// `depth ≤3` 对 `crates/*/src/*.rs` 等深嵌套文件盲（深度 4），P2-4 附注。
 ///
 /// ponytail: 同步函数，调用方（`root_signal_cached`）包 `spawn_blocking`。
-fn walk_root_signal(root: &Path) -> (Option<SystemTime>, std::collections::BTreeSet<String>) {
-    use ignore::WalkBuilder;
-    let mut max: Option<SystemTime> = None;
-    let mut langs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for entry in WalkBuilder::new(root)
-        .standard_filters(true)
-        .max_depth(Some(3))
-        .build()
-        .flatten()
-    {
-        if entry.file_type().is_some_and(|t| t.is_file())
-            && let Some(lang) = ls_registry::resolve_lang_name(entry.path())
-            && let Ok(meta) = entry.metadata()
-            && let Ok(m) = meta.modified()
-        {
-            max = Some(match max {
-                Some(prev) if prev >= m => prev,
-                _ => m,
-            });
-            langs.insert(lang.to_string());
-        }
-    }
-    (max, langs)
+fn walk_root_signal(root: &Path) -> lang_evidence::LanguageScan {
+    lang_evidence::scan_root(root)
 }
 
 /// 仅 mtime 信号（保留签名给 `root_source_mtime_change_invalidates_find_symbol_cache`
 /// 测试直接调用，绕开 TTL 缓存保证 mtime 变化立刻可见）。运行时走 `root_signal_cached`。
 #[cfg_attr(not(test), allow(dead_code))]
 fn root_source_mtime(root: &Path) -> Option<SystemTime> {
-    walk_root_signal(root).0
+    walk_root_signal(root).max_mtime
 }
 
 /// root 信号 TTL 缓存（per root）。2s 内复用上次 walk 结果，避免每请求
-/// depth-3 全仓 stat 风暴。外部修改感知延迟 ≤2s，与诊断等待同量级容忍。
+/// 全仓 stat 风暴。外部修改感知延迟 ≤2s，与诊断等待同量级容忍。
 ///
-/// 结构：`Mutex<HashMap<PathBuf, (采集时刻, mtime, langs)>`。读路径 fast-path：
+/// 结构：`Mutex<HashMap<PathBuf, (采集时刻, 扫描结果)>`。读路径 fast-path：
 /// 缓存新鲜 → clone 走；miss → `spawn_blocking(walk_root_signal)` 后回填。
 ///
 /// ponytail: 全局静态锁 + HashMap；多根项目并行 scan 会争用，但对单一 root 串行
 /// find-symbol 场景（典型）零争用。万级 root 时换 DashMap——本项目禁 dashmap，
 /// 改回 path-hash 分片 Mutex 即可。
-type RootSignalEntry = (
-    std::time::Instant,
-    Option<SystemTime>,
-    std::collections::BTreeSet<String>,
-);
+type RootSignalEntry = (std::time::Instant, lang_evidence::LanguageScan);
 const ROOT_SIGNAL_TTL: Duration = Duration::from_secs(2);
 
 static ROOT_SIGNAL_CACHE: LazyLock<Mutex<HashMap<PathBuf, RootSignalEntry>>> =
@@ -437,35 +652,33 @@ fn invalidate_write_derived_caches(root: &Path) {
     ROOT_SIGNAL_CACHE.lock().unwrap().remove(root);
 }
 
-/// 取缓存的 root 信号（mtime, langs）。2s 内复用；否则 `spawn_blocking` 重 walk。
+/// 取缓存的 root 信号（mtime + 语言证据）。2s 内复用；否则 `spawn_blocking` 重 walk。
 ///
-/// miss 路径收集的 langs 顺手返回，调用方（`tool_find_symbol`）无需再 walk 第二遍。
-async fn root_signal_cached(
-    root: &Path,
-) -> (Option<SystemTime>, std::collections::BTreeSet<String>) {
+/// miss 路径收集的语言证据顺手返回，调用方（`tool_find_symbol`）无需再 walk 第二遍。
+async fn root_signal_cached(root: &Path) -> lang_evidence::LanguageScan {
     // Fast-path: 读锁（同步临界区，亚微秒）。
     if let Some(entry) = ROOT_SIGNAL_CACHE.lock().unwrap().get(root).cloned()
         && entry.0.elapsed() < ROOT_SIGNAL_TTL
     {
-        return (entry.1, entry.2);
+        return entry.1;
     }
     // Slow-path: spawn_blocking 跑同步 walk，不占 async worker。
     let root_owned = root.to_path_buf();
-    let (max, langs) = tokio::task::spawn_blocking(move || walk_root_signal(&root_owned))
+    let scan = tokio::task::spawn_blocking(move || walk_root_signal(&root_owned))
         .await
-        .unwrap_or_else(|_| (None, std::collections::BTreeSet::new()));
+        .unwrap_or_default();
     let mut cache = ROOT_SIGNAL_CACHE.lock().unwrap();
     // 二次检查：期间可能已被并发回填。
     if let Some(existing) = cache.get(root)
         && existing.0.elapsed() < ROOT_SIGNAL_TTL
     {
-        return (existing.1, existing.2.clone());
+        return existing.1.clone();
     }
     cache.insert(
         root.to_path_buf(),
-        (std::time::Instant::now(), max, langs.clone()),
+        (std::time::Instant::now(), scan.clone()),
     );
-    (max, langs)
+    scan
 }
 
 /// Daemon 工具语义层抽象；实现负责按工具名分派只读请求。
@@ -1174,6 +1387,15 @@ impl Supervisor {
                         language: lang.to_string(),
                         hint: extract_install_hint(&msg),
                     }
+                } else if launch_failure_is_deterministic(&msg) {
+                    // Δ w1pp：本平台无产物 / InvalidSpec —— 确定性失败，重试与
+                    // stop-all 均无意义（换语言或自注册才能修）。归 LS_NOT_INSTALLED
+                    // （非 retryable，exit 1）而非 LS_SPAWN_FAILED（retryable，exit 5），
+                    // 免得 agent 无效重试。
+                    ToolError::NotInstalled {
+                        language: lang.to_string(),
+                        hint: msg,
+                    }
                 } else {
                     self.failure_memo_record(
                         &key.root,
@@ -1193,6 +1415,17 @@ impl Supervisor {
                 };
                 let (_, args) = ls_registry::config::ensure_launch(lang, None, false, false)
                     .map_err(|msg| {
+                        // Δ w1pp：ensure_launch 的失败分两类——
+                        // ①确定性（本平台无产物 / InvalidSpec）：重试无意义，且**禁**进
+                        //   failure memo（memo 的 stop-all 重试指引会把永久错说成瞬态）。
+                        // ②可恢复（未装 / 未启用 auto-install）：沿用既有 NotInstalled +
+                        //   memo 路径（装上即自愈，TTL 60s）。
+                        if launch_failure_is_deterministic(&msg) {
+                            return ToolError::NotInstalled {
+                                language: lang.to_string(),
+                                hint: msg,
+                            };
+                        }
                         self.failure_memo_record(
                             &key.root,
                             lang,
@@ -1485,70 +1718,208 @@ impl Supervisor {
         let _ = self.me.set(Arc::downgrade(self));
     }
 
-    /// 写工具收尾：写后诊断回查排后台，响应**立返** pending 快照。
+    /// 写工具收尾：写后诊断**同步消费**（bd serena-rust-qyya / GH#9，S1）。
     ///
-    /// F2 设计（写响应折叠诊断）保留价值、剔除同步等待（bd qq3a / ADR-0010）：
-    /// 原实现在响应路径同步等 version 确认（上限 3s），replace-body p50=3029ms——
-    /// AI 每次写 ≥3s、/batch 32 写最坏 +96s。现在确认动作走既有 wait_gen 通道
-    /// （LS 推送照常进 diag_cache；AI 显式 `diagnostics --wait-gen` 查询不受影响），
-    /// 后台回查仅负责可观察性：完成 debug / 失败 warn（禁静默）。
+    /// 演进史：F2 折叠诊断进写响应 → perf-P1-1（bd qq3a/ADR-0010）为砍 3s 延迟
+    /// 改「立返 pending 快照 + 后台回查」——盲测实证为体验税（GH#9 实录：写后
+    /// items 已含 error 仍 applied:true，E0063 连续 6 写累积到 cargo 才暴露；
+    /// 后台回查只留 tracing，agent 永远看不到）。本方法恢复响应内确认：复用
+    /// `tool_diagnostics(None)` 既有预算（5s push 窗 version 精确比对 + pull 兜底），
+    /// 并与写前基线（`write_diag_baseline` 采集）对比——只把**基线没有的错误**
+    /// 归为本次写入新增（S1 防误判红线）。
     ///
-    /// 立返形态 = 既有「3s 超时降级」同一 JSON（`{items: [], pending: true}`，
-    /// slim 后压缩为 `"pending"` 字符串）：pending 语义 = 未确认、items 空 ≠ 无错、
-    /// AI 应回头复核——调用方契约零变化，无新形态。
-    async fn post_diag_for_write(
+    /// 返回（`post_write_diagnostics` 值, error 总数, 新增 error 数）：
+    /// - 确认成功 → diag = 确认快照（items 原样、pending:false；干净时经 tfa3
+    ///   瘦身省键——README「Reading pending」既有语义），计数 Some；
+    /// - 未确认/任何失败 → diag = pending 快照（双态语义不变），计数 None
+    ///   （字段缺席 = 未确认，禁报不可信的 0）。
+    ///
+    /// ponytail: 不为失败建新错误路径 —— 任何 err 都降级 pending 快照 +
+    /// `tracing::warn!`（禁静默），写结果永不被诊断消费失败反转。
+    async fn post_diag_for_write_consumed(
         &self,
         root: &Path,
         file: &str,
         lang: Option<&str>,
-    ) -> serde_json::Value {
+        baseline: Option<&serde_json::Value>,
+    ) -> (serde_json::Value, Option<u64>, Option<u64>) {
+        if undo::is_dry_run() {
+            // 干跑没写盘：无写后诊断可消费（现查到的是旧内容分析），信封层剥字段。
+            return (
+                serde_json::json!({ "items": [], "pending": true }),
+                None,
+                None,
+            );
+        }
         // 写盘已发生（bd serena-rust-0em）：先失效写衍生缓存（root 信号 TTL + 该 root
         // 符号缓存），后续 find-symbol 强制重新 walk → 新 mtime → miss → 重查 LS。
         invalidate_write_derived_caches(root);
         self.invalidate_symbol_cache_for_root(root);
         self.mark_recent_write(root, file);
-        self.spawn_post_write_diag_check(root, file, lang);
-        serde_json::json!({ "items": [], "pending": true })
+        let after = match self.tool_diagnostics(root, file, lang, None).await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(
+                    file,
+                    error = %e,
+                    "post-write diag consumption failed; write kept, counts omitted (re-check via `diagnostics --wait-gen`)"
+                );
+                return (
+                    serde_json::json!({ "items": [], "pending": true }),
+                    None,
+                    None,
+                );
+            }
+        };
+        // 冷会话防早推空（与写前基线同款）：刚写的文件若语义层未自证，「确认干净」
+        // 可能是早推空——settle 后重读，防假 0 骗过 AI。
+        let after = self
+            .settle_cold_clean_snapshot(root, file, lang, Some(after))
+            .await
+            .unwrap_or_else(|| serde_json::json!({ "items": [], "pending": true }));
+        let (total, new) = write_diag_counts(&after, baseline);
+        (after, total, new)
     }
 
-    /// 写后诊断异步回查（fire-and-forget，perf-P1-1）。走 `tool_diagnostics` 的
-    /// wait_gen 语义等 didChange 引发的新一代诊断；结果不进响应（已发出），仅
-    /// tracing 留痕。无自引用（direct/测试）→ 跳过。
-    /// ponytail: 不为失败建新错误路径 —— 任何 err 都 `tracing::warn!`（禁静默），
-    /// 写响应恒 pending 快照。
-    fn spawn_post_write_diag_check(&self, root: &Path, file: &str, lang: Option<&str>) {
-        let Some(me) = self.me.get().and_then(std::sync::Weak::upgrade) else {
+    /// 写前诊断基线快照（S1 来源归因 + S3 拒写闸共用）：`tool_diagnostics(None)`
+    /// 的 push 等待（version 精确比对；温会话缓存命中即时返回，冷会话在预算内
+    /// 等 didOpen 后的首个 push——破损文件的语法错误 push 在 parse 后即达，不必
+    /// 等全量索引）。失败/超时 → None：闸跳过、归因禁用——拿不到的证据禁用
+    /// 来做决策（契约红线：pending 快照不得据此拒写）。
+    async fn write_diag_baseline(
+        &self,
+        root: &Path,
+        file: &str,
+        lang: Option<&str>,
+    ) -> Option<serde_json::Value> {
+        let snap = match tokio::time::timeout(
+            BASELINE_SNAPSHOT_TIMEOUT,
+            self.tool_diagnostics(root, file, lang, None),
+        )
+        .await
+        {
+            Ok(Ok(v)) => Some(v),
+            Ok(Err(e)) => {
+                tracing::debug!(
+                    file,
+                    error = %e,
+                    "pre-write diag baseline unavailable; gate skipped, attribution disabled"
+                );
+                None
+            }
+            Err(_) => {
+                tracing::debug!(
+                    file,
+                    "pre-write diag baseline timed out; gate skipped, attribution disabled"
+                );
+                None
+            }
+        };
+        let baseline = if snap.as_ref().is_some_and(confirmed_diag_snapshot) {
+            snap
+        } else {
+            // push 窗尽仍未确认（LS 不推 version / dmsm 降级 / 窗口内无推送）——
+            // 直读 diag_cache 兜底：版本匹配条目即当前内容的权威快照（空 items =
+            // 确认干净），补齐「确认干净」这个 tool_diagnostics 返回形态表达不了的态。
+            self.confirmed_cache_snapshot(root, file, lang).await
+        };
+        // 冷会话防早推空：干净基线在语义层未自证时可能是早推空（真分析未落地）。
+        self.settle_cold_clean_snapshot(root, file, lang, baseline)
+            .await
+    }
+
+    /// 冷会话「确认干净」快照的防早推空 settle：语义层未自证（本 root 从未拿到过
+    /// 非空语义结果）时，空快照可能是 didOpen 后的早推空——settle 后重读一次缓存，
+    /// 变非空即采用；仍空才信任干净。温会话（semantic_ok=true）零成本直通。
+    async fn settle_cold_clean_snapshot(
+        &self,
+        root: &Path,
+        file: &str,
+        lang: Option<&str>,
+        snapshot: Option<serde_json::Value>,
+    ) -> Option<serde_json::Value> {
+        let needs_settle = snapshot
+            .as_ref()
+            .is_some_and(|s| confirmed_diag_snapshot(s) && error_items(s).is_empty())
+            && !self.semantic_ok(root);
+        if needs_settle {
+            tokio::time::sleep(COLD_SNAPSHOT_SETTLE).await;
+            if let Some(later) = self.confirmed_cache_snapshot(root, file, lang).await
+                && !error_items(&later).is_empty()
+            {
+                return Some(later);
+            }
+        }
+        snapshot
+    }
+
+    /// 直读 diag_cache 的版本匹配条目（`write_diag_baseline` 专用兜底）。信任判据
+    /// 与 tool_diagnostics 确认门同源：条目带 version 且 ≥ 当前 content_version；
+    /// 有 version 纪律的 LS 缺 version 条目不可信（bd serena-rust-76d：可能是
+    /// watcher 通道的旧内容分析）；LS 从不发 version（clangd）→ 有条目即权威。
+    /// 无条目（没开过/超时）→ None，禁把「没证据」当「确认干净」。
+    async fn confirmed_cache_snapshot(
+        &self,
+        root: &Path,
+        file: &str,
+        lang: Option<&str>,
+    ) -> Option<serde_json::Value> {
+        let lang_r = resolve_lang_for_file(file, lang).ok()?;
+        let path = root.join(file);
+        let uri = path_to_uri(&path).ok()?.as_str().to_string();
+        let session = self
+            .semantic_session_or_main(root, lang_r.as_str())
+            .await
+            .ok()?;
+        let key = Self::key(root, lang_r.as_str());
+        let Some((items, ver)) = self
+            .diag_cache
+            .lock()
+            .unwrap()
+            .get(&(key.root.clone(), diag_uri_key(&uri)))
+            .cloned()
+        else {
+            tracing::debug!(file, "no diag cache entry; baseline unavailable");
+            return None;
+        };
+        let doc_cur = session.content_version_of(&path);
+        let trustworthy = match (ver, doc_cur) {
+            (Some(v), Some(c)) => v >= c,
+            (Some(_), None) => true,
+            (None, None) => true,
+            (None, Some(_)) => false,
+        };
+        if !trustworthy {
             tracing::debug!(
                 file,
-                "post-write diag check skipped: no self ref (direct/test)"
+                "diag cache entry not version-trustworthy; baseline unavailable"
             );
-            return;
-        };
-        let before = self.diag_generation.load(Ordering::Relaxed);
-        let root = root.to_path_buf();
-        let file = file.to_string();
-        let lang = lang.map(str::to_string);
-        tokio::spawn(async move {
-            match me
-                .tool_diagnostics(&root, &file, lang.as_deref(), Some(before + 1))
-                .await
-            {
-                Ok(value) => {
-                    let pending = value
-                        .get("pending")
-                        .and_then(|p| p.as_bool())
-                        .unwrap_or(true);
-                    tracing::debug!(file, pending, "post-write diag check resolved (async)");
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        file,
-                        "post-write async diag check failed; re-check via `diagnostics --wait-gen`"
-                    );
-                }
-            }
-        });
+            return None;
+        }
+        Some(serde_json::json!({
+            "items": compact_diags(&items),
+            "pending": false,
+        }))
+    }
+
+    /// S3 拒写闸 + S1 基线，一次快照（符号结构写共用）：写前基线**确认**含
+    /// error 级诊断 → 拒写（破损文件的 documentSymbol range 不可信，replace-body
+    /// 会把破损点之后的符号一并吞掉）；否则返回基线供写后对比。行级三件套不设
+    /// 此闸（位置寻址 = 破损文件的修复路径）；rename-symbol 不设（edit 范围由
+    /// LS 权威计算，无客户端 range 算术）。
+    async fn pre_write_diag_gate(
+        &self,
+        root: &Path,
+        file: &str,
+        lang: Option<&str>,
+    ) -> ToolResult<Option<serde_json::Value>> {
+        let baseline = self.write_diag_baseline(root, file, lang).await;
+        if let Some(b) = &baseline
+            && let Some(err) = pre_write_syntax_gate_reject(b, file)
+        {
+            return Err(err);
+        }
+        Ok(baseline)
     }
 
     /// `textDocument/diagnostic` 诊断（PLAN Phase 2.5）。
@@ -1902,6 +2273,146 @@ fn compact_one_diag(d: &serde_json::Value) -> String {
     out
 }
 
+/// 写后确认快照判定（S1 计数与 S3 拒写共用）：`pending:false` 且非 dmsm 降级。
+/// 降级响应（bd dmsm）自带 `warning` 且 items 恒空——「反复轮询无果」不是
+/// 「确认干净」，不能拿去计数或当放行证据。
+fn confirmed_diag_snapshot(v: &serde_json::Value) -> bool {
+    v.get("pending").and_then(serde_json::Value::as_bool) == Some(false)
+        && v.get("warning").is_none()
+}
+
+/// 确认快照里的 error 级 compact 条目（compact_one_diag 的 `[error] ` 前缀）。
+fn error_items(v: &serde_json::Value) -> Vec<&str> {
+    v.get("items")
+        .and_then(serde_json::Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|s| s.starts_with("[error] "))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// compact 单行诊断的**同一性**：剥严重度与 range（`[error] L12:5-12:20 E0308: msg`
+/// → `E0308: msg`）。行级写会使既有错误行号漂移，整串比对会把漂移误判成新增；
+/// 同一性只取 code+message（RA syntax error 的 code 被剥，即 message 本体）。
+fn diag_identity(item: &str) -> &str {
+    let Some(rest) = item.strip_prefix("[error] ") else {
+        return item;
+    };
+    let b = rest.as_bytes();
+    let mut i = 0;
+    if b.first() == Some(&b'L') {
+        let mut j = 1;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        // `L<line>:<col>`（可选 `-L<line>:<col>` 收尾）后随空格才是 range 段。
+        if j < b.len() && b[j] == b':' {
+            j += 1;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j + 1 < b.len() && b[j] == b'-' && b[j + 1] == b'L' {
+                let mut k = j + 2;
+                while k < b.len() && b[k].is_ascii_digit() {
+                    k += 1;
+                }
+                if k < b.len() && b[k] == b':' {
+                    k += 1;
+                    while k < b.len() && b[k].is_ascii_digit() {
+                        k += 1;
+                    }
+                    j = k;
+                }
+            }
+            if j < b.len() && b[j] == b' ' {
+                i = j + 1;
+            }
+        }
+    }
+    &rest[i..]
+}
+
+/// S1 计数：写后确认快照的 error 总数 + 相对写前基线的新增数。基线缺失或未
+/// 确认（含 dmsm 降级）→ 新增数 None——来源不可判，禁把既有破损算到本次写入
+/// 头上（S1 防误判红线）；总数也仅在写后确认成功时产生（未确认 = 字段缺席）。
+fn write_diag_counts(
+    after: &serde_json::Value,
+    baseline: Option<&serde_json::Value>,
+) -> (Option<u64>, Option<u64>) {
+    if !confirmed_diag_snapshot(after) {
+        return (None, None);
+    }
+    let errs = error_items(after);
+    let total = errs.len() as u64;
+    let new = baseline.filter(|b| confirmed_diag_snapshot(b)).map(|b| {
+        let base: std::collections::HashSet<&str> =
+            error_items(b).iter().map(|s| diag_identity(s)).collect();
+        errs.iter()
+            .filter(|e| !base.contains(diag_identity(e)))
+            .count() as u64
+    });
+    (Some(total), new)
+}
+
+/// S1 additive 计数字段挂载：确认成功才挂（缺席 = 未确认，既有 pending 双态
+/// 语义不动）。既有字段一律不碰。
+fn attach_diag_counts(value: &mut serde_json::Value, total: Option<u64>, new: Option<u64>) {
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    if let Some(t) = total {
+        obj.insert("diagnostics_errors".into(), serde_json::json!(t));
+    }
+    if let Some(n) = new {
+        obj.insert("diagnostics_errors_new".into(), serde_json::json!(n));
+    }
+}
+
+/// S3 拒写闸（bd serena-rust-5n5z③）：写前基线**确认**含 error 级诊断 → 拒绝
+/// 符号结构写，detail 指明破损行号与修复出路。`pending:true`（陈旧/未确认快照）
+/// 与 dmsm 降级**不拒写**——契约红线：拿不准的证据禁用来杀写入（防误杀正常写）。
+fn pre_write_syntax_gate_reject(baseline: &serde_json::Value, file: &str) -> Option<ToolError> {
+    if !confirmed_diag_snapshot(baseline) {
+        return None;
+    }
+    let errs = error_items(baseline);
+    if errs.is_empty() {
+        return None;
+    }
+    let shown: Vec<&str> = errs.iter().take(3).copied().collect();
+    Some(ToolError::BadArgsWithReason {
+        detail: format!(
+            "write rejected: {file} already has {} error diagnostic(s) before this write: {}. \
+             Fix the existing errors first — position-addressed line edits \
+             (replace-lines / insert-at-line / delete-lines), `undo`, and `diagnostics` \
+             remain available.",
+            errs.len(),
+            shown.join(" | ")
+        ),
+        reason: "file_already_broken",
+        candidates: None,
+    })
+}
+
+/// ts/js 家族扩展名判定（↖ mirror: angular_language_server.py@abb0a0f0
+/// `_is_typescript_file`，8 扩展名集合；supervisor 侧两个使用点：hybrid 语义
+/// 重路由与 angular `.ts` references 并集门控）。
+fn is_ts_like_file(file: &str) -> bool {
+    std::path::Path::new(file)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .is_some_and(|e| {
+            matches!(
+                e.as_str(),
+                "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"
+            )
+        })
+}
+
 impl Supervisor {
     pub fn diag_generation(&self) -> u64 {
         self.diag_generation.load(Ordering::Relaxed)
@@ -1928,17 +2439,7 @@ impl Supervisor {
         {
             return Ok(s);
         }
-        let is_ts_like = std::path::Path::new(file)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .is_some_and(|e| {
-                matches!(
-                    e.as_str(),
-                    "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"
-                )
-            });
-        if is_ts_like
+        if is_ts_like_file(file)
             && let Some(adapter) = ls_registry::adapter_for(lang)
             && let Some(s) = adapter.semantic_session(&slot_root)
         {
@@ -2504,16 +3005,17 @@ impl Supervisor {
                 match active {
                     Some(l) => l,
                     None => {
-                        let (_, walked_langs) = root_signal_cached(root).await;
-                        let mut it = walked_langs.iter();
+                        let scan = root_signal_cached(root).await;
+                        let mut it = scan.all.iter();
                         match (it.next(), it.next()) {
                             (Some(only), None) => only.clone(),
                             _ => {
                                 return Err(ToolError::BadArgs {
                                     detail: format!(
                                         "workspace-diagnostic: no active LS for root {root:?} \
-                                         (detected langs: {walked_langs:?}); specify --lang or \
-                                         run any tool first"
+                                         (detected langs: {:?}); specify --lang or \
+                                         run any tool first",
+                                        scan.all
                                     ),
                                 });
                             }
@@ -2583,6 +3085,55 @@ impl Supervisor {
     #[cfg(test)]
     fn symbol_cache_len(&self) -> usize {
         self.symbol_cache.lock().unwrap().len()
+    }
+
+    /// 降级标记 + 进度快照一并落 wire（GH#4）：attach_degraded 后把会话
+    /// `$/progress` 快照填进 `warmup.progress`。降级臂专用——就绪路径零开销。
+    fn attach_degraded_with_progress(
+        &self,
+        value: &mut serde_json::Value,
+        root: &Path,
+        degraded: Degraded,
+    ) {
+        attach_degraded(value, degraded);
+        if let Some(p) = self.index_progress_json(root) {
+            fill_warmup_progress(value, p);
+        }
+    }
+
+    /// GH#4：root 下活动会话的 `$/progress` 快照（wssym 未就绪窗口的进度可见性）。
+    /// 无会话/无在飞索引 → None（wire `warmup.progress` 保持 null 语义）。
+    /// 多会话（polyglot root）取首个有快照的会话——本 root 任一 LS 在索引即相关。
+    fn index_progress_json(&self, root: &Path) -> Option<serde_json::Value> {
+        let root_id = key_root_identity(root);
+        let instances = self.instances.lock().unwrap();
+        instances
+            .iter()
+            .filter(|(k, _)| key_root_identity(&k.root) == root_id)
+            .find_map(|(_, s)| {
+                s.index_progress_snapshot().map(|p| {
+                    serde_json::json!({
+                        "active": p.active_tokens,
+                        "title": p.title,
+                        "message": p.message,
+                        "percentage": p.percentage,
+                    })
+                })
+            })
+    }
+
+    /// per-file documentSymbol 缓存表快照（root 命中项；排除 find-symbol 的 `ws?`
+    /// workspace 级伪文件键）。overview/symbol-body/symbol-tree 命中路径铺平写入，
+    /// 是 docsym 层兜底的数据面（resolve_symbol_position 同源）。
+    fn docsym_cache_tables(&self, root: &Path) -> Vec<(String, Vec<SymbolHit>)> {
+        let root_id = key_root_identity(root);
+        self.symbol_cache
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| !k.1.starts_with("ws?") && key_root_identity(&k.0) == root_id)
+            .map(|(k, v)| (k.1.clone(), v.clone()))
+            .collect()
     }
 
     /// 该 uri 是否收到过带 version 的 publishDiagnostics（bd serena-rust-76d）。
@@ -2810,6 +3361,7 @@ impl Supervisor {
             Err(_) => Ok(json!({
                 "applied": false,
                 "degraded": "semantic-pending",
+                "warmup_stage": "indexing",
                 "warmup": { "stage": "indexing", "progress": null, "retry_after_warm": true },
                 "warning": rust_standalone_pending_warning(tool),
             })),
@@ -3517,10 +4069,11 @@ impl Supervisor {
             });
         }
 
-        // P2-4：root 信号（mtime + langs）走 2s TTL 缓存 + spawn_blocking 同步 walk。
-        // 单次 walk 同时拿 mtime 与 lang 集合：命中路径（root_source_mtime 同等信号）
+        // P2-4：root 信号（mtime + 语言证据）走 2s TTL 缓存 + spawn_blocking 同步 walk。
+        // 单次 walk 同时拿 mtime 与语言集合：命中路径（root_source_mtime 同等信号）
         // 与 miss 路径（lang 探测）复用同一份结果，免二次 walk 风暴。
-        let (root_mtime, walked_langs) = root_signal_cached(root).await;
+        let scan = root_signal_cached(root).await;
+        let root_mtime = scan.max_mtime;
 
         // Phase 3.1 缓存：同 (root, query, root-mtime 信号) 二次调用免全仓
         // workspace/symbol 往返；信号变（任一源码文件被外部改/新增）→ 自然 miss。
@@ -3532,15 +4085,29 @@ impl Supervisor {
             return Ok((cached, Vec::new(), None)); // cache_hit
         }
 
-        // 决定要查的 lang 集合 (BTreeSet = 字母序, 顺序稳定)。命中缓存时直接复用 walked_langs。
+        // 决定要查的 lang 集合 (BTreeSet = 字母序, 顺序稳定)。命中缓存时直接复用。
+        // 无 `--lang` 时用**语言证据**选出的项目语言（bd serena-rust-qrho / GH#2）：
+        // 旧的「深度 ≤3 扩展名普查」把 `.md`/`.toml`/`.json`/夹具里的 `.adb`/`.al`
+        // 全当语言目标 → 裸调用拉起 10+ 个 LS（24~37s + stderr 噪音）且结果恒空。
         let langs: BTreeSet<String> = if let Some(l) = lang_override {
             [l.to_ascii_lowercase()].into()
         } else {
-            walked_langs
+            tracing::debug!(
+                root = %root.display(),
+                langs = ?scan.selected,
+                rationale = %scan.rationale,
+                "find-symbol: language evidence resolved"
+            );
+            scan.selected.clone()
         };
         if langs.is_empty() {
+            // 无证据 → 明确要求 `--lang`（禁静默返回空结果）。
             return Err(ToolError::BadArgs {
-                detail: format!("no known-language files under root {root:?}"),
+                detail: format!(
+                    "find-symbol: no language evidence under root {root:?} — {}; \
+                     specify --lang <LANG>",
+                    scan.rationale
+                ),
             });
         }
 
@@ -3661,13 +4228,35 @@ impl Supervisor {
         // （明确告知「未就绪/不可信」而非「无符号」，禁把 pending 伪装成权威空——
         // 冷启动窗口 LS 也可能以 Rpc 错误快速回绝而非挂到超时，同样不可信）；
         // 有部分结果 = partial。判定提取纯函数供单测。
-        let degraded = classify_find_symbol_degraded(timed_out, errored, !merged.is_empty());
+        // GH#4：无超时无错误但全 lang 空答复 + 语义从未成功（大仓 RA load 期
+        // workspace/symbol 快速回空而非挂起）同为假阴性窗口——与超时路径同判
+        // session_unwarmed（首个非空语义结果前空不可信，references_degraded 同款）。
+        let mut degraded = classify_find_symbol_degraded(timed_out, errored, !merged.is_empty())
+            .or_else(|| {
+                (merged.is_empty() && self.session_unwarmed(root))
+                    .then_some(Degraded::SemanticPending)
+            });
         if timed_out > 0 {
             warnings.push(semantic_warming_warning());
         } else if errored > 0 {
             warnings.push(format!(
                 "workspace/symbol request failed on {errored} language server(s); results may be incomplete"
             ));
+        }
+        // GH#4：wssym 未就绪 → documentSymbol 层兜底合并（per-file 缓存表，零 LS
+        // 往返）。命中 → degraded 升级 syntax-only（来源=docsym 层，非 wssym 全量）
+        // + 来源 warning；结果不入 wssym 查询缓存（缓存命中路径恒无 degraded 标注，
+        // 入缓存会把降级结果伪装成全量——缓存门下方 degraded 位承担）。
+        if merged.is_empty() && matches!(degraded, Some(Degraded::SemanticPending)) {
+            let tables = self.docsym_cache_tables(root);
+            let (hits, files) = docsym_fallback_hits(&tables, query.as_str());
+            if !hits.is_empty() {
+                merged = hits;
+                degraded = Some(Degraded::SyntaxOnly);
+                warnings.push(format!(
+                    "workspace/symbol unavailable (index warming); results merged from the documentSymbol layer of {files} cached file(s) — partial, rerun after `wait-ready --stage semantic` for full results"
+                ));
+            }
         }
         // P0-3：部分 lang 不支持 = 稳态缺失（非 warming），不计 degraded 但必须可见。
         if !unsupported.is_empty() {
@@ -3690,9 +4279,21 @@ impl Supervisor {
         {
             warnings.push(w);
         }
+        // bd serena-rust-fdwb③：root 直下无任何项目清单（裸源码 fixture）时 LS 无
+        // 工程上下文，wssym 空结果零线索 —— 补 manifest 缺失指引（与 lang_evidence
+        // 无证据 BAD_ARGS 同族话术）。带 warning 的空结果不写缓存（下方门），
+        // 重查恒带提示，不静默变「真空」。
+        if merged.is_empty()
+            && let Some(hint) = manifest_missing_hint(root)
+        {
+            warnings.push(hint);
+        }
         // 暖机窗口内的空结果是「假空」（wssym 未爬完，打回实锤 1 分钟后同查询
         // 命中数十处）——不得入缓存，否则 500ms 重试与就绪后重查都命中缓存恒空。
-        if warnings.is_empty() && self.index_warming_warnings(root).is_empty() {
+        // GH#4：degraded 位同闸——pending/syntax-only 快照入缓存会在命中路径
+        // 恒无标注地复现（缓存命中恒 (cached, [], None)），降级伪装成全量。
+        if warnings.is_empty() && degraded.is_none() && self.index_warming_warnings(root).is_empty()
+        {
             self.symbol_cache_put(cache_key, merged.clone()); // cache_miss → 写入（截断前全量）
         }
         // 批1-C：过滤计数在缓存判定之后才转 warning —— 出界过滤是常态信息
@@ -3923,7 +4524,8 @@ impl Supervisor {
             .await?;
         Ok(normalize_implementations(raw.as_ref()))
     }
-    /// `textDocument/references` → 全部引用 `Location[]`。
+    /// `textDocument/references` → 全部引用 `Location[]`（angular `.ts` 为两路
+    /// 并集，降级标注见 [`Self::tool_refs_with_degrade`]）。
     pub async fn tool_refs(
         &self,
         root: &Path,
@@ -3932,6 +4534,29 @@ impl Supervisor {
         col: u32,
         lang_override: Option<&str>,
     ) -> ToolResult<Vec<Location>> {
+        Ok(self
+            .tool_refs_with_degrade(root, file, line, col, lang_override)
+            .await?
+            .0)
+    }
+
+    /// refs 全量出口：angular `.ts` 追加 ngserver 伴生第二路并集（↖ mirror:
+    /// angular_language_server.py@abb0a0f0 `request_references`，@6e7551c7 ——
+    /// ngserver 聚合模板侧使用（上游 primary），tsls 补跨 tsconfig/额外 workspace
+    /// 使用；结果组装在 supervisor，适配器只递句柄，bd serena-rust-00x2①）。
+    /// 并集序 = ng 路（primary）在前保序，tsls 路仅补去重键未命中的附加项（键 =
+    /// [`reference_location_key`]，上游 `_location_key`：两进程 file URI 拼写
+    /// 不一致，raw uri 不可作键）。第二返回值 = ng 路未起/超时/失败时的人话
+    /// warning（wire additive；单路降级不整体失败，上游 companion-fail warn 同款；
+    /// 非 angular / 非 ts 文件恒 None，行为零变化）。
+    pub async fn tool_refs_with_degrade(
+        &self,
+        root: &Path,
+        file: &str,
+        line: u32,
+        col: u32,
+        lang_override: Option<&str>,
+    ) -> ToolResult<(Vec<Location>, Option<String>)> {
         let lang = resolve_lang_for_file(file, lang_override)?;
         // hybrid 双服务器语言（astro）per-file 路由：ts/js 系文件的引用语义只在
         // 伴生 TS LS（↖ mirror: astro_language_server.py@7a296833 `request_references`
@@ -3954,7 +4579,48 @@ impl Supervisor {
         let raw: Option<serde_json::Value> = session
             .request("textDocument/references", params, TOOL_TIMEOUT)
             .await?;
-        Ok(normalize_implementations(raw.as_ref()))
+        let locs = normalize_implementations(raw.as_ref());
+        if lang.as_str() != "angular" || !is_ts_like_file(file) {
+            return Ok((locs, None));
+        }
+
+        // angular `.ts`：ng 伴生第二路（缺失/超时/失败 → tsls 单路 + warning 降级，
+        // 不整体失败；主 tsls 路失败仍是硬错误——上游 primary 失败 raise 同款）。
+        let slot_root = Self::key(root, lang.as_str()).root;
+        let Some(ng) = ls_adapters::angular::ng_companion_session(&slot_root) else {
+            let note = "angular references degraded: ngserver companion not available; \
+                        results cover the TypeScript session only (template-side usages \
+                        may be missing)"
+                .to_string();
+            tracing::warn!("{note}");
+            return Ok((locs, Some(note)));
+        };
+        let ng_probe = async {
+            let _ng_guard = ng.ensure_open(&path).await.map_err(ToolError::Core)?;
+            let ng_pos =
+                lsp_position_from_byte(&path, file, line, col, ng.offset_encoding()).await?;
+            let ng_params = json!({
+                "textDocument": { "uri": uri.clone() },
+                "position": { "line": ng_pos.line, "character": ng_pos.character },
+                "context": { "includeDeclaration": true },
+            });
+            let ng_raw: Option<serde_json::Value> = ng
+                .request("textDocument/references", ng_params, TOOL_TIMEOUT)
+                .await?;
+            Ok::<_, ToolError>(normalize_implementations(ng_raw.as_ref()))
+        };
+        let (ng_locs, degrade) = match ng_probe.await {
+            Ok(v) => (v, None),
+            Err(e) => {
+                let note = format!(
+                    "angular references degraded: ngserver path failed ({e}); \
+                     results cover the TypeScript session only"
+                );
+                tracing::warn!("{note}");
+                (Vec::new(), Some(note))
+            }
+        };
+        Ok((union_locations(ng_locs, locs), degrade))
     }
 
     /// `textDocument/completion` → AI-friendly 裁剪后的 `CompletionResponse`。
@@ -4131,15 +4797,7 @@ impl Supervisor {
         //    `ws?{query}` 条目是 find-symbol 的 workspace 级缓存，k.1 是伪文件名——
         //    扫进去会把 query 名当文件选出（file="ws?divide" → refs 打到不存在的
         //    路径上），必须排除。
-        let root_id = key_root_identity(root);
-        let cached_files: Vec<(String, Vec<SymbolHit>)> = self
-            .symbol_cache
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(k, _)| !k.1.starts_with("ws?") && key_root_identity(&k.0) == root_id)
-            .map(|(k, v)| (k.1.clone(), v.clone()))
-            .collect();
+        let cached_files = self.docsym_cache_tables(root);
         for (file, hits) in &cached_files {
             let (e, p) = pick(hits);
             exact.extend(e.into_iter().map(|(n, r, k)| (file.clone(), n, r, k)));
@@ -4412,7 +5070,8 @@ impl Supervisor {
                 .collect();
             let resolved =
                 symbol_fallback::resolve(&entries, symbol, lang_res.as_deref().unwrap_or(""));
-            return symbol_body_hit_from(resolved, symbol, &path, file, enc).await; // cache_hit
+            let cands = near_candidates(symbol, &cached);
+            return symbol_body_hit_from(resolved, symbol, &path, file, enc, Some(cands)).await; // cache_hit
         }
         // P2-18h miss 路径对账：清同文件残留旧 stamp 条目（didChange 由下方
         // ensure_open 按 mtime/size 差异自动重放）。
@@ -4442,8 +5101,39 @@ impl Supervisor {
                 &lang,
             ),
         };
-        let hit =
-            symbol_body_hit_from(resolved, symbol, &path, file, session.offset_encoding()).await?;
+        let cands = near_candidates(symbol, &flatten_symbols(resp.clone(), &uri, &lang));
+        // GH#4：docsym 空窗（LS 未 parse 完/文档未加载）的 not-found = 「符号不存在」
+        // 与「索引未就绪」不可分——warmup 窗口内附 hint（resolve_symbol_position
+        // 的 bxd hint 同款），AI 不把首答当权威不存在。空窗判定取请求原值：
+        // LS 对未就绪文档返 null（None）或空表。
+        let resp_empty = match resp.as_ref() {
+            None => true,
+            Some(DocumentSymbolResponse::Nested(items)) => items.is_empty(),
+            Some(DocumentSymbolResponse::Flat(items)) => items.is_empty(),
+        };
+        let hit = symbol_body_hit_from(
+            resolved,
+            symbol,
+            &path,
+            file,
+            session.offset_encoding(),
+            Some(cands),
+        )
+        .await;
+        let hit = if resp_empty && self.session_unwarmed(root) {
+            hit.map_err(|e| match e {
+                ToolError::BadArgs { detail } => ToolError::BadArgs {
+                    detail: format!(
+                        "{detail}; index may still be warming (cold start), \
+                         retry shortly or use wait-ready --stage semantic"
+                    ),
+                },
+                other => other,
+            })
+        } else {
+            hit
+        };
+        let hit = hit?;
         self.symbol_cache_put(cache_key, flatten_symbols(resp, &uri, &lang)); // cache_miss → 写入
         Ok(hit)
     }
@@ -4682,12 +5372,13 @@ impl Supervisor {
                         });
                     }
                     symbol_fallback::Resolved::NotFound => {
-                        return Err(ToolError::BadArgs {
-                            detail: format!(
-                                "symbol `{symbol}` not found in {}",
-                                user_path(root, path)
-                            ),
-                        });
+                        return Err(symbol_not_found(
+                            format!("symbol `{symbol}` not found in {}", user_path(root, path)),
+                            Some(near_candidates(
+                                symbol,
+                                &flatten_symbols(resp.clone(), uri_str, lang),
+                            )),
+                        ));
                     }
                 }
             }
@@ -4777,6 +5468,41 @@ impl Supervisor {
         exclude: &[String],
         no_ignore: bool,
     ) -> ToolResult<SearchResponse> {
+        // bd qpuo：旧签名入口（safe-delete 文本门 / find-test H2-H3 / 既有测试在用）
+        // 语义零变化——单 glob 转发到多路径核心；wire `path_glob` 键语义不变。
+        self.tool_search_for_paths(
+            root,
+            pattern,
+            &[],
+            path_glob,
+            max_results,
+            case_sensitive,
+            exclude,
+            no_ignore,
+            0,
+        )
+        .await
+    }
+
+    /// bd qpuo：`--path` 多值混合（文件/目录/glob 并集）+ `--skip` 分页核心。
+    /// `paths` 单项按「glob 元字符 → glob；否则按存在性 → 文件（精确）/
+    /// 目录（子树）」解析；`path_glob` 保持旧语义（恒按 glob 解析，无 `/` 的
+    /// glob 如 `lib.rs` 任意深度匹配）。`skip` 在扫描层原始命中流上扣减
+    /// （--comments-only / --distinct-symbols 后过滤之前）。
+    // house pattern 同上：形参偏宽，逐调用点结构化反而加一层。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn tool_search_for_paths(
+        &self,
+        root: &Path,
+        pattern: &str,
+        paths: &[String],
+        path_glob: Option<&str>,
+        max_results: usize,
+        case_sensitive: bool,
+        exclude: &[String],
+        no_ignore: bool,
+        skip: usize,
+    ) -> ToolResult<SearchResponse> {
         use regex::RegexBuilder;
 
         let regex = RegexBuilder::new(pattern)
@@ -4785,10 +5511,10 @@ impl Supervisor {
             .map_err(|e| ToolError::BadArgs {
                 detail: format!("bad regex: {e}"),
             })?;
-        let glob_re = match path_glob {
-            Some(g) => Some(glob_to_regex(g, !case_sensitive)?),
-            None => None,
-        };
+        let mut specs = resolve_search_path_specs(root, paths, !case_sensitive)?;
+        if let Some(g) = path_glob {
+            specs.push(SearchPathSpec::Glob(glob_to_regex(g, !case_sensitive)?));
+        }
         // 杠精 cv1e：--exclude 逃生——glob 列表（同 path_glob 语法），命中即跳过
         // （在计数/读取之前，测量脚本等噪音不进 token 账单）。
         let mut exclude_re = Vec::with_capacity(exclude.len());
@@ -4802,23 +5528,25 @@ impl Supervisor {
         // 在 async worker 上，单 search 期间 daemon 该 worker 上的其它请求全部排队。
         // 850 文件冷扫可占 worker 数百 ms-数秒，导致 /status、reaper select、L/batch
         // 并行的 7 条兄弟请求显著延迟。包 spawn_blocking 后 worker 立刻释放，P2-6。
-        let (hits, truncated, files_scanned) = tokio::task::spawn_blocking(move || {
-            Self::search_sync_scan(
-                &root,
-                &regex,
-                glob_re.as_ref(),
-                &exclude_re,
-                max_results,
-                no_ignore,
-            )
-        })
-        .await
-        .map_err(|e| {
-            ToolError::Core(CoreError::Rpc {
-                code: -1,
-                message: format!("search scan join error: {e}"),
+        let (hits, truncated, files_scanned, total_matches) =
+            tokio::task::spawn_blocking(move || {
+                Self::search_sync_scan(
+                    &root,
+                    &regex,
+                    &specs,
+                    &exclude_re,
+                    max_results,
+                    no_ignore,
+                    skip,
+                )
             })
-        })?;
+            .await
+            .map_err(|e| {
+                ToolError::Core(CoreError::Rpc {
+                    code: -1,
+                    message: format!("search scan join error: {e}"),
+                })
+            })?;
 
         Ok(SearchResponse {
             hits,
@@ -4826,21 +5554,25 @@ impl Supervisor {
             files_scanned,
             // 批1-B：截断即给降噪 hint（旗标语义不变，防裸打脏目录 12.8KB 复演）。
             hint: truncated.then(|| SEARCH_NOISE_HINT.to_string()),
+            total_matches,
         })
     }
 
     /// 同步执行 search 扫描体（walk + read_to_string + regex），由
-    /// `tool_search_for_pattern` 在 `spawn_blocking` 内调用。
+    /// `tool_search_for_paths` 在 `spawn_blocking` 内调用。
+    /// 返回 (hits, truncated, files_scanned, total_matches)：`total_matches`
+    /// 仅扫描完整（未截断）时给值 = skip 掉的 + 收进 hits 的。
     /// ponytail: 同步 IO + regex 全跑在 blocking thread pool；
     /// max_results 截断短路避免无谓读完大文件。
     fn search_sync_scan(
         root: &Path,
         regex: &regex::Regex,
-        glob_re: Option<&regex::Regex>,
+        specs: &[SearchPathSpec],
         exclude_re: &[regex::Regex],
         max_results: usize,
         no_ignore: bool,
-    ) -> (Vec<SearchHit>, bool, usize) {
+        skip: usize,
+    ) -> (Vec<SearchHit>, bool, usize, Option<usize>) {
         use ignore::WalkBuilder;
 
         let mut walker = WalkBuilder::new(root);
@@ -4863,6 +5595,8 @@ impl Supervisor {
         let mut hits: Vec<SearchHit> = Vec::new();
         let mut truncated = false;
         let mut files_scanned: usize = 0;
+        // bd qpuo：skip 按原始命中流逐条扣减（同行多命中各扣一条）。
+        let mut skip_left = skip;
 
         for entry in walker.build() {
             if truncated {
@@ -4879,9 +5613,8 @@ impl Supervisor {
             let rel = path.strip_prefix(root).unwrap_or(path);
             let rel_str = rel.to_string_lossy().replace('\\', "/");
 
-            if let Some(g) = glob_re
-                && !g.is_match(&rel_str)
-            {
+            // bd qpuo：多 spec 并集（文件精确 / 目录前缀 / glob）；空 specs = 全仓。
+            if !specs.is_empty() && !specs.iter().any(|s| s.matches(&rel_str)) {
                 continue;
             }
             if exclude_re.iter().any(|g| g.is_match(&rel_str)) {
@@ -4898,40 +5631,63 @@ impl Supervisor {
             }
 
             files_scanned += 1;
-            let content = match std::fs::read_to_string(path) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            // 批1-B：合法 UTF-8 但含 NUL 字节 = 二进制，跳过（ripgrep 同款判定；
-            // 非 UTF-8 文件已被上面的 read Err 路径排除）。
-            if content.as_bytes().contains(&0) {
-                continue;
-            }
-
-            for (line_idx, line) in content.lines().enumerate() {
-                if truncated {
-                    break;
-                }
-                for m in regex.find_iter(line) {
-                    if hits.len() >= max_results {
-                        truncated = true;
-                        break;
-                    }
-                    hits.push(SearchHit {
-                        file: rel_str.clone(),
-                        line: (line_idx + 1) as u32,
-                        col: (m.start() + 1) as u32,
-                        text: line.trim_end().to_string(),
-                        match_start: m.start() as u32,
-                        match_end: m.end() as u32,
-                        symbol: None,
-                        container: None,
-                    });
-                }
-            }
+            truncated = Self::collect_file_hits(
+                path,
+                &rel_str,
+                regex,
+                &mut hits,
+                &mut skip_left,
+                max_results,
+            );
         }
 
-        (hits, truncated, files_scanned)
+        let total_matches = (!truncated).then(|| (skip - skip_left) + hits.len());
+        (hits, truncated, files_scanned, total_matches)
+    }
+
+    /// 单文件命中收集（qpuo 自 scan 抽出：命中/skip/截断单一路径，防两处漂移）。
+    /// 返回是否因命中数达 max_results 截断（截断判定只在新命中到达时触发——
+    /// 恰 LIMIT 条真实命中不误标，necv 契约）。
+    fn collect_file_hits(
+        path: &Path,
+        rel_str: &str,
+        regex: &regex::Regex,
+        hits: &mut Vec<SearchHit>,
+        skip_left: &mut usize,
+        max_results: usize,
+    ) -> bool {
+        let content = match std::fs::read_to_string(path) {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        // 批1-B：合法 UTF-8 但含 NUL 字节 = 二进制，跳过（ripgrep 同款判定；
+        // 非 UTF-8 文件已被上面的 read Err 路径排除）。
+        if content.as_bytes().contains(&0) {
+            return false;
+        }
+
+        for (line_idx, line) in content.lines().enumerate() {
+            for m in regex.find_iter(line) {
+                if *skip_left > 0 {
+                    *skip_left -= 1;
+                    continue;
+                }
+                if hits.len() >= max_results {
+                    return true;
+                }
+                hits.push(SearchHit {
+                    file: rel_str.to_string(),
+                    line: (line_idx + 1) as u32,
+                    col: (m.start() + 1) as u32,
+                    text: line.trim_end().to_string(),
+                    match_start: m.start() as u32,
+                    match_end: m.end() as u32,
+                    symbol: None,
+                    container: None,
+                });
+            }
+        }
+        false
     }
 
     /// `textDocument/rename` 跨文件重命名（Task 22）。
@@ -5189,12 +5945,12 @@ impl Supervisor {
             let scanned = tokio::time::timeout(
                 residual_scan_timeout.unwrap_or(RENAME_SCAN_TIMEOUT),
                 tokio::task::spawn_blocking(move || {
-                    Self::search_sync_scan(&scan_root, &regex, None, &[], scan_limit, false)
+                    Self::search_sync_scan(&scan_root, &regex, &[], &[], scan_limit, false, 0)
                 }),
             )
             .await;
             match scanned {
-                Ok(Ok((hits, scan_truncated, _))) => {
+                Ok(Ok((hits, scan_truncated, _, _))) => {
                     report.string_literal_truncated = scan_truncated;
                     report.string_literal_hits = hits
                         .into_iter()
@@ -5278,8 +6034,12 @@ impl Supervisor {
             symbol_quirks::fix_fortls_selection_ranges(items, &content);
         }
         let (range, selection) =
-            find_symbol_node(resp.as_ref(), symbol, &lang).ok_or_else(|| ToolError::BadArgs {
-                detail: format!("symbol `{symbol}` not found in {file}"),
+            find_symbol_node(resp.as_ref(), symbol, &lang).ok_or_else(|| {
+                // 保持既有 BadArgs 形态（crates/supervisor/tests/line_edit.rs 锁定该
+                // 出口的码与形态）——reason 化只加在契约点名的出口上。
+                ToolError::BadArgs {
+                    detail: format!("symbol `{symbol}` not found in {file}"),
+                }
             })?;
 
         // 2) references：锚定 selectionRange（标识符），排除声明本身。
@@ -5499,6 +6259,40 @@ impl Supervisor {
         edit_tools::delete_lines(&session, root, &abs, start_line, end_line, expected_hash)
             .await
             .map_err(line_edit_err("delete_lines"))
+    }
+
+    /// `fuzzy-edit`：文件全域内容寻址唯一性替换（omp edit 语义吸收，
+    /// bd serena-rust-294o）。返回替换处数。与行级三件套同链路（写门 +
+    /// expected_hash 对账 + recorded_write），WRITE_TOOLS 登记 → dry-run /
+    /// undo / expected_version 白得。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn tool_fuzzy_edit(
+        &self,
+        root: &Path,
+        file: &str,
+        old_string: &str,
+        new_string: &str,
+        replace_all: bool,
+        exact: bool,
+        expected_hash: Option<&str>,
+        lang_override: Option<&str>,
+    ) -> ToolResult<usize> {
+        let lang = resolve_lang_for_file(file, lang_override)?;
+        let session = self.session_for(root, lang.as_str()).await?;
+        let abs =
+            path_guard::guarded_join(root, file).map_err(|detail| ToolError::BadArgs { detail })?;
+        edit_tools::fuzzy_edit(
+            &session,
+            root,
+            &abs,
+            old_string,
+            new_string,
+            replace_all,
+            exact,
+            expected_hash,
+        )
+        .await
+        .map_err(line_edit_err("fuzzy_edit"))
     }
 }
 
@@ -6053,6 +6847,10 @@ pub struct SearchResponse {
     /// 批1-B：默认上限截断时的降噪 hint（None 不序列化，旧 wire 零扰动）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    /// bd qpuo：总命中数（skip 不扣减），分页判定依据。仅扫描完整（未截断）
+    /// 时给值 = 跳过数 + 返回条数；截断时未知 → 省略键（`truncated:true` 兜底）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_matches: Option<usize>,
 }
 
 /// 拍平 `DocumentSymbolResponse` → `Vec<SymbolHit>`。
@@ -6860,6 +7658,73 @@ fn glob_to_regex(g: &str, case_insensitive: bool) -> ToolResult<regex::Regex> {
         })
 }
 
+/// bd qpuo：`--path` 单项解析后的限定形态（多值取并集）。
+#[derive(Debug)]
+enum SearchPathSpec {
+    /// 存在的具体文件：rel 路径精确匹配（只搜该文件）。
+    File { rel: String },
+    /// 存在的具体目录：rel 前缀匹配（只搜该子树；带尾 `/` 防兄弟目录串扰）。
+    Dir { prefix: String },
+    /// glob 过滤（同旧 path_glob 语法；不含 `/` 时任意深度）。
+    Glob(regex::Regex),
+}
+
+impl SearchPathSpec {
+    fn matches(&self, rel_str: &str) -> bool {
+        match self {
+            Self::File { rel } => rel_str == rel,
+            Self::Dir { prefix } => rel_str.starts_with(prefix),
+            Self::Glob(g) => g.is_match(rel_str),
+        }
+    }
+}
+
+/// 解析 `--path` 列表为 specs：含 glob 元字符按 glob；否则按存在的文件/目录
+/// 解析（相对 root / 绝对路径均可，canonicalize 后换算 rel）。不存在 / 越出
+/// root / 非文件非目录 → BAD_ARGS（失败可见，禁静默空结果）。
+/// spec 恰为 root 本身（如 `.`）→ 不加限制（并集语义下等价全仓）。
+fn resolve_search_path_specs(
+    root: &Path,
+    paths: &[String],
+    glob_case_insensitive: bool,
+) -> ToolResult<Vec<SearchPathSpec>> {
+    let root_canon = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut specs = Vec::with_capacity(paths.len());
+    for p in paths {
+        if p.contains(['*', '?', '[']) {
+            specs.push(SearchPathSpec::Glob(glob_to_regex(
+                p,
+                glob_case_insensitive,
+            )?));
+            continue;
+        }
+        let canon = dunce::canonicalize(root.join(p)).map_err(|e| ToolError::BadArgs {
+            detail: format!("path not found: {p} ({e})"),
+        })?;
+        let rel = canon
+            .strip_prefix(&root_canon)
+            .map_err(|_| ToolError::BadArgs {
+                detail: format!("path escapes project root: {p}"),
+            })?;
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if rel_str.is_empty() {
+            continue;
+        }
+        if canon.is_file() {
+            specs.push(SearchPathSpec::File { rel: rel_str });
+        } else if canon.is_dir() {
+            specs.push(SearchPathSpec::Dir {
+                prefix: format!("{rel_str}/"),
+            });
+        } else {
+            return Err(ToolError::BadArgs {
+                detail: format!("not a file or directory: {p}"),
+            });
+        }
+    }
+    Ok(specs)
+}
+
 /// rsqq：search 头部一行概要（kq6e overview summary 同形——字符串头字段）。
 fn search_summary(resp: &SearchResponse) -> String {
     let files: std::collections::BTreeSet<&str> =
@@ -6919,14 +7784,16 @@ pub fn attach_warning(value: &mut serde_json::Value, warnings: &[String]) {
 
 /// 批2-A：语义工具渐进首答的降级标记（wire additive 字段）。`semantic-pending`
 /// 明确告知「语义层未就绪」而非「权威空结果」（禁把 pending 伪装成真空）；
-/// `partial` 表示语义层部分结果。（syntax-only 标记位留给未来的 documentSymbol
-/// 替代层——本票无产生路径，不设死变体。）
+/// `partial` 表示语义层部分结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Degraded {
     /// 语义层部分结果（部分 lang 未就绪/超时）。
     Partial,
     /// 语义层未就绪，空结果不可信（hover/def/find-symbol 超时路径）。
     SemanticPending,
+    /// GH#4：结果来自 documentSymbol 层兜底（wssym 未就绪窗口的 docsym 缓存合并）
+    /// ——结果可用但非 workspace/symbol 全量，来源显式标注。
+    SyntaxOnly,
     /// bd d66s：语义层已证就绪但返回零引用——语义引用图不含孤儿文件（rust 未
     /// mod 声明等，RA 只做语法层分析），零引用 ≠ 文本零出现；自救动作是
     /// `search` 文本层复核，非 warm（warmup 标记不成立，attach_degraded 不插）。
@@ -6939,13 +7806,14 @@ impl Degraded {
             Self::Partial => "partial",
             Self::SemanticPending => "semantic-pending",
             Self::SemanticOnly => "semantic-only",
+            Self::SyntaxOnly => "syntax-only",
         }
     }
 }
 
-/// warmup 结构化标记（wire additive）：stage 固定 indexing；progress 在 lsp-core
-/// 索引跟踪提供百分比粒度前恒 null（现有 IndexProgressTracker 只有在飞计数，
-/// 无 0-1 进度——契约允许 null）；retry_after_warm 恒 true（降级结果可重查）。
+/// warmup 结构化标记（wire additive）：stage 固定 indexing；progress 构造时恒
+/// null，GH#4 降级臂随后用会话 `$/progress` 快照填充（`fill_warmup_progress`，
+/// 无活动索引保持 null——契约允许）；retry_after_warm 恒 true（降级结果可重查）。
 fn warmup_marker_json() -> serde_json::Value {
     serde_json::json!({
         "stage": "indexing",
@@ -6954,7 +7822,9 @@ fn warmup_marker_json() -> serde_json::Value {
     })
 }
 
-/// 降级响应组装：顶层插 `degraded`（字符串标记）+ `warmup`（结构化标记）。
+/// 降级响应组装：顶层插 `degraded`（字符串标记）+ `warmup`（结构化标记）+
+/// `warmup_stage`（GH#4 顶层镜像键——warmup.stage 藏在嵌套对象里，自动化解析
+/// 易漏；镜像后 `degraded` + `warmup_stage` 两个顶层键即完整状态对）。
 /// 调用时序约定在 attach_warning 之后——warning 非空已把裸 null/标量/数组升级
 /// 为对象形态，此处对象直插键；非对象（调用方未先 attach_warning）按同型升级，
 /// 保证字段总能落到 wire。supervisor overview 臂复用（blindtest v5.1 P3-D 切换/
@@ -6963,23 +7833,40 @@ pub fn attach_degraded(value: &mut serde_json::Value, degraded: Degraded) {
     let d = serde_json::Value::String(degraded.as_str().to_string());
     // bd d66s：semantic-only 只在语义已证就绪时出现——warmup 标记（stage:
     // indexing / retry_after_warm）不成立（自救动作是 search 非 warm），不插。
+    // GH#4：syntax-only = wssym 未就绪 + docsym 兜底结果——语义层仍在 warming，
+    // warm 标记成立。
     let warmup = match degraded {
-        Degraded::Partial | Degraded::SemanticPending => Some(warmup_marker_json()),
+        Degraded::Partial | Degraded::SemanticPending | Degraded::SyntaxOnly => {
+            Some(warmup_marker_json())
+        }
         Degraded::SemanticOnly => None,
     };
     if value.is_object() {
         if let Some(obj) = value.as_object_mut() {
             obj.insert("degraded".to_string(), d);
             if let Some(w) = warmup {
+                let stage = w["stage"].clone();
                 obj.insert("warmup".to_string(), w);
+                obj.insert("warmup_stage".to_string(), stage);
             }
         }
     } else {
         let items = std::mem::take(value);
         *value = match warmup {
-            Some(w) => serde_json::json!({ "items": items, "degraded": d, "warmup": w }),
+            Some(w) => serde_json::json!({
+                "items": items, "degraded": d, "warmup": w, "warmup_stage": w["stage"],
+            }),
             None => serde_json::json!({ "items": items, "degraded": d }),
         };
+    }
+}
+
+/// GH#4：把会话的 `$/progress` 快照填进响应 `warmup.progress`（原恒 null 位）。
+/// 无 warmup 键（非降级响应）或无活动会话 → 原样不动。只在降级臂调用——
+/// 就绪路径零开销。
+fn fill_warmup_progress(value: &mut serde_json::Value, progress: serde_json::Value) {
+    if let Some(w) = value.get_mut("warmup").and_then(|w| w.as_object_mut()) {
+        w.insert("progress".to_string(), progress);
     }
 }
 
@@ -7017,6 +7904,36 @@ fn classify_find_symbol_degraded(
     } else {
         Degraded::SemanticPending
     })
+}
+
+/// GH#4：documentSymbol 层兜底合并（纯函数供单测）。按 wssym 同款子串查询近似
+/// 过滤（`realign_stale_hits` 一致），确定性排序 (file, line, col)；返回
+/// (命中, 贡献文件数)。调用方仅在 wssym 空且 pending 时触发。
+fn docsym_fallback_hits(
+    tables: &[(String, Vec<SymbolHit>)],
+    query: &str,
+) -> (Vec<SymbolHit>, usize) {
+    let q = query.to_lowercase();
+    let mut hits: Vec<SymbolHit> = tables
+        .iter()
+        .flat_map(|(_, syms)| {
+            syms.iter()
+                .filter(|s| s.name.to_lowercase().contains(&q))
+                .cloned()
+        })
+        .collect();
+    // (file, 行, 列) 确定性排序——file 来自表键（相对路径）；uri 归一后同文件。
+    hits.sort_by(|a, b| {
+        a.uri
+            .cmp(&b.uri)
+            .then(a.range.start.line.cmp(&b.range.start.line))
+            .then(a.range.start.character.cmp(&b.range.start.character))
+    });
+    let files = tables
+        .iter()
+        .filter(|(_, syms)| syms.iter().any(|s| s.name.to_lowercase().contains(&q)))
+        .count();
+    (hits, files)
 }
 
 /// LS 报告的 window 消息是否为 workspace 加载失败（bd serena-rust-xzb）。
@@ -7122,6 +8039,40 @@ fn semantic_unsupported_message() -> String {
     "overview probe: LS does not implement textDocument/documentSymbol (method not supported); \
      empty result reflects missing LS capability, not warming — it will never converge"
         .to_string()
+}
+
+/// fdwb③：find-symbol 空结果的 manifest 缺失提示（裸源码 fixture 场景——
+/// root 直下无任何项目清单时 LS 无工程上下文，wssym 空结果零线索）。
+/// 话术与 lang_evidence 无证据 BAD_ARGS 同族：`no ... under root {root:?}
+/// ...; specify --lang <LANG>`。有清单 → None（空结果由「未就绪/真空」
+/// 既有 warning 体系承担）。
+fn manifest_missing_hint(root: &Path) -> Option<String> {
+    if has_project_manifest(root) {
+        return None;
+    }
+    Some(format!(
+        "find-symbol: no project manifest found under root {root:?} \
+         (Cargo.toml/package.json/pyproject.toml/go.mod/*.csproj); the language \
+         server may lack workspace context — if source exists and results look \
+         incomplete, specify --lang <LANG> explicitly"
+    ))
+}
+
+/// root 直下是否含任一项目清单（fdwb③ 判据，只查直下——与裸 .rs 语义门的
+/// Cargo.toml 判据同口径，monorepo 深层 manifest 不在本判据内）。csproj 是
+/// 文件名 glob：read_dir 一次收齐，扩展名比较忽略大小写（Windows FS 口径）。
+fn has_project_manifest(root: &Path) -> bool {
+    const EXACT: &[&str] = &["Cargo.toml", "package.json", "pyproject.toml", "go.mod"];
+    if EXACT.iter().any(|f| root.join(f).is_file()) {
+        return true;
+    }
+    std::fs::read_dir(root).is_ok_and(|rd| {
+        rd.filter_map(Result::ok).any(|e| {
+            e.path()
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("csproj"))
+        })
+    })
 }
 
 /// bd n0uh：semantic 永久不可用的作用域。
@@ -7489,6 +8440,7 @@ fn rust_semantic_gate(
     Some(serde_json::json!({
         "items": [],
         "degraded": "semantic-pending",
+        "warmup_stage": "indexing",
         "warmup": { "stage": "indexing", "progress": null, "retry_after_warm": false },
         "warning": "rust LS requires a Cargo project (no Cargo.toml under root); semantic tools unavailable, syntax tools still work",
     }))
@@ -7894,16 +8846,19 @@ impl SupervisorTrait for Supervisor {
         let long_root = normalize_long_path(Path::new(project_root))
             .unwrap_or_else(|| PathBuf::from(project_root));
         let root = long_root.as_path();
-        // Phase 4 基建 Task 22b：把 args._timeout_ms / args._index_timeout_ms 提取成
-        // per-call override，并清掉这两个私有字段（避免传染给具体 tool 的 args 解析）。
-        // 实际 timeout 在 tool_* 内部通过 `effective_tool_timeout(lang, &args)` 拿到。
-        let args = sanitize_timeout_args(args);
         // 批2-A：刷新本次请求的语义就绪等待预算（_warmup_ms / env / 15s 默认）。
         // recipe/ct 嵌套调用不经过入口，读 Supervisor 当前值即本次预算。
+        // GH#4 修正：store 必须先于 sanitize——sanitize 会剥 `_warmup_ms`，剥后再
+        // 读 = args._warmup_ms 恒缺席，CLI `--warmup-timeout`（批2-A 契约第一优先）
+        // 静默失效，预算恒 env/默认。
         self.warmup_budget_ms.store(
             effective_warmup_budget(lang, &args).as_millis() as u64,
             Ordering::Relaxed,
         );
+        // Phase 4 基建 Task 22b：把 args._timeout_ms / args._index_timeout_ms 提取成
+        // per-call override，并清掉这两个私有字段（避免传染给具体 tool 的 args 解析）。
+        // 实际 timeout 在 tool_* 内部通过 `effective_tool_timeout(lang, &args)` 拿到。
+        let args = sanitize_timeout_args(args);
         // 修 P1 #2（TTL 生产执行者）：throttled reclaim。每 32 次调用扫一次所有
         // 在线 Session 的空闲 FileBuffer（ref_count=0 + 超 60 s）→ didClose + 移表。
         // 这是 TTL 窗口的实际触发点；daemon 周期性或 CLI 流式调用下都能覆盖。
@@ -8013,6 +8968,23 @@ impl SupervisorTrait for Supervisor {
                     }
                 }
             }
+        }
+        // bd serena-rust-jjn4 S1/S5：LS 的 RPC 错在工具层归类（位置越界 → 参数错 +
+        // reason；能力缺失 → 「该 LS 不实现此方法」），禁裸 RPC_ERROR 外泄 LS 内部结构体。
+        let mut result = result.map_err(|e| classify_rpc_error(tool, &args, e));
+        // bd serena-rust-mffe：workspace 级工具成功响应附可选 `project_root`
+        // （canonical 绝对路径，与 status/project-info 同名口径）。object 型才附
+        // ——数组型 wire 加不了键 → 缺省省略，既有响应零变化。canonical 形态复用
+        // Supervisor::key（与 instances 键同源，一处 canonical 逻辑）。
+        if WORKSPACE_TOOLS.contains(&tool)
+            && let Ok(v) = &mut result
+            && let Some(obj) = v.as_object_mut()
+        {
+            let canon = Self::key(root, lang.unwrap_or("")).root;
+            obj.insert(
+                "project_root".to_string(),
+                serde_json::Value::String(canon.display().to_string()),
+            );
         }
         result
     }
@@ -8130,6 +9102,7 @@ impl Supervisor {
                             return Ok(json!({
                                 "items": [],
                                 "degraded": "semantic-pending",
+                                "warmup_stage": "indexing",
                                 "warmup": { "stage": "indexing", "progress": null, "retry_after_warm": true },
                                 "warning": rust_standalone_pending_warning("overview"),
                             }));
@@ -8167,7 +9140,9 @@ impl Supervisor {
                 // 持续生效。
                 if empty && self.session_unwarmed(root) {
                     attach_warning(&mut value, &[semantic_not_ready_message()]);
-                    attach_degraded(&mut value, Degraded::SemanticPending);
+                    // GH#4：降级臂填 `$/progress` 快照（wait-ready overview 探针
+                    // 每轮读它出进度行）。
+                    self.attach_degraded_with_progress(&mut value, root, Degraded::SemanticPending);
                 }
                 let root_key = format!("{}|{}", root.display(), file);
                 Ok(self.maybe_delta("overview", &root_key, value, delta).await)
@@ -8267,11 +9242,18 @@ impl Supervisor {
                 // 三路：请求层超时/错误（tool 层判定）＞暖机窗口（clangd 类 LS 对
                 // workspace/symbol 未就绪时**成功回空**而非挂起——空+窗口内 =
                 // semantic-pending 非权威空；非空+窗口内 = partial，O4 波动语义）。
+                // GH#4：wssym 非空成功 = 符号索引功能可用，关暖机窗（后续真空查询
+                // 不再被误标 pending——references_degraded 同判据语义）。
+                if !raw.is_empty() {
+                    self.mark_semantic_ready(root);
+                }
+                // 降级臂同步填 `$/progress` 快照（warmup.progress null 位，GH#4）。
                 if let Some(d) = degraded {
-                    attach_degraded(&mut value, d);
+                    self.attach_degraded_with_progress(&mut value, root, d);
                 } else if warming_active {
-                    attach_degraded(
+                    self.attach_degraded_with_progress(
                         &mut value,
+                        root,
                         if raw.is_empty() {
                             Degraded::SemanticPending
                         } else {
@@ -8571,8 +9553,14 @@ impl Supervisor {
                         ));
                     }
                     attach_warning(&mut value, &ws);
+                    // GH#4：降级臂填 `$/progress` 快照（wait-ready semantic 探针
+                    // 每轮 hover 读它出进度行）。
                     if pending {
-                        attach_degraded(&mut value, Degraded::SemanticPending);
+                        self.attach_degraded_with_progress(
+                            &mut value,
+                            root,
+                            Degraded::SemanticPending,
+                        );
                     }
                 } else {
                     // bd serena-rust-bxd O2/O4：首个语义成功 → 关暖机窗口。
@@ -8607,8 +9595,13 @@ impl Supervisor {
                     // 批2-A：未就绪窗口的空 def = semantic-pending（非权威空）。
                     ws.extend(not_ready);
                     attach_warning(&mut value, &ws);
+                    // GH#4：降级臂填 `$/progress` 快照（wait-ready def 探针同链）。
                     if pending {
-                        attach_degraded(&mut value, Degraded::SemanticPending);
+                        self.attach_degraded_with_progress(
+                            &mut value,
+                            root,
+                            Degraded::SemanticPending,
+                        );
                     }
                 } else {
                     self.mark_semantic_ready(root);
@@ -8636,7 +9629,9 @@ impl Supervisor {
 
             "refs" => {
                 let (file, line, col) = required_position(args)?;
-                let raw = self.tool_refs(root, &file, line, col, lang).await?;
+                let (raw, refs_degrade) = self
+                    .tool_refs_with_degrade(root, &file, line, col, lang)
+                    .await?;
                 let empty = raw.is_empty();
                 let mut value = locations_envelope(&raw, compact);
                 // bd serena-rust-we0：空 refs 可能是「类型分析未就绪」而非「无引用」；
@@ -8651,6 +9646,9 @@ impl Supervisor {
                 } else {
                     self.mark_semantic_ready(root);
                 }
+                // bd serena-rust-00x2①：angular `.ts` 并集单路降级 → warning 透出
+                // （wire additive，既有 attach_warning 通道，非 angular 不进）。
+                ws.extend(refs_degrade);
                 attach_warning(&mut value, &ws);
                 let root_key = format!("{}|{}|{}|{}", root.display(), file, line, col);
                 Ok(self.maybe_delta("refs", &root_key, value, delta).await)
@@ -8709,10 +9707,22 @@ impl Supervisor {
                     .get("case_sensitive")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                // bd qpuo：--path 多值混合（文件/目录/glob 并集）+ --skip 分页。
+                let paths: Vec<String> = args
+                    .get("path")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let skip = args.get("skip").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 let mut resp = self
-                    .tool_search_for_pattern(
+                    .tool_search_for_paths(
                         root,
                         pattern,
+                        &paths,
                         path_glob,
                         max_results,
                         case_sensitive,
@@ -8729,6 +9739,7 @@ impl Supervisor {
                         args.get("no_ignore")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false),
+                        skip,
                     )
                     .await?;
                 // I（§11-I）：--comments-only 注释行过滤，先滤后 enrich 省 LSP 缓存查询。
@@ -8767,6 +9778,9 @@ impl Supervisor {
                             "items": items,
                             "raw_count": resp.hits.len(),
                         });
+                        if let Some(total) = resp.total_matches {
+                            v["total_matches"] = serde_json::json!(total);
+                        }
                         if resp.truncated {
                             v["truncated"] = serde_json::json!(true);
                             v["hint"] = serde_json::json!(SEARCH_NOISE_HINT);
@@ -8858,16 +9872,22 @@ impl Supervisor {
                 let (file, symbol, new_body) = required_replace_args(args)?;
                 // GitHub Be90nia/serena-cli#1：--line/--col（CLI 已 -1 → 0-based）消歧坐标。
                 let pos_hint = optional_pos_hint(args)?;
+                // S3 拒写闸（bd serena-rust-5n5z③）+ S1 基线：文件已破损（确认
+                // 快照含 error）→ 拒写，防按破损 documentSymbol range 吞符号。
+                let baseline = self.pre_write_diag_gate(root, &file, lang).await?;
                 let note = self
                     .tool_replace_body(root, &file, &symbol, &new_body, lang, pos_hint)
                     .await?;
-                let diag = self.post_diag_for_write(root, &file, lang).await;
+                let (diag, errs_total, errs_new) = self
+                    .post_diag_for_write_consumed(root, &file, lang, baseline.as_ref())
+                    .await;
                 let mut value = serde_json::json!({
                     "applied": true,
                     "file": file,
                     "symbol": symbol,
                     "post_write_diagnostics": diag,
                 });
+                attach_diag_counts(&mut value, errs_total, errs_new);
                 // vqdg：回退命中说明 attach 到响应 warning（禁静默猜）。
                 attach_warning(&mut value, &note.into_iter().collect::<Vec<_>>());
                 Ok(value)
@@ -8989,10 +10009,38 @@ impl Supervisor {
                     })?;
                 let path_glob = args.get("path_glob").and_then(|v| v.as_str());
                 let max_results = arg_limit(args, "max_results", 200) as usize;
-                let hits = fs_tools::find_file(root, name_pattern, path_glob, max_results)
-                    .map_err(|e| ToolError::BadArgs {
-                        detail: format!("find_file: {e}"),
-                    })?;
+                // bd serena-rust-v4tg：--hidden/--no-ignore/--type 三旗（对齐 glob/search）。
+                let hidden = args
+                    .get("hidden")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let no_ignore = args
+                    .get("no_ignore")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let types: Vec<String> = args
+                    .get("type")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let hits = fs_tools::find_file(
+                    root,
+                    name_pattern,
+                    path_glob,
+                    max_results,
+                    &fs_tools::FindFileOptions {
+                        hidden,
+                        no_ignore,
+                        types,
+                    },
+                )
+                .map_err(|e| ToolError::BadArgs {
+                    detail: format!("find_file: {e}"),
+                })?;
                 serde_json::to_value(hits).map_err(|e| ToolError::Serialize(e.into()))
             }
             "find-referencing-symbols" => {
@@ -9125,6 +10173,9 @@ impl Supervisor {
                         detail: "missing 'new_text'".into(),
                     })?
                     .to_owned();
+                // S3 拒写闸（bd serena-rust-5n5z③）+ S1 基线：符号体 needle 检索
+                // 依赖破损后不可信的符号 range，文件已破损 → 拒写。
+                let baseline = self.pre_write_diag_gate(root, &file, lang).await?;
                 let note = self
                     .tool_edit_replace_text(
                         root,
@@ -9136,13 +10187,16 @@ impl Supervisor {
                         optional_pos_hint(args)?,
                     )
                     .await?;
-                let diag = self.post_diag_for_write(root, &file, lang).await;
+                let (diag, errs_total, errs_new) = self
+                    .post_diag_for_write_consumed(root, &file, lang, baseline.as_ref())
+                    .await;
                 let mut value = serde_json::json!({
                     "applied": true,
                     "file": file,
                     "symbol": symbol,
                     "post_write_diagnostics": diag,
                 });
+                attach_diag_counts(&mut value, errs_total, errs_new);
                 attach_warning(&mut value, &note.into_iter().collect::<Vec<_>>());
                 Ok(value)
             }
@@ -9153,6 +10207,9 @@ impl Supervisor {
                     .get("auto_indent")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
+                // S3 拒写闸（bd serena-rust-5n5z③）+ S1 基线：锚符号 range 在破损
+                // 文件上不可信，文件已破损 → 拒写。
+                let baseline = self.pre_write_diag_gate(root, &file, lang).await?;
                 let ((end_line, end_col), note) = self
                     .tool_edit_insert_after_symbol(
                         root,
@@ -9164,12 +10221,15 @@ impl Supervisor {
                         optional_pos_hint(args)?,
                     )
                     .await?;
-                let diag = self.post_diag_for_write(root, &file, lang).await;
+                let (diag, errs_total, errs_new) = self
+                    .post_diag_for_write_consumed(root, &file, lang, baseline.as_ref())
+                    .await;
                 let mut value = serde_json::json!({
                     "end_line": end_line,
                     "end_col": end_col,
                     "post_write_diagnostics": diag,
                 });
+                attach_diag_counts(&mut value, errs_total, errs_new);
                 attach_warning(&mut value, &note.into_iter().collect::<Vec<_>>());
                 Ok(value)
             }
@@ -9180,6 +10240,9 @@ impl Supervisor {
                     .get("auto_indent")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
+                // S3 拒写闸（bd serena-rust-5n5z③）+ S1 基线：锚符号 range 在破损
+                // 文件上不可信，文件已破损 → 拒写。
+                let baseline = self.pre_write_diag_gate(root, &file, lang).await?;
                 let ((end_line, end_col), note) = self
                     .tool_edit_insert_before_symbol(
                         root,
@@ -9191,12 +10254,15 @@ impl Supervisor {
                         optional_pos_hint(args)?,
                     )
                     .await?;
-                let diag = self.post_diag_for_write(root, &file, lang).await;
+                let (diag, errs_total, errs_new) = self
+                    .post_diag_for_write_consumed(root, &file, lang, baseline.as_ref())
+                    .await;
                 let mut value = serde_json::json!({
                     "end_line": end_line,
                     "end_col": end_col,
                     "post_write_diagnostics": diag,
                 });
+                attach_diag_counts(&mut value, errs_total, errs_new);
                 attach_warning(&mut value, &note.into_iter().collect::<Vec<_>>());
                 Ok(value)
             }
@@ -9221,6 +10287,9 @@ impl Supervisor {
                     .ok_or_else(|| ToolError::BadArgs {
                         detail: "missing 'end_line'".into(),
                     })? as u32;
+                // S3 拒写闸（bd serena-rust-5n5z③）+ S1 基线：符号体切片在破损
+                // 文件上不可信，文件已破损 → 拒写。
+                let baseline = self.pre_write_diag_gate(root, &file, lang).await?;
                 let note = self
                     .tool_edit_delete_text(
                         root,
@@ -9232,18 +10301,24 @@ impl Supervisor {
                         optional_pos_hint(args)?,
                     )
                     .await?;
-                let diag = self.post_diag_for_write(root, &file, lang).await;
+                let (diag, errs_total, errs_new) = self
+                    .post_diag_for_write_consumed(root, &file, lang, baseline.as_ref())
+                    .await;
                 let mut value = serde_json::json!({
                     "applied": true,
                     "file": file,
                     "symbol": symbol,
                     "post_write_diagnostics": diag,
                 });
+                attach_diag_counts(&mut value, errs_total, errs_new);
                 attach_warning(&mut value, &note.into_iter().collect::<Vec<_>>());
                 Ok(value)
             }
             "safe-delete-symbol" => {
                 let (file, symbol) = required_symbol_body_args(args)?;
+                // S3 拒写闸（bd serena-rust-5n5z③）+ S1 基线：documentSymbol 定位
+                // 在破损文件上不可信，文件已破损 → 拒删。
+                let baseline = self.pre_write_diag_gate(root, &file, lang).await?;
                 let mut value = serde_json::to_value(
                     self.tool_safe_delete_symbol(root, &file, &symbol, lang)
                         .await?,
@@ -9251,10 +10326,13 @@ impl Supervisor {
                 .map_err(|e| ToolError::Serialize(e.into()))?;
                 // F2: 写完后挂诊断。`SafeDeleteReport` 不含 `file` 字段，
                 // 直接读 args 拿到 file（required_symbol_body_args 已保证存在）。
-                let diag = self.post_diag_for_write(root, &file, lang).await;
+                let (diag, errs_total, errs_new) = self
+                    .post_diag_for_write_consumed(root, &file, lang, baseline.as_ref())
+                    .await;
                 if let Some(obj) = value.as_object_mut() {
                     obj.insert("post_write_diagnostics".into(), serde_json::json!(diag));
                 }
+                attach_diag_counts(&mut value, errs_total, errs_new);
                 Ok(value)
             }
             "insert-at-line" => {
@@ -9274,25 +10352,39 @@ impl Supervisor {
                     .to_owned();
                 // v5.3 P2-1：rust 无 Cargo 场景行级写同受 warmup 预算（见
                 // rust_line_write_budget），超预算结构化降级而非静默超时。
-                self.rust_line_write_budget("insert-at-line", root, lang, &file, async {
-                    let (end_line, end_col) = self
-                        .tool_insert_at_line(
-                            root,
-                            &file,
-                            line,
-                            &content,
-                            opt_expected_hash(args).as_deref(),
-                            lang,
-                        )
-                        .await?;
-                    let diag = self.post_diag_for_write(root, &file, lang).await;
-                    Ok(serde_json::json!({
-                        "end_line": end_line,
-                        "end_col": end_col,
-                        "post_write_diagnostics": diag,
-                    }))
-                })
-                .await
+                // S1 基线：行级编辑是破损文件的修复路径，不设 S3 闸（bd 5n5z③）。
+                let baseline = self.write_diag_baseline(root, &file, lang).await;
+                // 预算门只包工具本体；诊断消费在门外——预算超时的降级信封原样
+                // 透传，写已发生的路径绝不被诊断等待改判 applied:false。
+                let mut value = self
+                    .rust_line_write_budget("insert-at-line", root, lang, &file, async {
+                        let (end_line, end_col) = self
+                            .tool_insert_at_line(
+                                root,
+                                &file,
+                                line,
+                                &content,
+                                opt_expected_hash(args).as_deref(),
+                                lang,
+                            )
+                            .await?;
+                        Ok(serde_json::json!({
+                            "end_line": end_line,
+                            "end_col": end_col,
+                        }))
+                    })
+                    .await?;
+                if value.get("degraded").is_some() {
+                    return Ok(value);
+                }
+                let (diag, errs_total, errs_new) = self
+                    .post_diag_for_write_consumed(root, &file, lang, baseline.as_ref())
+                    .await;
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("post_write_diagnostics".into(), diag);
+                }
+                attach_diag_counts(&mut value, errs_total, errs_new);
+                Ok(value)
             }
             "replace-lines" => {
                 let (file, start_line, end_line) = required_line_range(args)?;
@@ -9303,46 +10395,136 @@ impl Supervisor {
                         detail: "missing 'content'".into(),
                     })?
                     .to_owned();
-                self.rust_line_write_budget("replace-lines", root, lang, &file, async {
-                    self.tool_replace_lines(
-                        root,
-                        &file,
-                        start_line,
-                        end_line,
-                        &content,
-                        opt_expected_hash(args).as_deref(),
-                        lang,
-                    )
+                // S1 基线：行级编辑是破损文件的修复路径，不设 S3 闸（bd 5n5z③）。
+                let baseline = self.write_diag_baseline(root, &file, lang).await;
+                // 预算门只包工具本体；诊断消费在门外——预算超时的降级信封原样
+                // 透传，写已发生的路径绝不被诊断等待改判 applied:false。
+                let mut value = self
+                    .rust_line_write_budget("replace-lines", root, lang, &file, async {
+                        self.tool_replace_lines(
+                            root,
+                            &file,
+                            start_line,
+                            end_line,
+                            &content,
+                            opt_expected_hash(args).as_deref(),
+                            lang,
+                        )
+                        .await?;
+                        Ok(serde_json::json!({
+                            "applied": true,
+                            "file": file,
+                        }))
+                    })
                     .await?;
-                    let diag = self.post_diag_for_write(root, &file, lang).await;
-                    Ok(serde_json::json!({
-                        "applied": true,
-                        "file": file,
-                        "post_write_diagnostics": diag,
-                    }))
-                })
-                .await
+                if value.get("degraded").is_some() {
+                    return Ok(value);
+                }
+                let (diag, errs_total, errs_new) = self
+                    .post_diag_for_write_consumed(root, &file, lang, baseline.as_ref())
+                    .await;
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("post_write_diagnostics".into(), diag);
+                }
+                attach_diag_counts(&mut value, errs_total, errs_new);
+                Ok(value)
             }
             "delete-lines" => {
                 let (file, start_line, end_line) = required_line_range(args)?;
-                self.rust_line_write_budget("delete-lines", root, lang, &file, async {
-                    self.tool_delete_lines(
-                        root,
-                        &file,
-                        start_line,
-                        end_line,
-                        opt_expected_hash(args).as_deref(),
-                        lang,
-                    )
+                // S1 基线：行级编辑是破损文件的修复路径，不设 S3 闸（bd 5n5z③）。
+                let baseline = self.write_diag_baseline(root, &file, lang).await;
+                // 预算门只包工具本体；诊断消费在门外——预算超时的降级信封原样
+                // 透传，写已发生的路径绝不被诊断等待改判 applied:false。
+                let mut value = self
+                    .rust_line_write_budget("delete-lines", root, lang, &file, async {
+                        self.tool_delete_lines(
+                            root,
+                            &file,
+                            start_line,
+                            end_line,
+                            opt_expected_hash(args).as_deref(),
+                            lang,
+                        )
+                        .await?;
+                        Ok(serde_json::json!({
+                            "applied": true,
+                            "file": file,
+                        }))
+                    })
                     .await?;
-                    let diag = self.post_diag_for_write(root, &file, lang).await;
-                    Ok(serde_json::json!({
-                        "applied": true,
-                        "file": file,
-                        "post_write_diagnostics": diag,
-                    }))
-                })
-                .await
+                if value.get("degraded").is_some() {
+                    return Ok(value);
+                }
+                let (diag, errs_total, errs_new) = self
+                    .post_diag_for_write_consumed(root, &file, lang, baseline.as_ref())
+                    .await;
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("post_write_diagnostics".into(), diag);
+                }
+                attach_diag_counts(&mut value, errs_total, errs_new);
+                Ok(value)
+            }
+            // 内容寻址编辑（omp edit 语义吸收，bd serena-rust-294o）：不依赖符号
+            // range，是破损文件的修复路径，不设 S3 闸（bd 5n5z③ 同 replace-lines）。
+            "fuzzy-edit" => {
+                let file = required_file(args)?;
+                let old_string = args
+                    .get("old_string")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ToolError::BadArgs {
+                        detail: "missing 'old_string'".into(),
+                    })?
+                    .to_owned();
+                let new_string = args
+                    .get("new_string")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ToolError::BadArgs {
+                        detail: "missing 'new_string'".into(),
+                    })?
+                    .to_owned();
+                let replace_all = args
+                    .get("replace_all")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let exact = args
+                    .get("exact")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                // S1 基线 + 预算门只包工具本体；诊断消费在门外（与 replace-lines 同形
+                // ——预算超时的降级信封原样透传，写已发生的路径绝不被诊断等待改判）。
+                let baseline = self.write_diag_baseline(root, &file, lang).await;
+                let mut value = self
+                    .rust_line_write_budget("fuzzy-edit", root, lang, &file, async {
+                        let replacements = self
+                            .tool_fuzzy_edit(
+                                root,
+                                &file,
+                                &old_string,
+                                &new_string,
+                                replace_all,
+                                exact,
+                                opt_expected_hash(args).as_deref(),
+                                lang,
+                            )
+                            .await?;
+                        Ok(serde_json::json!({
+                            "applied": true,
+                            "file": file,
+                            "replacements": replacements,
+                        }))
+                    })
+                    .await?;
+                if value.get("degraded").is_some() {
+                    return Ok(value);
+                }
+                let (diag, errs_total, errs_new) = self
+                    .post_diag_for_write_consumed(root, &file, lang, baseline.as_ref())
+                    .await;
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("post_write_diagnostics".into(), diag);
+                }
+                attach_diag_counts(&mut value, errs_total, errs_new);
+                Ok(value)
             }
             // ==== IDE undo/redo（事务版快照栈）====
             "undo" => {
@@ -9571,6 +10753,33 @@ pub(crate) fn normalize_implementations(raw: Option<&serde_json::Value>) -> Vec<
     }
     out
 }
+/// references 并集去重键（↖ mirror: angular_language_server.py@abb0a0f0
+/// `_location_key`：normcase 绝对路径 + start 位置。取归一化后的 uri 串——
+/// Windows 文件系统大小写不敏感（tsserver 小写盘符 / ngserver 拼法不同），
+/// POSIX 保留原大小写（normcase 在 POSIX 恒等））。
+fn reference_location_key(loc: &Location) -> (String, u32, u32) {
+    #[cfg(windows)]
+    let p = loc.uri.as_str().to_ascii_lowercase();
+    #[cfg(not(windows))]
+    let p = loc.uri.as_str().to_owned();
+    (p, loc.range.start.line, loc.range.start.character)
+}
+
+/// angular `.ts` references 两路并集：primary（ngserver 模板聚合）在前保序，
+/// secondary（tsls）仅按去重键未命中追加，追加序 = secondary 原序（↖ mirror
+/// `request_references` 的 seen-set 语义；结果排序稳定）。
+fn union_locations(primary: Vec<Location>, secondary: Vec<Location>) -> Vec<Location> {
+    let mut seen: HashSet<_> = primary.iter().map(reference_location_key).collect();
+    let mut out = primary;
+    out.reserve(secondary.len());
+    for loc in secondary {
+        if seen.insert(reference_location_key(&loc)) {
+            out.push(loc);
+        }
+    }
+    out
+}
+
 /// 递归在 Nested documentSymbol 里找第一个 name == `symbol` 的 range。
 /// Flat 形态（SymbolInformation）不含子符号，这里只处理 Nested —— clangd/mock_ls 都是 Nested。
 /// `None`（LS 对未就绪/未加载文档返 `null`）视为未找到。
@@ -9636,6 +10845,7 @@ async fn symbol_body_hit_from(
     path: &Path,
     file: &str,
     enc: OffsetEncoding,
+    candidates: Option<Vec<SymbolCandidate>>,
 ) -> ToolResult<symbol_fallback::SymbolBodyHit> {
     match resolved {
         symbol_fallback::Resolved::Exact { range, .. } => Ok(symbol_fallback::SymbolBodyHit {
@@ -9659,9 +10869,10 @@ async fn symbol_body_hit_from(
                 candidates.join("; ")
             ),
         }),
-        symbol_fallback::Resolved::NotFound => Err(ToolError::BadArgs {
-            detail: format!("symbol `{symbol}` not found in {file}"),
-        }),
+        symbol_fallback::Resolved::NotFound => Err(symbol_not_found(
+            format!("symbol `{symbol}` not found in {file}"),
+            candidates,
+        )),
     }
 }
 
@@ -10607,15 +11818,14 @@ mod pull_diagnostics_tests {
         assert_eq!(generation.load(Ordering::Relaxed), 3);
     }
 
-    /// F2 验收：post_diag_for_write 三种失败模式都降级为 `[]`。
+    /// F2 验收（S1 演进，bd serena-rust-qyya）：post_diag_for_write_consumed
+    /// 失败模式都降级为 pending 快照 + 计数缺席。
     ///
-    /// 写工具返回值挂诊断快照是设计目标，但降级路径才是契约核心 —— 任何失败
-    /// 都不能影响主结果（写工具仍正常返回 applied=true）。三种路径：
-    /// - 场景 A：session_for 抛 NotInstalled/NotFound（root 不存在 / 文件无
-    ///   LanguageServer 可拉）→ tool_diagnostics 返 Err → helper 降级 pending 快照。
-    /// - 场景 B：根路径不存在 / 完全无法解析 → resolve_lang_for_file / 早期错误
-    ///   路径 → helper 降级 pending 快照。
-    /// - 场景 C：合法且无错误 → 无 items → helper 返回空 items（is_empty）。
+    /// 降级路径才是契约核心 —— 任何失败都不能影响主结果（写工具仍正常返回
+    /// applied=true），也禁报不可信的 0：
+    /// - 场景 A：session_for 抛 NotInstalled/NotFound（root 不存在）→ 降级 pending。
+    /// - 场景 B：lang 完全无法解析 → 降级 pending。
+    /// - 场景 C：dry-run 没写盘 → 跳过消费直返 pending（scope 内无 LS 往返）。
     #[tokio::test]
     async fn post_diag_for_write_degrades_on_each_failure_mode() {
         let sup = Supervisor::direct().await.expect("supervisor");
@@ -10623,8 +11833,8 @@ mod pull_diagnostics_tests {
         // 场景 A：根路径不存在 → session_for 失败（要么 resolve_lang 失败，
         // 要么 launch 抛 ToolError::NotInstalled）。helper 必须降级 pending 快照。
         let bad_root = std::path::PathBuf::from("Z:/nonexistent_for_test_xyz_42");
-        let a = sup
-            .post_diag_for_write(&bad_root, "x.rs", Some("rust"))
+        let (a, a_total, a_new) = sup
+            .post_diag_for_write_consumed(&bad_root, "x.rs", Some("rust"), None)
             .await;
         assert_eq!(
             a["items"],
@@ -10636,15 +11846,21 @@ mod pull_diagnostics_tests {
             serde_json::json!(true),
             "失败降级必带 pending"
         );
+        assert_eq!(
+            (a_total, a_new),
+            (None, None),
+            "未确认禁报计数（不可信的 0）"
+        );
 
         // 场景 B：root 存在但 lang 完全无法解析（未装 LS + 无 override 路径探测
-        // 也未命中）→ tool_diagnostics 返 Err → helper 降级 pending 快照。
+        // 也未命中）→ tool_diagnostics 返 Err → 降级 pending 快照。
         let tmp = tempfile::tempdir().expect("tempdir");
-        let b = sup
-            .post_diag_for_write(
+        let (b, b_total, b_new) = sup
+            .post_diag_for_write_consumed(
                 tmp.path(),
                 "no_extension_file_with_unknown_lang_qq",
                 Some("__definitely_not_a_real_lang__"),
+                None,
             )
             .await;
         assert_eq!(
@@ -10652,38 +11868,188 @@ mod pull_diagnostics_tests {
             serde_json::json!([]),
             "lang 无法解析 → 必须降级为空数组"
         );
+        assert_eq!((b_total, b_new), (None, None));
 
-        // 场景 C：合法 + 文件不存在 → 走 session_for + ensure_open 路径。
-        // 写工具超时/失败兜底 helper 验证降级；LS 未拉起场景下 helper 也必须返空。
-        let c = sup
-            .post_diag_for_write(tmp.path(), "does_not_exist_xyz_42.rs", Some("rust"))
-            .await;
-        assert_eq!(
-            c["items"],
-            serde_json::json!([]),
-            "文件不存在 → 必须降级为空数组"
-        );
+        // 场景 C：dry-run 没写盘 → 跳过消费直返 pending（不拉 LS——单测纪律）。
+        let ((c, c_total, c_new), _) = crate::undo::scope_dry_run(async {
+            sup.post_diag_for_write_consumed(tmp.path(), "dry_run_target.rs", Some("rust"), None)
+                .await
+        })
+        .await;
+        assert_eq!(c["pending"], serde_json::json!(true), "干跑无写后诊断");
+        assert_eq!((c_total, c_new), (None, None));
     }
 
-    /// perf-P1-1（bd qq3a）：写响应立返 —— post_diag_for_write 恒 pending 快照且
-    /// 不再同步等诊断确认（修复前真实 LS 下同步等待使 p50≈3s）。坏 root 排除 LS
-    /// 冷启动，纯测响应路径无同步等待；诊断回查经 spawn 排后台（direct 模式无
-    /// 自引用 → debug 跳过），不阻塞主返回。
+    /// 降级出口立返（perf-P1-1 残余契约 + S1 演进，bd serena-rust-qyya）：诊断
+    /// 确认只在 LS 可达且有推送时发生；任何失败（坏 root）立即降级 pending 快照
+    /// + 计数缺席，绝不让失败路径挂在诊断等待上。正常路径的确认预算由
+    /// tool_diagnostics 既有窗口（5s push + pull 兜底）承担，见
+    /// post_diag_for_write_consumed doc。
     #[tokio::test]
-    async fn post_diag_for_write_returns_immediately_without_diag_wait() {
+    async fn post_diag_for_write_degrade_path_returns_immediately() {
         let sup = Supervisor::direct().await.expect("supervisor");
         let bad_root = std::path::PathBuf::from("Z:/nonexistent_for_test_xyz_42");
         let t0 = std::time::Instant::now();
-        let v = sup
-            .post_diag_for_write(&bad_root, "x.rs", Some("rust"))
+        let (v, total, new) = sup
+            .post_diag_for_write_consumed(&bad_root, "x.rs", Some("rust"), None)
             .await;
         let elapsed = t0.elapsed();
         assert_eq!(v["items"], serde_json::json!([]));
         assert_eq!(v["pending"], serde_json::json!(true));
+        assert_eq!((total, new), (None, None));
         assert!(
             elapsed < std::time::Duration::from_millis(500),
-            "写响应必须立返（<500ms），实测 {elapsed:?}——超时说明诊断等待回流到了响应路径"
+            "降级路径必须立返（<500ms），实测 {elapsed:?}"
         );
+    }
+
+    #[cfg(test)]
+    mod write_gate_consume_tests {
+        //! bd serena-rust-qyya（GH#9 → S1 写门消费）+ serena-rust-5n5z③（S3 拒写
+        //! 闸）的纯函数契约，不触 LS。被测函数都在 crate 根（compact_one_diag 邻
+        //! 区），显式导入——外层测试 mod 的 glob 不向子 mod 再广播。
+        use super::super::ToolError;
+        use crate::{
+            attach_diag_counts, diag_identity, pre_write_syntax_gate_reject, write_diag_counts,
+        };
+
+        fn snap(items: serde_json::Value, pending: bool) -> serde_json::Value {
+            serde_json::json!({ "items": items, "pending": pending })
+        }
+
+        #[test]
+        fn write_diag_counts_total_and_new_vs_baseline() {
+            // S1①：写后确认含 error → 总数 + 新增（基线没有的 code+message）。
+            // 既有错误行号漂移（L10→L12）不算新增。
+            let baseline = snap(
+                serde_json::json!([
+                    "[error] L10:5 E0308: mismatched types",
+                    "[warn] L3:1 unused import",
+                ]),
+                false,
+            );
+            let after = snap(
+                serde_json::json!([
+                    "[error] L12:5 E0308: mismatched types",
+                    "[error] L30:9 E0063: missing field",
+                ]),
+                false,
+            );
+            let (total, new) = write_diag_counts(&after, Some(&baseline));
+            assert_eq!(total, Some(2));
+            assert_eq!(new, Some(1), "漂移的既有错误不算新增");
+        }
+
+        #[test]
+        fn write_diag_counts_clean_baseline_makes_all_errors_new() {
+            let baseline = snap(serde_json::json!([]), false);
+            let after = snap(serde_json::json!(["[error] L1:1 E0001: boom"]), false);
+            let (total, new) = write_diag_counts(&after, Some(&baseline));
+            assert_eq!((total, new), (Some(1), Some(1)));
+            // 干净写：总数 0 + 新增 0（可信的 0 只来自确认快照）。
+            assert_eq!(
+                write_diag_counts(&snap(serde_json::json!([]), false), Some(&baseline)),
+                (Some(0), Some(0))
+            );
+        }
+
+        #[test]
+        fn write_diag_counts_omitted_when_unconfirmed_or_baseline_missing() {
+            // 写后未确认（pending:true）→ 无计数。
+            let unconfirmed = snap(serde_json::json!([]), true);
+            assert_eq!(write_diag_counts(&unconfirmed, None), (None, None));
+            // dmsm 降级（pending:false + warning）≠ 确认干净 → 无计数。
+            let degraded = serde_json::json!(
+                {"items": [], "pending": false, "warning": "budget exhausted"}
+            );
+            let clean = snap(serde_json::json!([]), false);
+            assert_eq!(write_diag_counts(&degraded, Some(&clean)), (None, None));
+            // 写后确认但基线拿不到/未确认 → 总数有、来源不可判（新增缺席）。
+            let after = snap(serde_json::json!(["[error] L1:1 E0001: x"]), false);
+            assert_eq!(write_diag_counts(&after, None), (Some(1), None));
+            assert_eq!(
+                write_diag_counts(&after, Some(&snap(serde_json::json!([]), true))),
+                (Some(1), None),
+                "基线未确认 → 禁把既有破损算到本次写入头上"
+            );
+        }
+
+        #[test]
+        fn diag_identity_ignores_severity_and_range() {
+            assert_eq!(
+                diag_identity("[error] L12:5-L12:20 E0308: mismatched types"),
+                "E0308: mismatched types"
+            );
+            // 报告者实录形态（GH#9）。
+            assert_eq!(
+                diag_identity("[error] L237:9-L237:22 E0063: missing structure fields: - degraded"),
+                "E0063: missing structure fields: - degraded"
+            );
+            // 无 code（RA syntax error 的 code 被 compact 剥掉）→ message 本体。
+            assert_eq!(diag_identity("[error] L3:1 expected `;`"), "expected `;`");
+            // 非 error 前缀不剥（error_items 已过滤，双保险）。
+            assert_eq!(diag_identity("[warn] L1:1 unused"), "[warn] L1:1 unused");
+        }
+
+        #[test]
+        fn pre_write_gate_rejects_confirmed_errors_with_line_numbers() {
+            // S3②：写前已破损 → 拒写且 detail 指明破损行号与修复出路。
+            let b = snap(
+                serde_json::json!([
+                    "[error] L237:9-L237:22 E0063: missing structure fields",
+                    "[error] L240:1 expected `}`",
+                ]),
+                false,
+            );
+            let err = pre_write_syntax_gate_reject(&b, "src/a.rs").expect("必须拒写");
+            let ToolError::BadArgsWithReason {
+                detail,
+                reason,
+                candidates,
+            } = err
+            else {
+                panic!("应为 BadArgsWithReason");
+            };
+            assert_eq!(reason, "file_already_broken");
+            assert!(candidates.is_none());
+            assert!(detail.contains("L237:9"), "行号必须在 detail 里: {detail}");
+            assert!(detail.contains("E0063"));
+            assert!(detail.contains("src/a.rs"));
+            assert!(
+                detail.contains("replace-lines"),
+                "修复出路指引必须给出: {detail}"
+            );
+        }
+
+        #[test]
+        fn pre_write_gate_never_rejects_unconfirmed_or_degraded_snapshots() {
+            // S3③：pending:true（陈旧快照）不拒写——含 error 也不行（契约红线）。
+            let stale_with_errors = snap(serde_json::json!(["[error] L1:1 E0001: old"]), true);
+            assert!(pre_write_syntax_gate_reject(&stale_with_errors, "a.rs").is_none());
+            // dmsm 降级（pending:false + warning）= 拿不准，同样不拒写。
+            let degraded =
+                serde_json::json!({"items": [], "pending": false, "warning": "budget exhausted"});
+            assert!(pre_write_syntax_gate_reject(&degraded, "a.rs").is_none());
+            // 确认干净（含 warn 级）→ 放行。
+            let clean = snap(serde_json::json!(["[warn] L1:1 unused"]), false);
+            assert!(pre_write_syntax_gate_reject(&clean, "a.rs").is_none());
+        }
+
+        #[test]
+        fn attach_diag_counts_additive_and_absent_when_unconfirmed() {
+            let mut v = serde_json::json!({"applied": true, "file": "a.rs"});
+            attach_diag_counts(&mut v, Some(3), Some(1));
+            assert_eq!(v["diagnostics_errors"], serde_json::json!(3));
+            assert_eq!(v["diagnostics_errors_new"], serde_json::json!(1));
+            assert_eq!(v["applied"], serde_json::json!(true), "既有键不动");
+            let mut v2 = serde_json::json!({"applied": true});
+            attach_diag_counts(&mut v2, None, None);
+            assert!(
+                v2.get("diagnostics_errors").is_none(),
+                "未确认 = 字段缺席（既有形状零变化）"
+            );
+            assert!(v2.get("diagnostics_errors_new").is_none());
+        }
     }
 
     /// bd dmsm 纯函数锁：连续空 pending 的降级阈值（≥3 轮且 ≥10s）与报文形态。
@@ -11275,7 +12641,7 @@ mod write_consistency_tests {
         let root = Path::new("Z:/no/such/write-proj");
         ROOT_SIGNAL_CACHE.lock().unwrap().insert(
             root.to_path_buf(),
-            (std::time::Instant::now(), None, Default::default()),
+            (std::time::Instant::now(), Default::default()),
         );
         assert!(ROOT_SIGNAL_CACHE.lock().unwrap().contains_key(root));
         invalidate_write_derived_caches(root);
@@ -12722,6 +14088,196 @@ mod search_filter_tests {
             h["text"].as_str().unwrap()
         )));
     }
+
+    // ==== bd qpuo：--path 多值混合（文件/目录/glob）+ --skip 分页 + total_matches ====
+
+    /// fixture：a.rs / sub/b.rs / sub/c.txt / d.rs 各含一行 needle。
+    fn write_path_fixture(root: &std::path::Path) {
+        fs::write(root.join("a.rs"), "needle one\n").unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/b.rs"), "needle two\n").unwrap();
+        fs::write(root.join("sub/c.txt"), "needle three\n").unwrap();
+        fs::write(root.join("d.rs"), "needle four\n").unwrap();
+    }
+
+    /// 混合：文件 + 目录 + glob 三形态并集生效，范围外（d.rs）不出现。
+    #[tokio::test]
+    async fn search_path_mixed_file_dir_glob() {
+        let sup = Supervisor::direct().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_path_fixture(root);
+
+        let resp = sup
+            .tool_search_for_paths(
+                root,
+                "needle",
+                &["a.rs".to_string(), "sub".to_string(), "*.txt".to_string()],
+                None,
+                50,
+                false,
+                &[],
+                false,
+                0,
+            )
+            .await
+            .unwrap();
+        let mut files: Vec<&str> = resp.hits.iter().map(|h| h.file.as_str()).collect();
+        files.sort_unstable();
+        assert_eq!(
+            files,
+            vec!["a.rs", "sub/b.rs", "sub/c.txt"],
+            "文件+目录+glob 并集应命中三者且排除 d.rs: {files:?}"
+        );
+    }
+
+    /// 单值（只给一个目录）向后兼容：只搜该子树。
+    #[tokio::test]
+    async fn search_path_single_dir_subtree_only() {
+        let sup = Supervisor::direct().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_path_fixture(root);
+
+        let resp = sup
+            .tool_search_for_paths(
+                root,
+                "needle",
+                &["sub".to_string()],
+                None,
+                50,
+                false,
+                &[],
+                false,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.hits.len(), 2, "{:?}", resp.hits);
+        assert!(
+            resp.hits.iter().all(|h| h.file.starts_with("sub/")),
+            "目录 spec 只许子树命中: {:?}",
+            resp.hits
+        );
+    }
+
+    /// --skip 跳过前 N 条原始命中（首条 ≠ 未 skip 首条）；total_matches = 总
+    /// 命中数（skip 不扣减）；skip 超出总数 → 空 hits 但 total 仍如实。
+    #[tokio::test]
+    async fn search_skip_paginates_and_reports_total() {
+        let sup = Supervisor::direct().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.rs"), "needle\nfiller\nneedle\n").unwrap();
+        fs::write(root.join("d.rs"), "needle\nneedle\nneedle\n").unwrap();
+
+        let all = sup
+            .tool_search_for_paths(root, "needle", &[], None, 50, false, &[], false, 0)
+            .await
+            .unwrap();
+        assert_eq!(all.hits.len(), 5, "{:?}", all.hits);
+        assert_eq!(all.total_matches, Some(5));
+
+        let paged = sup
+            .tool_search_for_paths(root, "needle", &[], None, 50, false, &[], false, 2)
+            .await
+            .unwrap();
+        assert_eq!(paged.hits.len(), 3);
+        assert_eq!(paged.total_matches, Some(5), "skip 不扣总命中数");
+        assert_ne!(
+            (paged.hits[0].file.as_str(), paged.hits[0].line),
+            (all.hits[0].file.as_str(), all.hits[0].line),
+            "skip 后首条必须 ≠ 未 skip 首条"
+        );
+        assert_eq!(paged.hits[0].file, "d.rs", "跳过 a.rs 两条后首条落 d.rs");
+        let v = serde_json::to_value(&paged).unwrap();
+        assert_eq!(
+            v["total_matches"],
+            serde_json::json!(5),
+            "wire 键随结构体带出"
+        );
+
+        let beyond = sup
+            .tool_search_for_paths(root, "needle", &[], None, 50, false, &[], false, 9)
+            .await
+            .unwrap();
+        assert!(beyond.hits.is_empty());
+        assert!(!beyond.truncated);
+        assert_eq!(beyond.total_matches, Some(5), "skip 超出总数 total 仍如实");
+    }
+
+    /// 截断时 total_matches 省略（未知）——分页客户端以 truncated:true 兜底。
+    #[tokio::test]
+    async fn search_truncated_omits_total() {
+        let sup = Supervisor::direct().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.rs"), "needle\nfiller\nneedle\n").unwrap();
+        fs::write(root.join("d.rs"), "needle\nneedle\nneedle\n").unwrap();
+
+        let resp = sup
+            .tool_search_for_paths(root, "needle", &[], None, 3, false, &[], false, 0)
+            .await
+            .unwrap();
+        assert!(resp.truncated);
+        assert_eq!(resp.hits.len(), 3);
+        assert_eq!(resp.total_matches, None, "截断 = 总数未知，必须省略");
+        let v = serde_json::to_value(&resp).unwrap();
+        assert!(v.get("total_matches").is_none(), "None 不序列化: {v}");
+    }
+
+    /// 不存在路径 / 越出 root = BAD_ARGS（失败可见，禁静默空结果）。
+    #[test]
+    fn search_path_spec_errors_are_loud() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.rs"), "x\n").unwrap();
+
+        let err = resolve_search_path_specs(root, &["nope.rs".to_string()], true).unwrap_err();
+        assert!(
+            matches!(err, ToolError::BadArgs { .. }),
+            "不存在路径须 BAD_ARGS: {err:?}"
+        );
+
+        let outside = dir
+            .path()
+            .parent()
+            .unwrap()
+            .join("serena-qpuo-outside-probe.txt");
+        fs::write(&outside, "x\n").unwrap();
+        let err = resolve_search_path_specs(root, &[outside.to_string_lossy().to_string()], true)
+            .unwrap_err();
+        assert!(
+            matches!(err, ToolError::BadArgs { .. }),
+            "越出 root 须 BAD_ARGS: {err:?}"
+        );
+        let _ = fs::remove_file(&outside);
+    }
+
+    /// 解析分类：glob 元字符 → Glob；存在文件/目录 → File/Dir；root 自身不加限制。
+    #[test]
+    fn search_path_spec_resolution_classes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        fs::write(root.join("a.rs"), "x\n").unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+
+        let specs = resolve_search_path_specs(
+            &root,
+            &[
+                "*.rs".to_string(),
+                "a.rs".to_string(),
+                "sub".to_string(),
+                ".".to_string(),
+            ],
+            true,
+        )
+        .unwrap();
+        assert_eq!(specs.len(), 3, "`.` = root 自身 → 不加限制: {specs:?}");
+        assert!(matches!(specs[0], SearchPathSpec::Glob(_)));
+        assert!(matches!(specs[1], SearchPathSpec::File { ref rel } if rel == "a.rs"));
+        assert!(matches!(specs[2], SearchPathSpec::Dir { ref prefix } if prefix == "sub/"));
+    }
 } // ============================================================================
 // Phase 1 · 13 wrapper 测试（纯 LSP 协议层；不拉 LS / 不依赖 fix-ls-adapters）
 // ============================================================================
@@ -13095,6 +14651,7 @@ mod timeout_resolution_tests {
     fn degraded_names_match_wire_contract() {
         assert_eq!(Degraded::Partial.as_str(), "partial");
         assert_eq!(Degraded::SemanticPending.as_str(), "semantic-pending");
+        assert_eq!(Degraded::SyntaxOnly.as_str(), "syntax-only");
     }
 
     #[test]
@@ -13144,6 +14701,84 @@ mod timeout_resolution_tests {
         attach_degraded(&mut v, Degraded::SemanticOnly);
         assert_eq!(v["degraded"], json!("semantic-only"));
         assert!(v.get("warmup").is_none(), "semantic-only 不插 warmup: {v}");
+        assert!(v.get("warmup_stage").is_none(), "无 warmup 即无镜像键: {v}");
+    }
+
+    #[test]
+    fn attach_degraded_mirrors_warmup_stage_top_level() {
+        // GH#4：warmup.stage 顶层镜像键——degraded + warmup_stage 两个顶层键即
+        // 完整状态对，自动化解析不再漏嵌套位。
+        let mut v = json!({"items": []});
+        attach_degraded(&mut v, Degraded::SemanticPending);
+        assert_eq!(v["warmup_stage"], json!("indexing"));
+        assert_eq!(v["warmup"]["stage"], json!("indexing"), "嵌套位不回退");
+
+        let mut v = json!({"items": []});
+        attach_degraded(&mut v, Degraded::SyntaxOnly);
+        assert_eq!(v["degraded"], json!("syntax-only"));
+        assert_eq!(v["warmup_stage"], json!("indexing"));
+        assert_eq!(v["warmup"]["retry_after_warm"], json!(true));
+    }
+
+    #[test]
+    fn fill_warmup_progress_fills_null_slot_only_with_warmup() {
+        // 有 warmup 键：null 位被快照填充。
+        let mut v = json!({"degraded": "semantic-pending", "warmup": {"stage": "indexing", "progress": null}});
+        fill_warmup_progress(
+            &mut v,
+            json!({"active": 1, "title": "Indexing", "message": "12/45", "percentage": 26}),
+        );
+        assert_eq!(v["warmup"]["progress"]["percentage"], json!(26));
+        assert_eq!(v["warmup"]["progress"]["message"], json!("12/45"));
+
+        // 无 warmup 键（非降级响应）：原样不动。
+        let mut v = json!({"items": []});
+        fill_warmup_progress(&mut v, json!({"active": 1}));
+        assert!(v.get("warmup").is_none());
+    }
+
+    #[test]
+    fn docsym_fallback_hits_filters_by_query_and_sorts_deterministically() {
+        fn hit(name: &str, uri: &str, line: u32, col: u32) -> SymbolHit {
+            SymbolHit {
+                name: name.into(),
+                kind: SymbolKindTag::Function,
+                uri: uri.into(),
+                range: lsp_types::Range {
+                    start: lsp_types::Position {
+                        line,
+                        character: col,
+                    },
+                    end: lsp_types::Position {
+                        line,
+                        character: col + 4,
+                    },
+                },
+                container: None,
+            }
+        }
+        let tables = vec![
+            (
+                "b.rs".to_string(),
+                vec![
+                    hit("gamma_fn", "file:///b.rs", 0, 0),
+                    hit("alpha_fn", "file:///b.rs", 9, 0),
+                ],
+            ),
+            (
+                "a.rs".to_string(),
+                vec![hit("alpha_fn", "file:///a.rs", 3, 0)],
+            ),
+        ];
+        let (hits, files) = docsym_fallback_hits(&tables, "ALPHA");
+        assert_eq!(files, 2, "贡献文件数按表计");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].uri, "file:///a.rs", "确定性排序 (uri, line, col)");
+        assert_eq!(hits[1].uri, "file:///b.rs");
+        // 不匹配查询 → 空（调用方守 hits.is_empty() 才不升级 degraded）。
+        let (hits, files) = docsym_fallback_hits(&tables, "zzz");
+        assert!(hits.is_empty());
+        assert_eq!(files, 0);
     }
 
     #[test]
@@ -13193,6 +14828,83 @@ mod timeout_resolution_tests {
 // - 三个 envelope builder（locations_envelope / symbol_hits_envelope / ref_*_envelope）
 //   序列化形状 + compact 开关标志
 // - 不拉起 LS，纯函数 + 构造的 Location/SymbolHit 即可验证。
+
+/// angular `.ts` references 两路并集纯函数面（bd serena-rust-00x2①）：去重键
+/// （含 Windows 盘符拼写差）、primary 保序、secondary 只补新键、单路降级 =
+/// primary 原样、ts/js 谓词对齐上游路由集。不拉 LS。
+#[cfg(test)]
+mod angular_refs_union_tests {
+    use super::*;
+    use lsp_types::{Location, Position, Range, Uri};
+
+    fn loc(uri: &str, line: u32, col: u32) -> Location {
+        let uri: Uri = uri.parse().unwrap();
+        Location {
+            uri,
+            range: Range {
+                start: Position::new(line, col),
+                end: Position::new(line, col + 4),
+            },
+        }
+    }
+
+    #[test]
+    fn union_keeps_primary_order_and_appends_secondary_extras() {
+        let primary = vec![
+            loc("file:///d:/proj/a.ts", 5, 10),
+            loc("file:///d:/proj/b.ts", 1, 0),
+        ];
+        let secondary = vec![
+            loc("file:///d:/proj/b.ts", 1, 0), // 双路同命中 → 折叠不追加
+            loc("file:///d:/proj/c.ts", 7, 2),
+            loc("file:///d:/proj/a.ts", 5, 10), // 主路已有，secondary 侧重复也不追加
+        ];
+        let out = union_locations(primary, secondary);
+        assert_eq!(out.len(), 3, "去重后 2+1: {out:?}");
+        assert!(out[0].uri.as_str().ends_with("a.ts") && out[0].range.start.line == 5);
+        assert!(out[1].uri.as_str().ends_with("b.ts") && out[1].range.start.line == 1);
+        assert!(out[2].uri.as_str().ends_with("c.ts") && out[2].range.start.line == 7);
+    }
+
+    #[test]
+    fn union_secondary_duplicates_collapse_to_primary_shape() {
+        // 单路降级形状：secondary 空/全重复 → 结果 = primary 原样（degrade 分支
+        // 传空 vec 即此形状，排序稳定无扰动）。
+        let primary = vec![
+            loc("file:///d:/proj/a.ts", 3, 3),
+            loc("file:///d:/proj/b.ts", 0, 0),
+        ];
+        let secondary = vec![loc("file:///d:/proj/a.ts", 3, 3)];
+        let out = union_locations(primary, secondary);
+        assert_eq!(out.len(), 2);
+        assert!(out[0].uri.as_str().ends_with("a.ts") && out[0].range.start.line == 3);
+        assert!(out[1].uri.as_str().ends_with("b.ts"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn union_dedupes_drive_case_spelling_difference() {
+        // ↖ mirror 上游 `_location_key` 注释：tsserver 小写盘符、ngserver 拼法
+        // 不同——raw uri 不可作键；normcase 归一后同命中折叠（Windows 专有断言）。
+        let primary = vec![loc("file:///d:/proj/a.ts", 5, 10)];
+        let secondary = vec![loc("file:///D:/proj/A.ts", 5, 10)];
+        let out = union_locations(primary, secondary);
+        assert_eq!(out.len(), 1, "盘符+文件名大小写拼差应折叠: {out:?}");
+    }
+
+    #[test]
+    fn ts_like_predicate_matches_upstream_route_set() {
+        // ↖ mirror `_is_typescript_file`：8 扩展名、大小写不敏感；.html 不在内。
+        assert!(is_ts_like_file("src/app.component.ts"));
+        assert!(is_ts_like_file("src/App.TS"));
+        assert!(is_ts_like_file("a.tsx"));
+        assert!(is_ts_like_file("b.mjs"));
+        assert!(is_ts_like_file("c.cjs"));
+        assert!(!is_ts_like_file("src/app.component.html"));
+        assert!(!is_ts_like_file("readme.md"));
+        assert!(!is_ts_like_file("noext"));
+    }
+}
 
 #[cfg(test)]
 mod compact_locations_tests {
@@ -15050,7 +16762,8 @@ mod silent_failure_tests {
         )
         .unwrap();
         let re = literal_scan_regex("old_fn").expect("word-boundary regex builds");
-        let (hits, truncated, _) = Supervisor::search_sync_scan(&root, &re, None, &[], 100, false);
+        let (hits, truncated, _, _) =
+            Supervisor::search_sync_scan(&root, &re, &[], &[], 100, false, 0);
         let lines: Vec<u32> = hits.iter().map(|h| h.line).collect();
         // 词边界：独立 token 命中（代码行/注释行/字符串行一视同仁——残留提示
         // 本来就要覆盖 docstring）；old_fnx / a_old_fn 前后连词字符不命中。
@@ -15066,15 +16779,15 @@ mod silent_failure_tests {
             big.push_str("x = \"old_fn\"\n");
         }
         std::fs::write(root.join("b.py"), big).unwrap();
-        let (hits, truncated, _) =
-            Supervisor::search_sync_scan(&root, &re, None, &[], STRING_LITERAL_SCAN_LIMIT, false);
+        let (hits, truncated, _, _) =
+            Supervisor::search_sync_scan(&root, &re, &[], &[], STRING_LITERAL_SCAN_LIMIT, false, 0);
         assert!(truncated, "63 候选 > 50 上限必截断");
         assert_eq!(hits.len(), STRING_LITERAL_SCAN_LIMIT);
 
         // 恰 LIMIT 条真实命中：不误标 truncated（len 判定在此会误伤）。
         std::fs::remove_file(root.join("b.py")).unwrap();
-        let (hits, truncated, _) =
-            Supervisor::search_sync_scan(&root, &re, None, &[], STRING_LITERAL_SCAN_LIMIT, false);
+        let (hits, truncated, _, _) =
+            Supervisor::search_sync_scan(&root, &re, &[], &[], STRING_LITERAL_SCAN_LIMIT, false, 0);
         assert_eq!(hits.len(), 3);
         assert!(!truncated, "50 上限内不截断");
     }
@@ -15108,8 +16821,8 @@ mod silent_failure_tests {
         )
         .unwrap();
         let re = literal_scan_regex("old_name").expect("word-boundary regex builds");
-        let (hits, truncated, _) =
-            Supervisor::search_sync_scan(&root, &re, None, &[], STRING_LITERAL_SCAN_LIMIT, false);
+        let (hits, truncated, _, _) =
+            Supervisor::search_sync_scan(&root, &re, &[], &[], STRING_LITERAL_SCAN_LIMIT, false, 0);
         assert!(!truncated);
         assert_eq!(
             hits.len(),
@@ -15645,6 +17358,7 @@ mod sweep_a3a_unit_tests {
             truncated: false,
             files_scanned: 9,
             hint: None,
+            total_matches: None,
         };
         assert_eq!(search_summary(&resp), "3 hits in 2 files");
         resp.truncated = true;
@@ -16312,5 +18026,316 @@ mod fix_p0_routing_classify_tests {
             }
             other => panic!("expected BadArgs, got {other:?}"),
         }
+    }
+
+    /// bd serena-rust-fdwb③ 接线：空 find-symbol + 无清单 root → warning 带
+    /// manifest 指引（helper 存在 ≠ wire 生效；mock wssym 回空，零真 LS）。
+    #[tokio::test]
+    async fn empty_find_symbol_on_manifest_less_root_carries_manifest_hint() {
+        let sup = Supervisor::direct().await.expect("Supervisor::direct");
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("mod.py"), "def py_foo():\n    pass\n").unwrap();
+        let session = mock_session(&[]).await;
+        inject(&sup, root, "mock", session);
+
+        let (hits, warnings, _) = sup
+            .tool_find_symbol(root, "zzz_no_such", 5, Some("mock"))
+            .await
+            .expect("mock wssym 回空是成功调用");
+        assert!(hits.is_empty(), "mock wssym 应为空: {hits:?}");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("no project manifest") && w.contains("--lang")),
+            "无清单空结果必须带 manifest 指引; warnings={warnings:?}"
+        );
+    }
+}
+
+/// 错误分类契约回归（bd serena-rust-jjn4 / w1pp / 4fnm）：spawn 确定性分流 +
+/// NotInstalled 文案分化 + LS RPC 错的工具层归类。
+#[cfg(test)]
+mod error_contract_tests {
+    use super::*;
+
+    /// bd serena-rust-w1pp S3：确定性 spawn 失败判据——「装不上」类文案命中
+    /// （本平台无产物 / InvalidSpec / 二进制不在 PATH），瞬态类不命中。
+    #[test]
+    fn deterministic_launch_failure_matches_message_shapes() {
+        // 确定性：本平台无产物（ls-registry no_artifact_error 的实机文案）。
+        assert!(launch_failure_is_deterministic(
+            "language server `taplo` has no published artifact for platform \
+             `windows-x86_64` — this platform is not supported for this language \
+             (not a missing installation); either use a language whose server ships \
+             for this platform, or register your own build with \
+             `serena-cli ls-use toml <absolute-path-to-ls-binary>`"
+        ));
+        // 确定性：规格无效（ls-registry install 表损坏文案）。
+        assert!(launch_failure_is_deterministic(
+            "[sqls]: install=download but no download table (InvalidSpec)"
+        ));
+        // 确定性：二进制不在 PATH（ls-adapters PATH 探测文案）。
+        assert!(launch_failure_is_deterministic(
+            "language server `rust-analyzer` not found in PATH; install_hint: run \
+             `serena-cli install rust`"
+        ));
+        // 瞬态：进程起不来 / 资源不足 / 握手失败——重试可能收敛，禁归确定性。
+        assert!(!launch_failure_is_deterministic(
+            "os error 5: access is denied spawning process"
+        ));
+        assert!(!launch_failure_is_deterministic(
+            "handshake timed out after 30s waiting for initialize response"
+        ));
+    }
+
+    /// bd serena-rust-w1pp S3b：NOT_INSTALLED 前缀按错误类分化 + 注册指引去重。
+    #[test]
+    fn not_installed_message_prefix_and_guidance_dedup() {
+        // 永久类（本平台无产物）禁说 "not installed"——与 hint 自述的
+        // "not a missing installation" 自相矛盾。
+        let unavailable = not_installed_message(
+            "toml",
+            "language server `taplo` has no published artifact for platform \
+             `windows-x86_64` (not a missing installation); register your own build \
+             with `serena-cli ls-use toml <absolute-path-to-ls-binary>`",
+        );
+        assert!(
+            unavailable.starts_with("language server for `toml` unavailable: "),
+            "{unavailable}"
+        );
+        assert!(!unavailable.contains("not installed"), "{unavailable}");
+        // hint 已带 ls-use 具体指引 → 尾部禁再追加泛化注册句（去重）。
+        assert_eq!(unavailable.matches("ls-use").count(), 1, "{unavailable}");
+
+        // Missing 类（真没装）保持 "not installed" 措辞；hint 无指引时追加注册句。
+        let missing = not_installed_message("cpp", "install LLVM clangd");
+        assert!(missing.contains("not installed"), "{missing}");
+        assert!(missing.contains("serena-cli ls-use"), "{missing}");
+    }
+
+    /// bd serena-rust-w1pp S3：确定性 spawn 失败经 `session_for` → NotInstalled 类
+    /// （wire LS_NOT_INSTALLED，非 retryable），且**禁**进 failure memo（memo 的
+    /// stop-all 重试指引会把永久错说成瞬态）。真机路径：toml 走 servers.toml
+    /// download 表，本平台无产物 → `launch_failure_is_deterministic` 命中。
+    #[tokio::test]
+    async fn deterministic_launch_failure_maps_not_installed_and_skips_memo() {
+        // 守卫 1：toml 被用户 external-servers.toml 覆盖时行为随用户配置走，
+        // 本测试只锁内置表契约。
+        if ls_registry::config::spec_source("toml") == Some("external") {
+            println!("skipped: toml 被 external-servers.toml 覆盖，非内置表契约");
+            return;
+        }
+        // 守卫 2：本平台有 toml 产物时失败走「未安装」可恢复类（进 memo 是既有
+        // 正确行为），确定性分流断言不适用。
+        let Some((_, spec)) = ls_registry::config::spec_for("toml") else {
+            panic!("toml 条目在内置 servers.toml 内");
+        };
+        if ls_registry::config::platform_artifact_available(
+            spec,
+            ls_runtime::deps::Os::current(),
+            ls_runtime::deps::Arch::current(),
+        ) {
+            println!("skipped: 本平台有 toml 产物，确定性失败路径不适用");
+            return;
+        }
+        let sup = Supervisor::direct().await.expect("supervisor");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let err = sup
+            .session_for(root, "toml")
+            .await
+            .expect_err("本平台无 toml 产物 → 必失败");
+        let ToolError::NotInstalled { language, hint } = &err else {
+            panic!("确定性失败应归 NotInstalled（LS_NOT_INSTALLED 桶），got: {err:?}");
+        };
+        assert_eq!(language, "toml");
+        assert!(hint.contains("has no published artifact"), "{hint}");
+        // 禁 retryable 的 Launch（LS_SPAWN_FAILED）出口——那会诱导 agent 无效重试。
+        assert!(
+            !matches!(err, ToolError::Launch(_)),
+            "确定性失败禁映射为 retryable LS_SPAWN_FAILED"
+        );
+        // 确定性路径禁进 memo（memo 键用 canonical root，与 session_for 内部一致）。
+        let memo_root = Supervisor::key(root, "toml").root;
+        assert!(
+            sup.failure_memo_check(&memo_root, "toml").is_none(),
+            "永久错进 memo 会把 stop-all 重试指引错误外泄"
+        );
+    }
+
+    /// bd serena-rust-jjn4 S1：LS `-32603` + 位置语义 → BAD_ARGS +
+    /// reason=position_out_of_range（坐标 1-based 回显，禁外泄 LineCol 噪音）；
+    /// 非位置语义的真内部错维持 RPC_ERROR。
+    #[test]
+    fn position_oob_rpc_classifies_bad_args_with_reason() {
+        let args = serde_json::json!({ "file": "src/lib.rs", "line": 999998, "col": 0 });
+        let err = classify_rpc_error(
+            "hover",
+            &args,
+            ToolError::Core(CoreError::Rpc {
+                code: -32603,
+                message: "Invalid offset LineCol { line: 999998, col: 0 }".into(),
+            }),
+        );
+        let ToolError::BadArgsWithReason {
+            detail,
+            reason,
+            candidates,
+        } = err
+        else {
+            panic!("位置越界应归类 BadArgsWithReason");
+        };
+        assert_eq!(reason, "position_out_of_range");
+        assert!(candidates.is_none());
+        assert!(
+            detail.contains("position or range out of bounds"),
+            "{detail}"
+        );
+        assert!(detail.contains("src/lib.rs"), "{detail}");
+        assert!(detail.contains("line 999999"), "1-based 坐标回显: {detail}");
+        assert!(
+            !detail.contains("LineCol"),
+            "禁外泄 LS 内部结构体: {detail}"
+        );
+
+        // 真内部错（非位置语义的 -32603）维持原样（RPC_ERROR 家族）。
+        let internal = classify_rpc_error(
+            "hover",
+            &args,
+            ToolError::Core(CoreError::Rpc {
+                code: -32603,
+                message: "internal error: index lock poisoned".into(),
+            }),
+        );
+        assert!(matches!(internal, ToolError::Core(CoreError::Rpc { .. })));
+    }
+
+    /// bd serena-rust-4fnm S5：能力型工具遇 `-32601`（LS 不实现此方法）→ 既有
+    /// 「该 LS 不实现此方法」BAD_ARGS 出口（ct::unsupported 话术），禁裸 RPC_ERROR。
+    #[test]
+    fn capability_tool_method_not_found_maps_unsupported() {
+        let err = classify_rpc_error(
+            "document-link",
+            &serde_json::json!({ "file": "src/lib.rs" }),
+            ToolError::Core(CoreError::Rpc {
+                code: -32601,
+                message: "unhandled method textDocument/documentLink".into(),
+            }),
+        );
+        let ToolError::BadArgs { detail } = &err else {
+            panic!("能力缺失应走 ct::unsupported 的 BAD_ARGS 出口，got: {err:?}");
+        };
+        assert!(
+            detail.starts_with("language server does not support document-link"),
+            "{detail}"
+        );
+    }
+}
+
+/// bd serena-rust-mffe：workspace 级响应附可选 `project_root`（canonical 绝对路径）；
+/// 文件级工具与数组型响应不附。全走 fs_tools 本地链路（batch-read / read-file /
+/// list-dir），零 LS 依赖恒真跑，不依赖 mock_ls。
+#[cfg(test)]
+mod project_root_visibility_tests {
+    use super::*;
+
+    async fn sup_with_fixture() -> (Supervisor, tempfile::TempDir) {
+        let sup = Supervisor::direct().await.expect("Supervisor::direct");
+        let tmp = tempfile::TempDir::new().expect("TempDir::new");
+        tokio::fs::write(tmp.path().join("a.rs"), "fn main() {}\n")
+            .await
+            .expect("write fixture");
+        (sup, tmp)
+    }
+
+    #[tokio::test]
+    async fn workspace_response_carries_canonical_project_root() {
+        let (sup, tmp) = sup_with_fixture().await;
+        let root = tmp.path().to_string_lossy().to_string();
+        let v = sup
+            .execute_tool("batch-read", &root, json!({ "files": ["a.rs"] }), None)
+            .await
+            .expect("batch-read ok");
+        let canon = dunce::canonicalize(tmp.path()).expect("canonicalize");
+        assert_eq!(
+            v["project_root"],
+            json!(canon.display().to_string()),
+            "workspace 级响应须含 canonical project_root: {v}"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_level_response_omits_project_root() {
+        let (sup, tmp) = sup_with_fixture().await;
+        let root = tmp.path().to_string_lossy().to_string();
+        let v = sup
+            .execute_tool("read-file", &root, json!({ "file": "a.rs" }), None)
+            .await
+            .expect("read-file ok");
+        assert!(
+            v.get("project_root").is_none(),
+            "文件级响应不得附 project_root: {v}"
+        );
+    }
+
+    /// 数组型 workspace 响应（overview 默认 / find-file / list-dir）无法加键
+    /// → 缺省省略，wire 不变。
+    #[tokio::test]
+    async fn array_shaped_workspace_response_omits_project_root() {
+        let (sup, tmp) = sup_with_fixture().await;
+        let root = tmp.path().to_string_lossy().to_string();
+        let v = sup
+            .execute_tool("list-dir", &root, json!({ "path": "." }), None)
+            .await
+            .expect("list-dir ok");
+        assert!(v.is_array(), "list-dir 响应应为数组: {v}");
+        assert!(
+            v.get("project_root").is_none(),
+            "数组型响应不得附 project_root: {v}"
+        );
+    }
+}
+
+/// bd serena-rust-fdwb③：manifest 判据纯函数契约（不触 LS）。
+#[cfg(test)]
+mod manifest_missing_hint_tests {
+    use super::*;
+
+    #[test]
+    fn hint_fires_only_without_manifest_and_names_all_manifests_and_lang_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mod.py"), "def py_foo():\n    pass\n").unwrap();
+        let hint = manifest_missing_hint(dir.path()).expect("无清单 → Some");
+        for anchor in [
+            "find-symbol",
+            "Cargo.toml",
+            "package.json",
+            "pyproject.toml",
+            "go.mod",
+            ".csproj",
+            "--lang",
+        ] {
+            assert!(hint.contains(anchor), "hint 缺锚 `{anchor}`: {hint}");
+        }
+
+        // 任一精确名清单在场 → None（正常工程语境不加提示）。
+        for manifest in ["Cargo.toml", "package.json", "pyproject.toml", "go.mod"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(manifest), "x").unwrap();
+            std::fs::write(dir.path().join("mod.py"), "def py_foo():\n    pass\n").unwrap();
+            assert!(
+                manifest_missing_hint(dir.path()).is_none(),
+                "{manifest} 在场必须抑制 hint"
+            );
+        }
+        // csproj（glob 形态）同样算清单；大小写不敏感（Windows FS 口径）。
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("App.CSPROJ"), "<Project/>").unwrap();
+        std::fs::write(dir.path().join("m.cs"), "class M {}\n").unwrap();
+        assert!(
+            manifest_missing_hint(dir.path()).is_none(),
+            "csproj（含大写扩展名）在场必须抑制 hint"
+        );
     }
 }

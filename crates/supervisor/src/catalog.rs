@@ -4,7 +4,7 @@
 //! - 不破坏现有 wire / args 透传 —— catalog 是 read-time 校验 / 给 caller 看 schema 的，
 //!   不是 write-time 反序列化门控（保持 `serde_json::Value` 自由 args 透传）。
 //! - `tests/catalog.rs` 集成测试断言：(a) catalog 与 `execute_tool` match 分支一致；
-//!   (b) catalog 包含所有 44 个工具。CI 失败即人工补。
+//!   (b) catalog 包含所有 54 个工具。CI 失败即人工补。
 //!
 //! JSON Schema 风格：`args` 是对象，键 = 参数名；值含 `type`（string/number/bool/object/array）、
 //! `required`（bool）、可选 `default`（JSON 字面量）、可选 `description`。
@@ -12,9 +12,9 @@
 //! ponytail：若未来工具参数需要更复杂校验（如条件必填），再升级 schema 引擎；
 //! 当前 flat 列表 + 触发穷举对齐已经覆盖全部已知调用方。
 
-// crate-level `#![recursion_limit = "512"]`（lib.rs）已为 json! 44 嵌套打开余量。
+// crate-level `#![recursion_limit = "512"]`（lib.rs）已为 json! 54 嵌套打开余量。
 
-/// 返回 44 个工具的 RPC 参数 catalog。`Value::Object` → 可被任何 caller 序列化。
+/// 返回 54 个工具的 RPC 参数 catalog。`Value::Object` → 可被任何 caller 序列化。
 pub fn catalog() -> serde_json::Value {
     serde_json::json!({
         "$schema": "https://json-schema.org/draft-07/schema#",
@@ -288,7 +288,10 @@ pub fn catalog() -> serde_json::Value {
                 "args": {
                     "name_pattern": {"type": "string", "required": true},
                     "path_glob": {"type": "string", "required": false},
-                    "max_results": {"type": "number", "required": false, "default": 200, "description": "bd z0kg: absent → SERENA_DEFAULT_MAX_ITEMS env when set"}
+                    "max_results": {"type": "number", "required": false, "default": 200, "description": "bd z0kg: absent → SERENA_DEFAULT_MAX_ITEMS env when set"},
+                    "hidden": {"type": "bool", "required": false, "default": false, "description": "bd serena-rust-v4tg: true → include dot-prefixed hidden files/dirs (built-in ignore table still applies)"},
+                    "no_ignore": {"type": "bool", "required": false, "default": false, "description": "bd serena-rust-v4tg: escape hatch, bypass .gitignore/.ignore family (hidden and built-in ignore dirs still excluded, mirrors search)"},
+                    "type": {"type": "array", "required": false, "default": [], "description": "bd serena-rust-v4tg: extension filter, repeatable, OR (e.g. [\"rs\"]; leading dot tolerated, case-insensitive)"}
                 }
             },
             "find-referencing-symbols": {
@@ -393,6 +396,18 @@ pub fn catalog() -> serde_json::Value {
                     "end_line": {"type": "number", "required": true, "description": "1-based inclusive"},
                     "expected_hash": {"type": "string", "required": false},
                     "expected_version": {"type": "number", "required": false, "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime"}
+                }
+            },
+            "fuzzy-edit": {
+                "args": {
+                    "file": {"type": "string", "required": true, "description": "repo-relative path"},
+                    "old_string": {"type": "string", "required": true, "description": "text to replace; must match uniquely (EOL-normalized, then whitespace-fuzzy) unless replace_all"},
+                    "new_string": {"type": "string", "required": true, "description": "replacement; fuzzy hits get re-indented to the host anchor line, EOL follows the host dominant line ending"},
+                    "replace_all": {"type": "bool", "required": false, "default": false, "description": "replace every occurrence (response carries replacements count); without it >1 occurrence rejects with a hit list"},
+                    "exact": {"type": "bool", "required": false, "default": false, "description": "disable the fuzzy-whitespace layer (strict byte match only)"},
+                    "expected_hash": {"type": "string", "required": false, "description": "hash from last read-file; mismatch rejects with WRITE_CONFLICT"},
+                    "expected_version": {"type": "number", "required": false, "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime"},
+                    "format_on_write": {"type": "bool", "required": false, "default": false, "description": "bd ou83: run textDocument/formatting on the file after a successful write and apply edits to disk"}
                 }
             },
             "create-text-file": {

@@ -51,7 +51,7 @@ use serde_json::{Value, json};
 
 use crate::{
     LanguageId, LanguageServerAdapter, ProjectCtx, ProjectRootSlot, RequestHooks,
-    not_installed_error, which_no_unc,
+    not_installed_error, ts_crash, which_no_unc,
 };
 
 /// 主 LS 就绪探针超时（documentSymbol 对真实 .svelte）。
@@ -81,6 +81,36 @@ const INDEXING_PROGRESS_TIMEOUT: Duration = Duration::from_secs(30);
 /// ponytail: 上游无上限全扫；200 之后放弃（跳过文件仅影响 references 召回，不崩），
 /// 懒式按需打开等真撞上大仓库再说。
 const MAX_SVELTE_FILES: usize = 200;
+
+/// 伴生 TS 会话 didOpen languageId per-file 覆盖（↖ mirror: svelte_language_server.py
+/// @abb0a0f0 `SvelteTypeScriptServer._get_language_id_for_file` ↖ mirror: @0a86d3ec
+/// —— .tsx/.jsx 用 *react id（#2066/#1436：plain id 让 JSX 按 TS 解析，symbol range
+/// 在首个多行 JSX 表达式处静默截断）；.svelte 以 "svelte" 打开激活 plugin（错值 =
+/// plugin 不生效，跨文件语义静默缺失）；JS 家族落 "javascript"，其余（.ts 系）用
+/// 基础值 "typescript"（set_language_id）兜底）。单测锁字面量。
+const COMPANION_LANGUAGE_IDS: &[(&str, &str)] = &[
+    ("svelte", "svelte"),
+    ("tsx", "typescriptreact"),
+    ("jsx", "javascriptreact"),
+    ("js", "javascript"),
+    ("mjs", "javascript"),
+    ("cjs", "javascript"),
+];
+
+/// 主会话 didOpen languageId per-file 覆盖（↖ mirror: 主 LS
+/// `_get_language_id_for_file`@abb0a0f0 + @0a86d3ec；TS_EXT→"typescript"、
+/// JS_EXT→"javascript"、tsx/jsx→*react，基础值 "svelte" 由 supervisor 注入 —— 主 LS
+/// 会打开用户查询的 ts/js 文档，宿主语言 id 打开会被插件当模板破解析）。
+const MAIN_LANGUAGE_IDS: &[(&str, &str)] = &[
+    ("ts", "typescript"),
+    ("tsx", "typescriptreact"),
+    ("mts", "typescript"),
+    ("cts", "typescript"),
+    ("js", "javascript"),
+    ("jsx", "javascriptreact"),
+    ("mjs", "javascript"),
+    ("cjs", "javascript"),
+];
 
 /// 当前会话项目 root 表（per-project 键化，bd serena-rust-4y6）。adapter 是零字段
 /// 单例存不了实例状态 —— 会话级数据放静态槽，由 supervisor::session_for 在
@@ -336,31 +366,16 @@ impl LanguageServerAdapter for SvelteAdapter {
         .map_err(|e| {
             anyhow::anyhow!("companion typescript-language-server handshake failed: {e}")
         })?;
-        // didOpen languageId 按扩展名分派（↖ mirror `SvelteTypeScriptServer
-        // ._get_language_id_for_file`）：.svelte 以 "svelte" 打开激活 plugin（错值 =
-        // plugin 不生效，跨文件语义静默缺失）；JS 系以 "javascript"；ts/tsx 系用基础
-        // 值 "typescript"（上游无 typescriptreact 分支，Δ astro）。
+        // didOpen languageId 按扩展名分派（表见 COMPANION_LANGUAGE_IDS 镜像注）。
         companion.set_language_id("typescript");
-        companion.set_language_id_for_extensions(&[
-            ("svelte", "svelte"),
-            ("js", "javascript"),
-            ("jsx", "javascript"),
-            ("mjs", "javascript"),
-            ("cjs", "javascript"),
-        ]);
-        // 主会话同样按扩展名分派（↖ mirror 主 LS `_get_language_id_for_file`：
-        // TS_EXT→"typescript"、JS_EXT→"javascript"，基础值 "svelte" 由 supervisor 注入
-        // —— 主 LS 会打开用户查询的 ts/js 文档，宿主语言 id 打开会被插件当模板破解析）。
-        session.set_language_id_for_extensions(&[
-            ("ts", "typescript"),
-            ("tsx", "typescript"),
-            ("mts", "typescript"),
-            ("cts", "typescript"),
-            ("js", "javascript"),
-            ("jsx", "javascript"),
-            ("mjs", "javascript"),
-            ("cjs", "javascript"),
-        ]);
+        companion.set_language_id_for_extensions(COMPANION_LANGUAGE_IDS);
+        // ↖ mirror: typescript_language_server.py@abb0a0f0 crash 检测（#1848；上游
+        // SvelteTypeScriptServer 继承 TS 基类机制）：伴生 tsls 的 tsserver 异常退出
+        // 只有 window/logMessage(Error) 自报一条路。消费方 = typescript adapter 的
+        // cross-file waiter（伴生会话 language_id 归 typescript 门路由）。
+        ts_crash::arm(&companion);
+        // 主会话同样按扩展名分派（表见 MAIN_LANGUAGE_IDS 镜像注）。
+        session.set_language_id_for_extensions(MAIN_LANGUAGE_IDS);
 
         // 2. 双向 configuration 应答 + 主 LS 的 applyEdit 拒绝（↖ mirror
         //    `workspace_apply_edit_handler` 回 {applied:false}）。
@@ -435,7 +450,12 @@ impl LanguageServerAdapter for SvelteAdapter {
 
     /// 跨文件引用查询前的索引等待（伴生 TS 会话与 typescript.rs 是同一 lsp-core
     /// `Session` `$/progress` 机制 —— astro.rs 同源复制）。
-    async fn wait_for_cross_file_index(&self, session: &lsp_core::session::Session) {
+    async fn wait_for_cross_file_index(
+        &self,
+        session: &std::sync::Arc<lsp_core::session::Session>,
+    ) {
+        // 本 waiter 服务主 svelte LS（上游 SolidLanguageServer 系，无 tsserver crash
+        // 面）；伴生 tsls 的 crash 记录由 typescript adapter 的 waiter 消费。
         let completed = if session.take_cross_file_first_query() {
             session
                 .wait_indexing_start_or_completion(INDEXING_PROGRESS_TIMEOUT, INDEXING_START_GRACE)
@@ -466,6 +486,34 @@ fn probe_uri_for_svelte(root: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ↖ mirror: 上游 test_jsx_language_ids.py 同款回归面（#2066/#1436）——主/伴生
+    /// 两表映射回退在 CI 即红，无需真 LS。
+    #[test]
+    fn svelte_tsx_jsx_use_react_language_ids_in_both_sessions() {
+        for (table, label) in [
+            (COMPANION_LANGUAGE_IDS, "companion"),
+            (MAIN_LANGUAGE_IDS, "main"),
+        ] {
+            let id_of = |ext: &str| table.iter().find(|(e, _)| *e == ext).map(|(_, id)| *id);
+            assert_eq!(id_of("tsx"), Some("typescriptreact"), "{label}: tsx");
+            assert_eq!(id_of("jsx"), Some("javascriptreact"), "{label}: jsx");
+            assert_eq!(id_of("js"), Some("javascript"), "{label}: js 不受影响");
+            // .ts：主表显式 "typescript"；伴生表无条目 → 基础值 "typescript"
+            //（set_language_id）兜底——两路语义等价，形态按表实况断言。
+            if label == "main" {
+                assert_eq!(id_of("ts"), Some("typescript"), "{label}: ts 显式条目");
+            } else {
+                assert_eq!(id_of("ts"), None, "{label}: ts 落基础值兜底");
+            }
+        }
+        // 伴生专属：.svelte 必须以宿主语言 id 打开（plugin 激活前提）。
+        assert_eq!(
+            COMPANION_LANGUAGE_IDS.iter().find(|(e, _)| *e == "svelte"),
+            Some(&("svelte", "svelte")),
+            "companion: .svelte 激活 plugin"
+        );
+    }
 
     #[test]
     fn patch_writes_tsdk_and_svelte_flags() {

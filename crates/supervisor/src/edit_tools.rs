@@ -99,11 +99,126 @@ async fn locate_symbol(
     }
 }
 
+/// 行尾归一（`\r\n` → `\n`）+ 「归一 byte 偏移 → 原 byte 偏移」映射。
+///
+/// map 长度 = 归一串长度 + 1；`map[k]` = 归一串第 k 字节对应的原串偏移，
+/// `map[归一长度]` = 原串长度（命中区间右端映射回原串用）。
+///
+/// bd serena-rust-scyg（GH#11）：needle 匹配必须对行尾不敏感——CRLF 宿主配 LF
+/// needle（及反向）命中不了，是「行尾不匹配被误报成并发写冲突」的根因。
+fn normalize_eol_map(text: &str) -> (String, Vec<usize>) {
+    let mut out = String::with_capacity(text.len());
+    let mut map: Vec<usize> = Vec::with_capacity(text.len() + 1);
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c == '\r' && chars.peek().is_some_and(|(_, c)| *c == '\n') {
+            chars.next(); // CRLF 折成单个 LF
+            out.push('\n');
+            map.push(i);
+            continue;
+        }
+        // 其余码点整段复制；map 与归一串字节下标一一对应（多字节码点逐字节登记）。
+        for k in 0..c.len_utf8() {
+            map.push(i + k);
+        }
+        out.push(c);
+    }
+    map.push(text.len());
+    (out, map)
+}
+
+/// 行尾归一（`\r\n` → `\n`），不带偏移映射（needle 侧 / 写入文本侧用）。
+fn normalize_eol(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
+/// needle 的行（去首尾空白、丢空行）是否与宿主区域逐行连续对得上。
+///
+/// 用来区分 needle 失配的两种成因（bd serena-rust-scyg / GH#11）：
+/// 行内容对得上但形态（行尾 / 缩进 / 空行）不同 → 调用方 needle 形态错；
+/// 行内容也对不上 → 盘上内容确实变了（并发写）。
+fn lines_layout_match(body: &str, needle: &str) -> bool {
+    let hay: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let pat: Vec<&str> = needle
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    !pat.is_empty() && hay.windows(pat.len()).any(|w| w == pat)
+}
+
+/// 插入文本归一（bd serena-rust-scyg GH#11 + serena-rust-5n5z GH#7①）。
+///
+/// - 缩进：`auto_indent_text` 既有语义不变（第 2..n 行按 host 缩进补齐，首行原样）；
+/// - 行尾：内部行尾统一到宿主主导行尾（先折 LF 再展开，防 `\r\r\n`）；
+/// - 行内续写（内容以空白开头）= 调用方明示「接在当前行」，不改行结构（既有语义）；
+/// - 连行（尾）：插入内容缺尾换行且宿主后续内容不另起一行时补一个宿主行尾——否则
+///   插入的注释/代码会与宿主后续 token 连成一行（注释行连行吞后续 token = 零编译错
+///   纯丢语义）。宿主后续内容已另起一行时不补（补了只多出空行）。
+/// - 连行（头）：插入点在宿主行尾（前文未收行）且内容非行内续写时补一个头换行，让
+///   插入块独占一行（否则 `…}// note` 注释与宿主前一行连成一行）。头换行在
+///   auto_indent **之前**补 —— 插入块既已独占一行，其首行也应拿到 host 缩进
+///   （`auto_indent_text` 自身语义未动：它仍按「第 2..n 行补齐、首行原样」工作）。
+///
+/// `preceding` / `following` = 插入点前后紧邻的宿主内容。
+fn prepare_insert_text(
+    text: &str,
+    host_eol: &str,
+    indent: &str,
+    auto_indent: bool,
+    preceding: &str,
+    following: &str,
+) -> String {
+    // 先折成 LF 再跑 auto_indent：缩进判定按行首空白，与行尾风格无关。
+    let mut lf = normalize_eol(text);
+    let inline = lf.starts_with([' ', '\t']);
+    // 宿主后续内容仍在当前行（插入点在行中）——此时不拆宿主行结构。
+    let following_mid_line = !following.is_empty() && !starts_with_line_break(following);
+    // 头换行：宿主前文未收行（插入块会粘在前一行代码上）且内容非行内续写。
+    if !inline
+        && !lf.is_empty()
+        && !preceding.is_empty()
+        && !ends_with_line_break(preceding)
+        && !following_mid_line
+    {
+        lf.insert(0, '\n');
+    }
+    let indented = if auto_indent {
+        auto_indent_text(&lf, indent)
+    } else {
+        lf
+    };
+    let mut out = indented.replace('\n', host_eol);
+    // 尾换行：宿主后续内容不另起一行时补一行尾，防插入内容吞掉宿主后续 token。
+    if !inline && !out.is_empty() && !out.ends_with('\n') && following_mid_line {
+        out.push_str(host_eol);
+    }
+    out
+}
+
+/// 串是否以行尾字符开头（`\n` 或 `\r`）。
+fn starts_with_line_break(s: &str) -> bool {
+    s.starts_with('\n') || s.starts_with('\r')
+}
+
+/// 串是否以行尾字符结尾（`\n` 或 `\r`）——「内容是否已收行」判据。
+fn ends_with_line_break(s: &str) -> bool {
+    s.ends_with('\n') || s.ends_with('\r')
+}
+
 /// 在 `text` 内 `[range.start, range.end]` 范围内，定位 `needle` 唯一出现处 byte 范围。
 /// 返回 (start_byte, end_byte) 在 text 内的绝对 byte offset。
 /// 多处命中 → BadArgs 拒改。拍板（bd serena-rust-pz4q）：默认拒改而非 replace-all
 /// 或 warning——错误强制 AI 收敛 needle 语义，warning 会被忽略重现「静默改首处」
 /// 盲测事故；`--all/--first` 旗需动 crates/cli，本票只收 supervisor 侧。
+///
+/// bd serena-rust-scyg（GH#11）：匹配与命中计数都按行尾归一口径（`\r\n`/`\r` → `\n`），
+/// 故 CRLF 宿主配 LF needle、LF 宿主配 CRLF needle 均命中；计数同口径，否则
+/// 「归一后 2 处命中」会被漏计而放行（改错处）。
 fn locate_in_range(
     path: &Path,
     text: &str,
@@ -143,15 +258,31 @@ fn locate_in_range(
         .find('\n')
         .map_or(text.len(), |i| end_byte + i);
     let body = &text[lo..hi];
-    let hit_count = body.matches(needle).count();
-    let rel = body.find(needle).ok_or_else(|| {
+    // bd serena-rust-scyg（GH#11）：匹配与命中计数同走行尾归一口径（\r\n / \r → \n）
+    // ——CRLF 宿主配 LF needle、LF 宿主配 CRLF needle 均命中；计数若不同口径，归一后
+    // 才暴露的重复命中会被漏计放行（改错处）。
+    let (norm_body, body_map) = normalize_eol_map(body);
+    let norm_needle = normalize_eol(needle);
+    let hit_count = norm_body.matches(norm_needle.as_str()).count();
+    let rel = norm_body.find(norm_needle.as_str()).ok_or_else(|| {
         // bd serena-rust-i4j：needle 在符号体内找不到 ≠ 参数错 —— 符号 range 是
         // 拿门后现解析的，此处失配说明盘上内容已被并发写改掉。报 BAD_ARGS 会
         // 误导 agent 误诊参数、盲目重试；归 WRITE_CONFLICT（重读重试语义）。
+        //
+        // bd serena-rust-scyg（GH#11）：miss 分支按成因细分 message——旧文案把
+        // 「形态不匹配（缩进/空白布局）」与「盘上内容真变了（并发写）」混成一句
+        // concurrent write，agent 会误判为并发冲突、走重读/退避/加锁的错误修复路径。
+        let reason = if lines_layout_match(body, needle) {
+            "needle not found in symbol body: the same lines are present but with different \
+             whitespace/line layout (indentation or line endings) — the file content did not \
+             change concurrently; re-read the file and pass old_text with the file's exact bytes"
+        } else {
+            "needle not found in symbol body: the file content differs from the needle — the file \
+             changed under a concurrent write; re-read the file and retry"
+        };
         EditError::WriteConflict {
             path: path.display().to_string(),
-            reason: "needle not found in symbol body (content changed under a concurrent write)"
-                .into(),
+            reason: reason.into(),
         }
     })?;
     if hit_count > 1 {
@@ -163,7 +294,10 @@ fn locate_in_range(
             ),
         });
     }
-    Ok((lo + rel, lo + rel + needle.len()))
+    // 归一串偏移 → 原串偏移（CRLF 宿主命中时命中区间含 \r，需一并切掉）。
+    let start = body_map[rel];
+    let end = body_map[rel + norm_needle.len()];
+    Ok((lo + start, lo + end))
 }
 
 /// 把 LSP Position 换算为绝对 byte offset。
@@ -255,9 +389,14 @@ pub async fn replace_text_in_symbol(
         old_text,
         session.offset_encoding(),
     )?;
+    // bd serena-rust-scyg（GH#11）：needle 归一后 LF needle 也能命中 CRLF 宿主，
+    // 写入侧同步归一到宿主主导行尾——否则替换文本自带 LF 会在 CRLF 宿主里造出
+    // mixed 行尾（与 insert-at-line / replace-lines 同一口径）。
+    let eol = dominant_eol(&content);
+    let new_text = normalize_eol(new_text).replace('\n', eol);
     let mut new_content = String::with_capacity(content.len() + new_text.len());
     new_content.push_str(&content[..lo]);
-    new_content.push_str(new_text);
+    new_content.push_str(&new_text);
     new_content.push_str(&content[hi..]);
     commit_change(session, file, root, &new_content).await?;
     Ok(fallback_note)
@@ -280,17 +419,23 @@ pub async fn insert_text_after_symbol(
     let (range, fallback_note) = locate_symbol(session, file, symbol, pos_hint).await?;
     let content = tokio::fs::read_to_string(file).await?;
     // bd bt3h：插入点在符号末尾 —— 新内容层级与 host 符号起始行一致。
-    let text = if auto_indent {
-        auto_indent_text(text, &line_indent_of(&content, range.start.line))
-    } else {
-        text.to_string()
-    };
+    let indent = line_indent_of(&content, range.start.line);
     let end_byte = pos_to_byte(
         &content,
         range.end.line,
         range.end.character,
         session.offset_encoding(),
     )?;
+    // bd serena-rust-scyg / serena-rust-5n5z：行尾跟随宿主主导行尾 + 不与宿主后续
+    // 内容连行（补尾换行 / 独占一行）。
+    let text = prepare_insert_text(
+        text,
+        dominant_eol(&content),
+        &indent,
+        auto_indent,
+        &content[..end_byte],
+        &content[end_byte..],
+    );
     let new_content = format!("{}{}{}", &content[..end_byte], text, &content[end_byte..]);
     let (end_line, end_col) = end_line_col(&new_content, end_byte + text.len());
     commit_change(session, file, root, &new_content).await?;
@@ -313,17 +458,24 @@ pub async fn insert_text_before_symbol(
     let (range, fallback_note) = locate_symbol(session, file, symbol, pos_hint).await?;
     let content = tokio::fs::read_to_string(file).await?;
     // bd bt3h：插入点在符号起始行前 —— 新内容与 host 符号同层级。
-    let text = if auto_indent {
-        auto_indent_text(text, &line_indent_of(&content, range.start.line))
-    } else {
-        text.to_string()
-    };
+    let indent = line_indent_of(&content, range.start.line);
     let start_byte = pos_to_byte(
         &content,
         range.start.line,
         range.start.character,
         session.offset_encoding(),
     )?;
+    // bd serena-rust-scyg / serena-rust-5n5z：行尾跟随宿主主导行尾 + 不与宿主后续
+    // 内容连行（补尾换行）——插入内容缺尾换行会把符号首行粘成一行（注释行连行吞
+    // 后续 token = 零编译错纯丢语义）。
+    let text = prepare_insert_text(
+        text,
+        dominant_eol(&content),
+        &indent,
+        auto_indent,
+        &content[..start_byte],
+        &content[start_byte..],
+    );
     let new_content = format!(
         "{}{}{}",
         &content[..start_byte],
@@ -645,6 +797,325 @@ pub async fn delete_lines(
     .await
 }
 
+// ============ fuzzy-edit：文件全域内容寻址唯一性替换（bd serena-rust-294o）============
+//
+// omp edit 语义吸收（local/research-omp-tools-gap.md §3）：与符号级三件套 / 行级
+// 三件套并列的第三种编辑寻址——内容锚。AI 手里是刚读过的文本片段，不想算行号
+// 也不想先 find-symbol。唯一命中才改；多命中拒改列候选（bd pz4q 家族）；零命中
+// 拒改附空白归一最近候选；replace_all 全部替换。写管线全走行级公共链路
+// （写门 → ensure_open → hash 对账 → recorded_write → didChange）。
+
+/// fuzzy-edit 多命中候选 / 最近候选预览的展示条数上限（AMBIGUITY_CANDIDATES_SHOWN
+/// 同款防刷屏）。
+const FUZZY_HITS_SHOWN: usize = 5;
+
+/// 单处命中：原文 byte span + 1-based (line, col) + 所在行文本（候选文案用）。
+struct FuzzyHit {
+    start: usize,
+    end: usize,
+    line: u32,
+    col: u32,
+    head: String,
+}
+
+/// 串内 byte 偏移 → 1-based (line, col)（col 按 Unicode 字符计，与 end_line_col 同口径）。
+fn line_col_at(text: &str, byte: usize) -> (u32, u32) {
+    let upto = &text[..byte];
+    let line = upto.matches('\n').count() + 1;
+    let line_start = upto.rfind('\n').map_or(0, |i| i + 1);
+    let col = upto[line_start..].chars().count() + 1;
+    (line as u32, col as u32)
+}
+
+/// byte 偏移所在行的行文本（去行尾换行与尾随空白）。
+fn line_text_at(text: &str, byte: usize) -> String {
+    let start = text[..byte].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[byte..].find('\n').map_or(text.len(), |i| byte + i);
+    text[start..end].trim_end().to_string()
+}
+
+/// 逐行空白归一：trim + 丢空行（与 lines_layout_match 同一 canonical，不另造第二种）。
+fn trimmed_nonempty_lines(text: &str) -> Vec<&str> {
+    text.split('\n')
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// 非空行的公共空白前缀（空行不参与）；字节级前缀比较，空白只含空格/tab。
+fn common_ws_prefix(text: &str) -> String {
+    let mut common = String::new();
+    let mut first = true;
+    for l in text.split('\n') {
+        if l.trim().is_empty() {
+            continue;
+        }
+        let ws = &l[..l.len() - l.trim_start().len()];
+        if first {
+            common = ws.to_string();
+            first = false;
+        } else {
+            let n = common
+                .bytes()
+                .zip(ws.bytes())
+                .take_while(|(a, b)| a == b && (a == &b' ' || a == &b'\t'))
+                .count();
+            common.truncate(n);
+        }
+        if common.is_empty() {
+            break;
+        }
+    }
+    common
+}
+
+/// 以首个命中宿主行的缩进落位 new_string（omp 语义：模糊匹配用于定位，替换内容按
+/// 锚点上下文缩进）。剥掉 new_string 自身公共缩进后重挂 host 缩进，保留相对层级；
+/// 空行保持空行；行尾统一宿主主导行尾。输出不带尾行尾——span 外宿主的换行状态原样保留。
+fn reindent_replacement(new_lf: &str, host_indent: &str, eol: &str) -> String {
+    let common = common_ws_prefix(new_lf);
+    let segs: Vec<&str> = new_lf.split('\n').collect();
+    let mut out = String::with_capacity(new_lf.len() + host_indent.len());
+    for (i, l) in segs.iter().enumerate() {
+        // 尾随 \n 的伪空段：span 外宿主换行状态原样保留，不在此补尾行尾。
+        // 内部空行是真实内容行，保留为空行。
+        if i + 1 == segs.len() && l.is_empty() {
+            continue;
+        }
+        if i > 0 {
+            out.push_str(eol);
+        }
+        if l.trim().is_empty() {
+            continue;
+        }
+        let body = l.strip_prefix(common.as_str()).unwrap_or(l);
+        out.push_str(host_indent);
+        out.push_str(body);
+    }
+    out
+}
+
+/// 模糊命中窗：归一行序列（trim+丢空行）的连续等窗，原文 byte span（整行内容，
+/// 不含末行换行符——宿主该处换行状态原样保留）。窗推进跳过已命中行（与精确层
+/// find 逐命中前进同纪律：重叠窗会造成 span 交叠、拼接撕裂）。
+fn fuzzy_hit_windows(norm_text: &str, pat: &[&str]) -> Vec<FuzzyHit> {
+    let mut hits = Vec::new();
+    if pat.is_empty() {
+        return hits;
+    }
+    // (归一后行文本, 行 idx 0-based, 行内容起始 byte, 行内容 byte 长度)
+    let mut lines: Vec<(&str, usize, usize, usize)> = Vec::new();
+    let mut off = 0usize;
+    for (idx, raw) in norm_text.split('\n').enumerate() {
+        let t = raw.trim();
+        if !t.is_empty() {
+            lines.push((t, idx, off, raw.len()));
+        }
+        off += raw.len() + 1;
+    }
+    let mut i = 0usize;
+    while i + pat.len() <= lines.len() {
+        if lines[i..i + pat.len()]
+            .iter()
+            .zip(pat)
+            .all(|((l, ..), p)| *l == *p)
+        {
+            let first = &lines[i];
+            let last = &lines[i + pat.len() - 1];
+            hits.push(FuzzyHit {
+                start: first.2,
+                end: last.2 + last.3,
+                line: first.1 as u32 + 1,
+                col: 1,
+                head: first.0.to_string(),
+            });
+            i += pat.len();
+        } else {
+            i += 1;
+        }
+    }
+    hits
+}
+
+/// 多命中拒改（bd pz4q 家族：拒改而非 warning——warning 会被忽略重现「静默改首处」
+/// 盲测事故）。候选 = 1-based 行:列 + 行文本。
+fn multi_hit_error(label: &str, hits: &[FuzzyHit], fuzzy: bool) -> EditError {
+    let mut msg = format!(
+        "old_string matches {} times in {label}{}; refine old_string or pass replace_all. hits:",
+        hits.len(),
+        if fuzzy {
+            " (whitespace-normalized)"
+        } else {
+            ""
+        },
+    );
+    for h in hits.iter().take(FUZZY_HITS_SHOWN) {
+        msg.push_str(&format!("\n  {}:{}: {}", h.line, h.col, h.head));
+    }
+    if hits.len() > FUZZY_HITS_SHOWN {
+        msg.push_str(&format!("\n  … +{} more", hits.len() - FUZZY_HITS_SHOWN));
+    }
+    EditError::BadArgs { detail: msg }
+}
+
+/// 零命中拒改（bd i4j 家族：WRITE_CONFLICT = 重读重试语义）+ 空白归一最近候选
+/// （相似度 = 窗内逐行 trim 相等行数 / pattern 行数，取首个最高分）。
+fn miss_error(label: &str, norm_text: &str, norm_old: &str, exact: bool) -> EditError {
+    let lines = trimmed_nonempty_lines(norm_text);
+    let pat = trimmed_nonempty_lines(norm_old);
+    let mode = if exact {
+        "strict byte match (exact=true)"
+    } else {
+        "not even with whitespace normalization"
+    };
+    let reason = if pat.len() > lines.len() {
+        format!(
+            "old_string not found in {label} ({mode}); the file has fewer content lines than \
+             old_string; re-read the file and retry"
+        )
+    } else {
+        let mut best = (0usize, 0usize);
+        for i in 0..=lines.len() - pat.len() {
+            let score = lines[i..i + pat.len()]
+                .iter()
+                .zip(&pat)
+                .filter(|(l, p)| *l == *p)
+                .count();
+            if score > best.1 {
+                best = (i, score);
+            }
+        }
+        let preview = lines[best.0..best.0 + pat.len()]
+            .iter()
+            .take(FUZZY_HITS_SHOWN)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" | ");
+        format!(
+            "old_string not found in {label} ({mode}); closest whitespace-normalized match at \
+             lines {}..{} ({} of {} lines): {preview}; re-read the file and retry",
+            best.0 + 1,
+            best.0 + pat.len(),
+            best.1,
+            pat.len(),
+        )
+    };
+    EditError::WriteConflict {
+        path: label.to_string(),
+        reason,
+    }
+}
+
+/// fuzzy-edit 纯函数内核：定位（L1 精确 / L2 空白模糊）+ 唯一性裁决 + 替换。
+/// 返回 (新全文, 替换处数)。无 LS 依赖。错误面：
+/// - old_string 无非空白内容 → BadArgs；
+/// - 多命中且未 replace_all → BadArgs（候选清单，pz4q 家族）；
+/// - 零命中 → WriteConflict（重读重试，i4j 家族；附最近候选 + 相似度）。
+///
+/// 匹配口径：精确层按行尾归一（GH#11 纪律，CRLF/LF 双向互通，计数同口径防漏计）；
+/// 模糊层对行首缩进 / 行尾空白 / 空行不敏感（与 lines_layout_match 同一 canonical）。
+pub(crate) fn apply_fuzzy_edit(
+    label: &str,
+    text: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+    exact: bool,
+) -> EditResult<(String, usize)> {
+    if old.trim().is_empty() {
+        return Err(EditError::BadArgs {
+            detail: "old_string must contain non-whitespace content".into(),
+        });
+    }
+    let eol = dominant_eol(text);
+    let (norm_text, map) = normalize_eol_map(text);
+    let norm_old = normalize_eol(old);
+    let new_lf = normalize_eol(new);
+
+    // ---- L1 精确层：归一口径字节 substring（omp edit 高频形态：逐字节一致）。----
+    let mut hits: Vec<FuzzyHit> = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = norm_text[from..].find(norm_old.as_str()) {
+        let s = from + rel;
+        let e = s + norm_old.len();
+        let (line, col) = line_col_at(&norm_text, s);
+        hits.push(FuzzyHit {
+            start: map[s],
+            end: map[e],
+            line,
+            col,
+            head: line_text_at(text, map[s]),
+        });
+        from = e;
+    }
+    if !hits.is_empty() {
+        if hits.len() > 1 && !replace_all {
+            return Err(multi_hit_error(label, &hits, false));
+        }
+        // 写入侧归一到宿主主导行尾（与 replace-text-in-symbol GH#11 同口径，防 mixed）。
+        let replacement = new_lf.replace('\n', eol);
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0usize;
+        for h in &hits {
+            out.push_str(&text[last..h.start]);
+            out.push_str(&replacement);
+            last = h.end;
+        }
+        out.push_str(&text[last..]);
+        return Ok((out, hits.len()));
+    }
+
+    // ---- L2 模糊层：整行 trim 归一等窗（--exact 关闭）。----
+    if !exact {
+        let pat = trimmed_nonempty_lines(&norm_old);
+        let fuzzy = fuzzy_hit_windows(&norm_text, &pat);
+        if !fuzzy.is_empty() {
+            if fuzzy.len() > 1 && !replace_all {
+                return Err(multi_hit_error(label, &fuzzy, true));
+            }
+            // 窗 span 是归一串偏移 → 经 map 映射回原文偏移再切（命中区间含 \r 一并换掉）。
+            let mut out = String::with_capacity(text.len());
+            let mut last = 0usize;
+            for w in &fuzzy {
+                let s = map[w.start];
+                let e = map[w.end];
+                out.push_str(&text[last..s]);
+                let ws_len = text[s..].len() - text[s..].trim_start().len();
+                let host_indent = &text[s..s + ws_len];
+                out.push_str(&reindent_replacement(&new_lf, host_indent, eol));
+                last = e;
+            }
+            out.push_str(&text[last..]);
+            return Ok((out, fuzzy.len()));
+        }
+    }
+
+    // ---- 零命中：拒改 + 最近候选。----
+    Err(miss_error(label, &norm_text, &norm_old, exact))
+}
+
+/// `fuzzy-edit`：文件全域内容寻址唯一性替换（omp edit 语义吸收，bd serena-rust-294o）。
+/// 返回替换处数。走行级写事务公共链路（写门 → ensure_open → hash 对账 →
+/// recorded_write → didChange），WRITE_TOOLS 登记 → dry-run / undo / expected_version
+/// 白得。
+#[allow(clippy::too_many_arguments)]
+pub async fn fuzzy_edit(
+    session: &Arc<Session>,
+    root: &Path,
+    file: &Path,
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+    exact: bool,
+    expected_hash: Option<&str>,
+) -> EditResult<usize> {
+    let label = file.display().to_string();
+    line_edit(session, root, file, expected_hash, |t| {
+        apply_fuzzy_edit(&label, t, old_text, new_text, replace_all, exact)
+    })
+    .await
+}
+
 // 抑制未使用 Position 警告（备扩展）。
 #[allow(dead_code)]
 fn _force_use_position(_p: Position) -> PathBuf {
@@ -883,5 +1354,364 @@ mod tests {
         let (lo, hi) =
             locate_in_range(path, text1, range, "helper", "a - 1", OffsetEncoding::Utf16).unwrap();
         assert_eq!(&text1[lo..hi], "a - 1");
+    }
+
+    // ============ bd serena-rust-scyg（GH#11）· serena-rust-5n5z（GH#7①）============
+
+    /// S1①：CRLF 宿主 + LF 拼的 needle 必须命中（GH#11 现象 2：此前必报
+    /// WRITE_CONFLICT，agent 误走重读/退避路径）。
+    #[test]
+    fn needle_matches_crlf_host_with_lf_needle() {
+        let path = Path::new("crlf_host.py");
+        let text = "def f():\r\n    return x - y\r\n";
+        let range = lsp_types::Range {
+            start: Position::new(0, 0),
+            end: Position::new(1, 16),
+        };
+        let (lo, hi) = locate_in_range(
+            path,
+            text,
+            range,
+            "f",
+            "return x - y",
+            OffsetEncoding::Utf16,
+        )
+        .unwrap();
+        // 命中的必须是宿主原始字节切片（含 \r），替换时整段换掉。
+        assert_eq!(&text[lo..hi], "return x - y");
+        // 跨行 needle：命中区间必须含宿主原始 \r\n（否则替换后残留半个行尾）。
+        let text2 = "def f():\r\n    x = 1\r\n    return x\r\n";
+        let range2 = lsp_types::Range {
+            start: Position::new(0, 0),
+            end: Position::new(2, 12),
+        };
+        let (lo2, hi2) = locate_in_range(
+            path,
+            text2,
+            range2,
+            "f",
+            "x = 1\n    return x",
+            OffsetEncoding::Utf16,
+        )
+        .unwrap();
+        assert_eq!(&text2[lo2..hi2], "x = 1\r\n    return x");
+    }
+
+    /// S1②：LF 宿主 + CRLF 拼的 needle 同样命中（归一是双侧的：needle 侧的 \r\n
+    /// 也折成 \n，否则反向仍打不中）。
+    #[test]
+    fn needle_matches_lf_host_with_crlf_needle() {
+        let path = Path::new("lf_host.py");
+        let text = "def f():\n    x = 1\n    return x\n";
+        let range = lsp_types::Range {
+            start: Position::new(0, 0),
+            end: Position::new(2, 12),
+        };
+        let (lo, hi) = locate_in_range(
+            path,
+            text,
+            range,
+            "f",
+            "x = 1\r\n    return x",
+            OffsetEncoding::Utf16,
+        )
+        .unwrap();
+        assert_eq!(&text[lo..hi], "x = 1\n    return x");
+    }
+
+    /// S1③：归一后才暴露的多命中仍拒改——计数与匹配必须同口径，否则「归一后 2 处
+    /// 命中」会被漏计放行（改错处）。
+    #[test]
+    fn needle_multi_hit_after_normalization_still_rejected() {
+        let path = Path::new("twohit.py");
+        // 同一段两行文本出现两次：第一次 CRLF、第二次 LF。原始字节口径 needle
+        // （含 \n）只命中 LF 那 1 处；归一口径命中 2 处 → 必须按 2 处拒改。
+        let text = "x = 1\r\ny = 2\r\nx = 1\ny = 2\n";
+        let range = lsp_types::Range {
+            start: Position::new(0, 0),
+            end: Position::new(3, 5),
+        };
+        let err = locate_in_range(
+            path,
+            text,
+            range,
+            "f",
+            "x = 1\ny = 2",
+            OffsetEncoding::Utf16,
+        )
+        .unwrap_err();
+        let EditError::BadArgs { detail } = &err else {
+            panic!("归一后多命中必须 BadArgs 拒改: {err:?}")
+        };
+        assert!(
+            detail.contains("2 times"),
+            "detail 必须含归一后命中数: {detail}"
+        );
+    }
+
+    /// S2④：miss 分支两类 message 必须可区分——「行尾/缩进形态不匹配」（文件没变，
+    /// 是 needle 形态错）与「盘上内容真变了（并发写）」分开报，agent 才能走对修复路径。
+    #[test]
+    fn needle_miss_messages_distinguish_layout_vs_concurrent_change() {
+        let path = Path::new("miss.py");
+        let range = lsp_types::Range {
+            start: Position::new(0, 0),
+            end: Position::new(2, 12),
+        };
+        let text = "def f():\n    x = 1\n    return x\n";
+        // (a) 行内容对得上、缩进形态不同（tab vs 4 空格）→ 形态不匹配（文件未并发变更）。
+        let err = locate_in_range(
+            path,
+            text,
+            range,
+            "f",
+            "def f():\n\tx = 1\n    return x",
+            OffsetEncoding::Utf16,
+        )
+        .unwrap_err();
+        let EditError::WriteConflict { reason, .. } = &err else {
+            panic!("miss 仍走 WriteConflict（不新增 wire 码）: {err:?}")
+        };
+        assert!(
+            reason.contains("whitespace/line layout") && !reason.contains("concurrent write"),
+            "形态不匹配文案必须与并发变更区分: {reason}"
+        );
+        // (b) 内容确实不在盘上 → 并发写文案。
+        let err2 = locate_in_range(
+            path,
+            text,
+            range,
+            "f",
+            "return z - q",
+            OffsetEncoding::Utf16,
+        )
+        .unwrap_err();
+        let EditError::WriteConflict {
+            reason: reason2, ..
+        } = &err2
+        else {
+            panic!("miss 仍走 WriteConflict: {err2:?}")
+        };
+        assert!(
+            reason2.contains("concurrent write"),
+            "真并发文案必须可区分: {reason2}"
+        );
+        assert_ne!(reason, reason2, "两类 message 必须不同");
+    }
+
+    /// S3⑤ / S4：insert-text 行尾跟随宿主主导行尾 + 不与宿主后续内容连行
+    /// （GH#7①：注释行连行吞后续 token = 零编译错纯丢语义）。
+    #[test]
+    fn insert_text_follows_host_eol_and_does_not_join_line() {
+        // CRLF 宿主：插入内容行尾跟随宿主（LF → CRLF），缺尾换行且宿主后续内容不另起
+        // 一行时补宿主行尾——不与宿主后续 token 连行。
+        let out = prepare_insert_text(
+            "// note\n// note2",
+            "\r\n",
+            "    ",
+            true,
+            "}\r\n",
+            "int after = 1;\r\n",
+        );
+        assert_eq!(out, "// note\r\n    // note2\r\n");
+        // 纯 CRLF：不得混入裸 LF。
+        assert!(
+            !out.replace("\r\n", "").contains('\n'),
+            "mixed 行尾: {out:?}"
+        );
+        // LF 宿主：内容自带 \r\n 折平为 \n（防 \r\r\n）。
+        let out = prepare_insert_text("// a\r\n// b", "\n", "    ", true, "}\n", "x;\n");
+        assert_eq!(out, "// a\n    // b\n");
+        // 头换行：宿主前文未收行（插入块会粘在前一行代码上）→ 补头换行使插入块独占一行。
+        let out = prepare_insert_text("// tail", "\n", "", true, "int x = 1;", "\nint y = 2;\n");
+        assert_eq!(out, "\n// tail");
+        // 行内续写（内容以空白开头）= 调用方明示接在当前行 → 不动行结构（既有语义）。
+        let out = prepare_insert_text(" // tail", "\n", "", true, "int x = 1;", "\nint y = 2;\n");
+        assert_eq!(out, " // tail");
+    }
+
+    /// S4⑥：既有 `auto_indent_text` 缩进行为不变（第 2..n 行按 host 缩进补齐，
+    /// 首行原样，已带缩进/空行不动）——本次改动只加行尾归一，不动缩进语义。
+    #[test]
+    fn auto_indent_behavior_unchanged() {
+        // 首行原样（它接在插入点所在行），第 2..n 行按 host 缩进补齐。
+        assert_eq!(auto_indent_text("a\nb", "    "), "a\n    b");
+        // 已带 host 缩进的行不重复缩进；更深缩进不动。
+        assert_eq!(auto_indent_text("a\n    b", "    "), "a\n    b");
+        assert_eq!(auto_indent_text("a\n        b", "    "), "a\n        b");
+        // 空行不动。
+        assert_eq!(auto_indent_text("a\n\nb", "    "), "a\n\n    b");
+        // host 无缩进时原样返回。
+        assert_eq!(auto_indent_text("a\nb", ""), "a\nb");
+    }
+
+    // ============ fuzzy-edit（bd serena-rust-294o）============
+
+    /// L1 精确唯一命中：逐字节替换，行内部分命中只换命中切片。
+    #[test]
+    fn fuzzy_edit_unique_exact_hit_replaces() {
+        let text = "fn a() {\n    alpha();\n}\nfn b() {\n    beta();\n}\n";
+        let (out, n) =
+            apply_fuzzy_edit("f.rs", text, "alpha();", "gamma();", false, false).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(out, "fn a() {\n    gamma();\n}\nfn b() {\n    beta();\n}\n");
+    }
+
+    /// 精确多命中：拒改 + 候选清单（1-based 行:列 + 行文本）；replace_all 放行并计数。
+    #[test]
+    fn fuzzy_edit_multi_hit_rejected_with_candidates_replace_all_counts() {
+        let text = "let x = 1;\nfn a() { debug(x); }\nfn b() { debug(x); }\n";
+        let err = apply_fuzzy_edit("f.rs", text, "debug(x);", "", false, false).unwrap_err();
+        let EditError::BadArgs { detail } = &err else {
+            panic!("多命中必须 BadArgs 拒改: {err:?}")
+        };
+        assert!(detail.contains("2 times"), "detail 必须含命中数: {detail}");
+        assert!(detail.contains("2:10"), "候选必须含行:列: {detail}");
+        assert!(detail.contains("3:10"), "候选必须含两处: {detail}");
+        assert!(
+            detail.contains("replace_all"),
+            "话术必须指路 replace_all: {detail}"
+        );
+        // 空串 new = 删除命中片段（omp 语义合法）。
+        let (out, n) =
+            apply_fuzzy_edit("f.rs", text, "debug(x);", "trace(x);", true, false).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(
+            out,
+            "let x = 1;\nfn a() { trace(x); }\nfn b() { trace(x); }\n"
+        );
+    }
+
+    /// 零命中：拒改（WRITE_CONFLICT 家族，i4j 重读重试语义）+ 空白归一最近候选
+    /// 含相似度（1/2 = 窗内两行只有一行对上）。
+    #[test]
+    fn fuzzy_edit_zero_hit_reports_nearest_candidate() {
+        let text = "fn a() {\n    alpha(1);\n    beta(2);\n}\n";
+        let err = apply_fuzzy_edit("f.rs", text, "alpha(3);\n    beta(2);", "x", false, false)
+            .unwrap_err();
+        let EditError::WriteConflict { path, reason } = &err else {
+            panic!("零命中必须 WriteConflict 拒改: {err:?}")
+        };
+        assert_eq!(path, "f.rs");
+        assert!(reason.contains("closest"), "必须给最近候选: {reason}");
+        assert!(reason.contains("lines 2..3"), "候选必须含行区间: {reason}");
+        assert!(reason.contains("1 of 2 lines"), "必须含相似度: {reason}");
+    }
+
+    /// 模糊层：needle 缩进/行尾空白与宿主不同 → 命中；替换内容按宿主缩进落位。
+    /// 落位规则 = 基座对齐 + 相对层级保留（delta 语义）：needle 里 beta 比 alpha
+    /// 深 4 格，输出保持深 4 格（host 基座 8 + 4）——needle 的内部结构是调用方
+    /// 意图，模糊层只修正基座；「均匀丢基座缩进」的还原场景逐字节复原。
+    #[test]
+    fn fuzzy_edit_reindents_replacement_to_host_indent() {
+        let text = "def f():\n    if x:\n        alpha = 1\n        beta = 2\n";
+        let old = "alpha = 1\n    beta = 2\n";
+        let new = "alpha = 10\n    beta = 20\n";
+        let (out, n) = apply_fuzzy_edit("f.py", text, old, new, false, false).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(
+            out,
+            "def f():\n    if x:\n        alpha = 10\n            beta = 20\n"
+        );
+        // 对照：needle/new 同为顶格同层（均匀丢缩进形态）→ 整块还原 host 缩进。
+        let old_flat = "alpha = 1\nbeta = 2\n";
+        let new_flat = "alpha = 10\nbeta = 20\n";
+        let (out2, n2) = apply_fuzzy_edit("f.py", text, old_flat, new_flat, false, false).unwrap();
+        assert_eq!(n2, 1);
+        assert_eq!(
+            out2,
+            "def f():\n    if x:\n        alpha = 10\n        beta = 20\n"
+        );
+    }
+
+    /// 模糊层对空行不敏感（trim+丢空行，与 lines_layout_match 同 canonical）：
+    /// needle 无空行、宿主有空行照样命中；替换 span 整行替换且不吞宿主换行。
+    #[test]
+    fn fuzzy_edit_matches_across_blank_line_differences() {
+        let text = "a = 1\n\nb = 2\nc = 3\n";
+        let old = "a = 1\nb = 2\n";
+        let (out, n) = apply_fuzzy_edit("f.py", text, old, "a = 0\nb = 0\n", false, false).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(out, "a = 0\nb = 0\nc = 3\n");
+    }
+
+    /// 模糊层多命中同样拒改（候选按窗首行标注，whitespace-normalized 措辞区分层）。
+    #[test]
+    fn fuzzy_edit_fuzzy_multi_hit_rejected() {
+        let text = "fn a():\n    alpha = 1\n    beta = 2\n\nfn b():\n    alpha = 1\n    beta = 2\n";
+        let err =
+            apply_fuzzy_edit("f.py", text, "alpha = 1\nbeta = 2\n", "x", false, false).unwrap_err();
+        let EditError::BadArgs { detail } = &err else {
+            panic!("模糊多命中必须 BadArgs 拒改: {err:?}")
+        };
+        assert!(detail.contains("2 times"), "{detail}");
+        assert!(detail.contains("whitespace-normalized"), "{detail}");
+    }
+
+    /// CRLF 双向：LF needle 命中 CRLF 宿主（精确层），写入侧归一宿主主导行尾
+    /// 文件保持纯 CRLF；模糊层同（GH#11 归一口径 + dominant_eol）。
+    #[test]
+    fn fuzzy_edit_crlf_host_lf_needle_writes_pure_crlf() {
+        let text = "int a = 1;\r\nint b = 2;\r\n";
+        let (out, n) =
+            apply_fuzzy_edit("f.c", text, "int b = 2;\n", "int b = 9;\n", false, false).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(out, "int a = 1;\r\nint b = 9;\r\n");
+        assert!(
+            !out.replace("\r\n", "").contains('\n'),
+            "mixed 行尾: {out:?}"
+        );
+        let text2 = "def f():\r\n    if x:\r\n        alpha = 1\r\n        beta = 2\r\n";
+        let (out2, n2) = apply_fuzzy_edit(
+            "f2.py",
+            text2,
+            "alpha = 1\nbeta = 2\n",
+            "alpha = 10\nbeta = 20\n",
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(n2, 1);
+        assert_eq!(
+            out2,
+            "def f():\r\n    if x:\r\n        alpha = 10\r\n        beta = 20\r\n"
+        );
+    }
+
+    /// --exact：关模糊层——空白差异形态直接拒改；同一 needle 开模糊层则命中。
+    #[test]
+    fn fuzzy_edit_exact_flag_disables_fuzzy_layer() {
+        let text = "def f():\n    alpha = 1\n    beta = 2\n";
+        let err =
+            apply_fuzzy_edit("f.py", text, "alpha = 1\nbeta = 2\n", "x", false, true).unwrap_err();
+        assert!(
+            matches!(err, EditError::WriteConflict { .. }),
+            "exact=true 模糊层关闭必须拒改: {err:?}"
+        );
+        let (_, n) =
+            apply_fuzzy_edit("f.py", text, "alpha = 1\nbeta = 2\n", "x", false, false).unwrap();
+        assert_eq!(n, 1);
+    }
+
+    /// 纯空白 old_string = 参数错（无语义可寻址）；replace_all 开着但零命中仍拒改。
+    #[test]
+    fn fuzzy_edit_blank_old_and_zero_hit_all_rejected() {
+        let err = apply_fuzzy_edit("f.rs", "a\n", "\n\n", "x", false, false).unwrap_err();
+        assert!(
+            matches!(err, EditError::BadArgs { .. }),
+            "纯空白 old_string 必须参数错: {err:?}"
+        );
+        let err = apply_fuzzy_edit("f.rs", "a\nb\n", "zzz", "x", true, false).unwrap_err();
+        assert!(
+            matches!(err, EditError::WriteConflict { .. }),
+            "replace_all 零命中仍拒改（不是静默 0 改）: {err:?}"
+        );
+    }
+
+    /// WRITE_TOOLS 登记 = dry-run 预览 / WAL undo / expected_version 守卫 / 写后诊断
+    /// 四件白得件的共同开关——漏登记则四件全部静默失效。
+    #[test]
+    fn fuzzy_edit_registered_as_write_tool() {
+        assert!(crate::undo::WRITE_TOOLS.contains(&"fuzzy-edit"));
     }
 }

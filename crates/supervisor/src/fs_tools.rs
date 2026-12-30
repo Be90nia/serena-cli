@@ -354,6 +354,20 @@ pub fn list_dir(
     Ok(out)
 }
 
+/// `find_file` 行为旗标（bd serena-rust-v4tg）。`Default` = 既有行为（hidden
+/// 恒排除、`.ignore` 族恒尊重、无扩展名过滤）——零值时结果与旧签名逐字节一致。
+#[derive(Debug, Default, Clone)]
+pub struct FindFileOptions {
+    /// 包含点开头的隐藏文件/目录。`should_ignore` 表仍生效（`.git/` 等内置
+    /// 噪音表项不因本旗进结果——hidden 全关曾放 `.git/` 内部文件污染结果）。
+    pub hidden: bool,
+    /// 绕过 `.gitignore` / `.ignore` 族（对齐 search `--no-ignore` 语义：
+    /// hidden 与内置 ignore 表仍生效，逃生本身不放隐藏与构建产物进结果）。
+    pub no_ignore: bool,
+    /// 按扩展名过滤（如 `rs`；容忍前导点；大小写不敏感；多值 OR）。
+    pub types: Vec<String>,
+}
+
 /// 按文件名 glob 跨目录找文件。
 ///
 /// - `name_pattern`：glob 风格（`*` `?` `[...]`）。**含通配符时按相对 root 的
@@ -361,11 +375,13 @@ pub fn list_dir(
 ///   `src/*.rs` 限一层）；**纯文件名**（无 `*?[{:}`）保持任意深度文件名匹配。
 /// - `path_glob`：可选，匹配相对 root 的文件路径；
 /// - `max_results`：默认 200。
+/// - `opts`：`hidden` / `no_ignore` / `types` 行为旗标（bd serena-rust-v4tg）。
 pub fn find_file(
     root: &Path,
     name_pattern: &str,
     path_glob: Option<&str>,
     max_results: usize,
+    opts: &FindFileOptions,
 ) -> FsResult<Vec<String>> {
     let canon_root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let pattern = glob::Pattern::new(name_pattern).map_err(|e| FsError::Glob {
@@ -387,7 +403,16 @@ pub fn find_file(
         None => None,
     };
     let mut out = Vec::new();
-    let walker = filtered_walker(&canon_root);
+    let mut walker = filtered_walker(&canon_root);
+    if opts.no_ignore {
+        // 对齐 search --no-ignore（杠精 cv1e 同款语义）：standard_filters 关
+        // gitignore 族后显式重开 hidden——逃生本身不解锁隐藏，--hidden 才是
+        // hidden 的单独开关（两旗可叠加）。
+        walker.standard_filters(false).parents(false).hidden(true);
+    }
+    if opts.hidden {
+        walker.hidden(false);
+    }
     for entry in walker.build().flatten() {
         if out.len() >= max_results {
             break;
@@ -396,6 +421,18 @@ pub fn find_file(
             continue;
         }
         let abs = entry.path();
+        // bd serena-rust-v4tg：扩展名过滤（多值 OR；最廉价的判定放路径计算前）。
+        if !opts.types.is_empty() {
+            let ext = abs.extension().and_then(|e| e.to_str());
+            let hit = ext.is_some_and(|e| {
+                opts.types
+                    .iter()
+                    .any(|t| t.trim_start_matches('.').eq_ignore_ascii_case(e))
+            });
+            if !hit {
+                continue;
+            }
+        }
         let rel = abs
             .strip_prefix(&canon_root)
             .unwrap_or(abs)

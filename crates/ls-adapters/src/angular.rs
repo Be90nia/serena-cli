@@ -8,9 +8,10 @@
 //!   tsserver 插件 + tsdk）：承载 .ts/.tsx/.js/.jsx 的 documentSymbol / definition /
 //!   hover / rename / implementation / 诊断（↖ mirror 路由表 `.ts` 行）。Δ 我方把
 //!   上游「companion TS LS」直接作为 supervisor 主会话——`.ts` 语义全量对齐上游路由；
-//!   `.ts` references 上游恒走 ngserver（模板引用聚合，tsls 欠报）——我方走主 tsls，
-//!   **已知边界：跨文件 .ts 引用可能漏模板侧使用**（astro `.ts` references 走伴生
-//!   同构先例；换会话型 references 路由挂点不存在，不硬造）。
+//!   `.ts` references 上游 = ngserver + 伴生 tsls 两路并集（@6e7551c7）：ngserver
+//!   聚合模板侧使用，tsls 补跨 tsconfig/额外 workspace 使用——并集组装在
+//!   supervisor `tool_refs`（bd serena-rust-00x2①），伴生句柄经下方
+//!   [`ng_companion_session`] 递出。
 //! - **ngserver 伴生**（`@angular/language-server`）：.html 模板的 definition /
 //!   hover / references（模板表达式 @if/@for/{{ }}/[prop]/(event)）——经
 //!   [`LanguageServerAdapter::session_for_file`] 按扩展名×方法重路由。
@@ -46,8 +47,8 @@ use lsp_types::InitializeParams;
 use serde_json::{Value, json};
 
 use crate::{
-    LanguageId, LanguageServerAdapter, ProjectCtx, ProjectRootSlot, RequestHooks,
-    not_installed_error,
+    LanguageId, LanguageServerAdapter, PROBE_SKIP_DIRS, ProjectCtx, ProjectRootSlot, RequestHooks,
+    not_installed_error, ts_crash,
 };
 
 /// 四包 pin（↖ mirror `DEFAULT_ANGULAR_LANGUAGE_SERVER_VERSION` 等，禁随意改）：
@@ -71,6 +72,14 @@ const HTML_HANDSHAKE_BUDGET: Duration = Duration::from_secs(5);
 
 /// 伴生进程退出监视轮询间隔（astro 同款）。
 const WATCH_POLL: Duration = Duration::from_millis(500);
+
+/// ngserver 项目预热等待上限（↖ mirror: angular_language_server.py@abb0a0f0
+/// `NG_SERVER_READY_TIMEOUT` 30.0s）。
+const NG_WARMUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// warm-up seed 搜寻目录预算（↖ mirror: angular_language_server.py@abb0a0f0
+/// `MAX_SEED_SEARCH_DIRS` 2000）。
+const MAX_SEED_SEARCH_DIRS: usize = 2000;
 
 /// root 未设置时的退路：虚拟探针 URI。
 const PROBE_FALLBACK: &str = "file:///__angular_ready_probe__";
@@ -140,6 +149,115 @@ fn resolve_install() -> anyhow::Result<PathBuf> {
              + @angular/language-service + typescript + typescript-language-server); \
              requires node/npm on PATH",
         ))
+    }
+}
+
+/// ngserver warm-up seed 搜寻（↖ mirror: angular_language_server.py@abb0a0f0
+/// `_find_representative_source_file`，@6e7551c7 覆写）：全树任一 `tsconfig.json`
+/// 即认项目（Δ 姊妹 TS 适配器的 tsconfig-adjacent 语义——ngserver 从文件自身解析
+/// 所属 project，monorepo 里 seed 与其 tsconfig 常不同目录）；首选 `.component.ts`，
+/// 次选任意 `.ts`（排除 `.d.ts`/`.spec.ts`）；条目按名排序保逐机一致；目录预算
+/// [`MAX_SEED_SEARCH_DIRS`]。无 tsconfig → `None`（ngserver 无 project 可载，
+/// didOpen 只会烧满等待预算——上游实测 31s vs 1s）。
+/// Δ 目录跳过 = [`crate::PROBE_SKIP_DIRS`] + dot 目录 + `coverage`（上游 angular
+/// 增补集 node_modules/dist/build/coverage/.angular/.nx；dot 目录已含 .angular/.nx，
+/// node_modules/dist/build 已在 PROBE_SKIP_DIRS）。
+fn find_ng_seed(root: &Path) -> Option<PathBuf> {
+    const SEED_EXTRA_SKIP: &str = "coverage";
+    let mut stack = vec![root.to_path_buf()];
+    let mut has_tsconfig = false;
+    let mut component: Option<PathBuf> = None;
+    let mut fallback: Option<PathBuf> = None;
+    let mut scanned = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        scanned += 1;
+        for path in paths {
+            let Some(name) = path.file_name() else {
+                continue;
+            };
+            let name = name.to_string_lossy();
+            if path.is_dir() {
+                if PROBE_SKIP_DIRS.contains(&name.as_ref())
+                    || name.starts_with('.')
+                    || name == SEED_EXTRA_SKIP
+                {
+                    continue;
+                }
+                stack.push(path);
+            } else if name == "tsconfig.json" {
+                has_tsconfig = true;
+            } else if name.ends_with(".ts")
+                && !name.ends_with(".d.ts")
+                && !name.ends_with(".spec.ts")
+            {
+                if name.ends_with(".component.ts") {
+                    if component.is_none() {
+                        component = Some(path);
+                    }
+                } else if fallback.is_none() {
+                    fallback = Some(path);
+                }
+            }
+        }
+        // ↖ mirror 上游两处提前收束：component 命中且已见 tsconfig 即收；
+        // fallback 在手且预算烧完即收（纯 TS workspace 无 component 时不全树硬扫）。
+        if has_tsconfig && component.is_some() {
+            return component;
+        }
+        if has_tsconfig && fallback.is_some() && scanned >= MAX_SEED_SEARCH_DIRS {
+            tracing::info!(
+                "angular seed search stopped after {scanned} dirs; using the first plain .ts"
+            );
+            return fallback;
+        }
+    }
+    (component.or(fallback)).filter(|_| has_tsconfig)
+}
+
+/// ngserver 项目预热（↖ mirror: angular_language_server.py@abb0a0f0
+/// `_warm_up_project`，@6e7551c7）：didOpen seed 触发项目载入，等
+/// `angular/projectLoadingFinish`（≤[`NG_WARMUP_TIMEOUT`]）。finish 通知先于
+/// didOpen 注册（载入只在 didOpen 后启动，无错失窗口；tokio Notify 允许 permit
+/// 早于 waiter，先到的 finish 立即放行）。
+async fn warm_ngserver_project(ng: &std::sync::Arc<lsp_core::session::Session>, root: &Path) {
+    let Some(seed) = find_ng_seed(root) else {
+        tracing::debug!(
+            "angular warm-up: no TypeScript project under {}; skipping the ngserver project load",
+            root.display()
+        );
+        return;
+    };
+    tracing::info!(
+        "angular warm-up: opening {} to trigger the ngserver project load",
+        seed.display()
+    );
+    let loaded = std::sync::Arc::new(tokio::sync::Notify::new());
+    let flag = std::sync::Arc::clone(&loaded);
+    ng.client()
+        .on_notification("angular/projectLoadingFinish", move |_: JsonRpc| {
+            flag.notify_one();
+        });
+    if let Err(e) = ng.ensure_open(&seed).await {
+        // Δ 上游对 terminated 异常重抛（start 整体失败）；我方 ngserver 存活由
+        // watch_companion 收口（死亡 → 主 shutdown），此处只 warn 放行。
+        tracing::warn!(
+            "angular warm-up: didOpen {} failed ({e}); proceeding anyway",
+            seed.display()
+        );
+        return;
+    }
+    if tokio::time::timeout(NG_WARMUP_TIMEOUT, loaded.notified())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            "angular warm-up: ngserver project load not finished within {NG_WARMUP_TIMEOUT:?}; proceeding anyway"
+        );
     }
 }
 
@@ -229,6 +347,13 @@ fn companion_of(
         .as_ref()
         .filter(|(r, _)| r == root)
         .map(|(_, s)| std::sync::Arc::clone(s))
+}
+/// ng 伴生会话句柄（supervisor `.ts` references 并集第二路用；↖ mirror:
+/// angular_language_server.py@abb0a0f0 `request_references` 对 .ts 取
+/// ngserver+tsls 两路 @6e7551c7——并集组装在 supervisor，适配器只递句柄）。
+/// root 匹配才给（companion_of 同款防跨项目残留）；None = 伴生未起/已降级。
+pub fn ng_companion_session(root: &Path) -> Option<std::sync::Arc<lsp_core::session::Session>> {
+    companion_of(&NG_COMPANION, root)
 }
 
 /// spawn 伴生 + 独立 Session 握手（astro.rs 同款三步：Child::spawn → Session::start
@@ -322,6 +447,14 @@ impl LanguageServerAdapter for AngularAdapter {
         PROBE_ROOT.set(root);
     }
 
+    /// on_session_ready 内最坏路径（ng 握手 20s + warm-up 30s + html 握手 5s + 主
+    /// 探针 30s = 85s）必须被外层预算覆盖（bd 62z 契约；rust_analyzer.rs 同款自检
+    /// 测试）。包裹超时本身 non-fatal（supervisor warn 放行），但被砍掉的 await 点
+    /// 会让预热等内部机制失效、表象酷似功能缺失。
+    fn ready_probe_budget(&self) -> Duration {
+        Duration::from_secs(90)
+    }
+
     /// `.html` 语义重路由（↖ mirror 路由表 `.html` 行）：documentSymbol → vscode-html
     /// 伴生（ngserver 恒 -32601）；definition/hover/references → ngserver。
     /// 其余扩展名/伴生缺失 → None（调用方维持原会话）。
@@ -369,6 +502,10 @@ impl LanguageServerAdapter for AngularAdapter {
             ("mjs", "javascript"),
             ("cjs", "javascript"),
         ]);
+        // ↖ mirror: typescript_language_server.py@abb0a0f0 crash 检测接线（#1848；
+        // @187faa23 的 latch 前置由 [`Self::wait_for_cross_file_index`] 承担）——
+        // 主会话 = tsls（上游 AngularTypeScriptServer 同为 TS 基类实例，机制继承）。
+        ts_crash::arm(session);
 
         // 1) ngserver 伴生：--stdio + 双 probe 指向 install node_modules。
         //    ngserver bin 放 cmd[0]（spawn 层对 .cmd 自动 cmd /c 包装——主 tsls/html
@@ -422,6 +559,22 @@ impl LanguageServerAdapter for AngularAdapter {
             }
         };
 
+        // ngserver 会话 languageId per-file 覆盖（↖ mirror:
+        // angular_language_server.py@abb0a0f0 `AngularLanguageServer
+        // ._get_language_id_for_file` ↖ mirror: @0a86d3ec —— tsx/jsx 用 *react id，
+        // #2066/#1436；基础值 "html"（.html 模板默认）不变。下方 warm-up seed 的
+        // .ts didOpen 依赖本表按 "typescript" 打开）。
+        ng_session.set_language_id_for_extensions(&[
+            ("ts", "typescript"),
+            ("tsx", "typescriptreact"),
+            ("mts", "typescript"),
+            ("cts", "typescript"),
+            ("js", "javascript"),
+            ("jsx", "javascriptreact"),
+            ("mjs", "javascript"),
+            ("cjs", "javascript"),
+        ]);
+
         // 2) 立即登记 + 挂监视（本段无 await 点——外层 30s 包裹的取消不可能再落进
         //    「已 spawn 未登记」窗口产生孤儿）。
         //
@@ -444,6 +597,15 @@ impl LanguageServerAdapter for AngularAdapter {
         if let Some(child) = ng_child {
             watch_companion(child, session, clear_companions);
         }
+
+        // ↖ mirror: angular_language_server.py@abb0a0f0 `_warm_up_project`（@6e7551c7，
+        // #1930）：ngserver 不在 initialized 载项目——首个 didOpen 才载。不预热时
+        // projectLoadingFinish 只在首个真实查询时才到（上游实测：最早 71s、中位
+        // ~8min），首查对未解析项目执行 → 模板侧 references 静默不完整（实测 2/4
+        // callers）。启动时 didOpen seed .ts 触发载入并等 finish（≤30s），首查不再
+        // 竞速；无 tsconfig 项目跳过（无 project 可载，didOpen 只烧满预算）。
+        // 超时/失败 permissive 放行（上游同语义）。
+        warm_ngserver_project(&ng_session, &root).await;
 
         // 3) vscode-html 伴生：复用 html 门缓存（serena-cli install html 先装；
         //    未装/握手慢 → .html documentSymbol 空，non-fatal —— 上游
@@ -519,9 +681,19 @@ impl LanguageServerAdapter for AngularAdapter {
 
     /// `.ts` 跨文件首查等 tsls 的 `$/progress` 索引（typescript.rs 同款两段等待，
     /// astro.rs 先例形态）。
-    async fn wait_for_cross_file_index(&self, session: &lsp_core::session::Session) {
+    async fn wait_for_cross_file_index(
+        &self,
+        session: &std::sync::Arc<lsp_core::session::Session>,
+    ) {
         const START_GRACE: Duration = Duration::from_secs(5);
         const PROGRESS_TIMEOUT: Duration = Duration::from_secs(30);
+        // ↖ mirror: @187faa23 —— crash 检测前置于 latch（出口 Δ 见 ts_crash 模块
+        // 文档：shutdown 打 Failed，后继请求可见 Terminated）。
+        if let Some(cause) = ts_crash::take_crash(session) {
+            tracing::error!("angular tsls: {cause}; failing the session so requests error visibly");
+            session.shutdown().await;
+            return;
+        }
         let completed = if session.take_cross_file_first_query() {
             session
                 .wait_indexing_start_or_completion(PROGRESS_TIMEOUT, START_GRACE)
@@ -634,6 +806,58 @@ mod tests {
         assert!(is_html_file(Path::new("src/app/app.component.html")));
         assert!(is_html_file(Path::new("index.HTM")));
         assert!(!is_html_file(Path::new("src/main.ts")));
+    }
+
+    /// ↖ mirror: `_find_representative_source_file` 语义面——component 优先、
+    /// .spec.ts/.d.ts 排除、node_modules 跳过、逐机一致排序。
+    #[test]
+    fn ng_seed_prefers_component_and_skips_specs_and_deps() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("src/app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(dir.path().join("tsconfig.json"), "{}").unwrap();
+        std::fs::write(app.join("util.ts"), "export const u = 1;").unwrap();
+        std::fs::write(app.join("hero.component.ts"), "export class Hero {}").unwrap();
+        std::fs::write(app.join("hero.component.spec.ts"), "it('x', () => {});").unwrap();
+        let nm = dir.path().join("node_modules/pkg");
+        std::fs::create_dir_all(&nm).unwrap();
+        std::fs::write(nm.join("dep.component.ts"), "export class Dep {}").unwrap();
+        let seed = find_ng_seed(dir.path()).expect("seed");
+        assert!(
+            seed.ends_with("hero.component.ts"),
+            "component 优先于 plain .ts，node_modules 不参与: {seed:?}"
+        );
+    }
+
+    /// 无 tsconfig → None（ngserver 无 project 可载，预热只会烧满等待预算）；
+    /// 只剩 .spec.ts 也无 seed（两类排除文件不充当候选）。
+    #[test]
+    fn ng_seed_requires_tsconfig_and_excludes_spec_only_trees() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("main.ts"), "export const x = 1;").unwrap();
+        assert!(find_ng_seed(dir.path()).is_none(), "无 tsconfig 不预热");
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tsconfig.json"), "{}").unwrap();
+        std::fs::write(dir.path().join("main.spec.ts"), "it('x', () => {});").unwrap();
+        std::fs::write(dir.path().join("legacy.d.ts"), "declare const z: number;").unwrap();
+        assert!(
+            find_ng_seed(dir.path()).is_none(),
+            "仅 .spec.ts/.d.ts 的树无可用 seed"
+        );
+    }
+
+    /// 62z 契约（rust_analyzer.rs 同款）：外层 ready_probe_budget 必须覆盖
+    /// on_session_ready 内部最坏路径之和，否则慢启动被硬截断。
+    #[test]
+    fn ready_probe_budget_covers_worst_startup_path() {
+        let worst =
+            NG_HANDSHAKE_BUDGET + NG_WARMUP_TIMEOUT + HTML_HANDSHAKE_BUDGET + READY_PROBE_TIMEOUT;
+        let budget = AngularAdapter.ready_probe_budget();
+        assert!(
+            budget >= worst,
+            "ready_probe_budget {budget:?} 必须覆盖最坏启动路径 {worst:?}"
+        );
     }
 
     #[test]

@@ -34,6 +34,13 @@ use ls_runtime::install_pkg::npm_bin_path;
 const CACHE_ID: &str = "typescript_vts";
 const CACHE_VERSION: &str = "0.3.0";
 
+/// didOpen languageId per-file 覆盖（↖ mirror: vts_language_server.py@abb0a0f0
+/// `_get_language_id_for_file` ↖ mirror: @e7481319，#1993/#1436——plain typescript
+/// id 让 JSX 按 TS 解析，symbol range 在首个多行 JSX 表达式处静默截断）。
+/// .ts/.js 基础值由 supervisor 经 lsp_language_id 注入，此处只覆盖 JSX 两态。
+const LANGUAGE_ID_OVERRIDES: &[(&str, &str)] =
+    &[("tsx", "typescriptreact"), ("jsx", "javascriptreact")];
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct VtsAdapter;
 
@@ -101,6 +108,12 @@ impl LanguageServerAdapter for VtsAdapter {
     fn initialize_patches(&self, base: &mut InitializeParams) {
         patch_tsdk(base, &cached_tsdk());
     }
+
+    async fn on_server_ready(&self, session: &lsp_core::session::Session) -> anyhow::Result<()> {
+        // JSX 两态 per-file 覆盖（表见 LANGUAGE_ID_OVERRIDES 镜像注）。
+        session.set_language_id_for_extensions(LANGUAGE_ID_OVERRIDES);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -148,6 +161,16 @@ mod tests {
     fn vts_declares_type_script_family() {
         assert_eq!(VtsAdapter.id(), "vtsls");
         assert_eq!(VtsAdapter.languages(), &[LanguageId::TypeScript]);
+    }
+
+    /// ↖ mirror: 上游 test_jsx_language_ids.py 同款回归面（#1993/#1436）——映射回退
+    /// 在 CI 即红，无需真 LS。
+    #[test]
+    fn vts_tsx_jsx_use_react_language_ids() {
+        assert_eq!(
+            LANGUAGE_ID_OVERRIDES,
+            &[("tsx", "typescriptreact"), ("jsx", "javascriptreact")]
+        );
     }
 
     /// R2 spawn 修复接线（run 36670130529 实锚 os error 193）：缓存布局下

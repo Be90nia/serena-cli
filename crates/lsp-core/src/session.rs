@@ -167,14 +167,39 @@ struct ProgressRegistry {
 /// 早到通知短窗口有效，窗口外 token 命中率极低 —— 淘汰旧 key 不影响当前 wait 链路。
 const RESOLVED_CAP: usize = 8192;
 
+/// 单在飞 token 的最新进度载荷（GH#4：begin 建档 / report 更新 / end 清除）。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct InFlightProgress {
+    /// LS 自报标题（如 RA 的 "Loading" / "Indexing"）。
+    pub(crate) title: Option<String>,
+    /// LS 自报 message（如 "12/45 crates"）。
+    pub(crate) message: Option<String>,
+    /// LS 自报百分比 0-100（LSP 规范 UInteger；部分 LS 发浮点，按 0-100 收敛）。
+    pub(crate) percentage: Option<u8>,
+    /// 更新序号：snapshot 取最新更新的 token（begin/report 各自推进）。
+    pub(crate) seq: u64,
+}
+
+/// 在飞索引快照（GH#4）：active_tokens = 在飞 token 数；title/message/percentage
+/// 取自最新更新的在飞 token。无在飞索引 → tracker 返回 None。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IndexProgressSnapshot {
+    pub active_tokens: usize,
+    pub title: Option<String>,
+    pub message: Option<String>,
+    pub percentage: Option<u8>,
+}
+
 /// 跨文件索引 `$/progress` 在飞 token 跟踪器。
 ///
 /// ↖ mirror: ls.py@43ae021 TS 子类 `_active_progress_tokens` + `_indexing_complete`；
 ///           ↖ mirror: @cf54869a 修订 —— drain 语义（后续跨文件查询也等在飞索引）。
+///           ↖ mirror: Δ GH#4 —— 额外捕获 begin/report 的 title/message/percentage
+///           载荷（计数之外的进度可见性），end 同步清除。
 ///
 /// 三路信号汇入（`Session::start` 注册的 handler 写入）：`$/progress` 通知
-/// （begin 插入 / end 移除）、`window/workDoneProgress/create` 请求（LS 预告即将
-/// 上报，先于首个 begin，同样插入）。active 为空 = 无在飞索引。
+/// （begin 插入 / end 移除 / report 更新载荷）、`window/workDoneProgress/create`
+/// 请求（LS 预告即将上报，先于首个 begin，同样插入）。active 为空 = 无在飞索引。
 ///
 /// drain 等待走 `watch` channel（active 计数）而非 `Notify`：`notify_waiters`
 /// 无 permit 存储，多次触发只唤醒**当次**已存在的 waiter（`Notified` 创建后到达
@@ -182,10 +207,12 @@ const RESOLVED_CAP: usize = 8192;
 /// **多次**事件中任意一次时，不重复构造 future 就没有「迟到可感知」保证）。
 /// watch 保留最新值，`changed()` 前先 `borrow_and_update` 消费当前值，无丢失窗口。
 pub(crate) struct IndexProgressTracker {
-    /// 在飞 token 集合（begin/create 插入、end 移除；同 token 重复 begin 幂等）。
-    active: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// 在飞 token → 最新进度载荷（begin/create 插入、end 移除；重复 begin 幂等）。
+    active: std::sync::Mutex<std::collections::HashMap<String, InFlightProgress>>,
     /// active 计数变化广播。仅用 `subscribe()` 派生 receiver，构造时的 receiver 即弃。
     count_tx: tokio::sync::watch::Sender<usize>,
+    /// `seq` 分配器（最新载荷判定）。
+    seq: std::sync::atomic::AtomicU64,
     /// 首查 latch（上游 `_has_waited_for_cross_file_references`）：首次跨文件查询走
     /// start-grace 等待，后续查询只 drain 在飞 token（cf54869a 修订核心）。
     first_query_done: std::sync::atomic::AtomicBool,
@@ -195,10 +222,15 @@ impl IndexProgressTracker {
     pub(crate) fn new() -> Self {
         let (count_tx, _) = tokio::sync::watch::channel(0);
         Self {
-            active: std::sync::Mutex::new(std::collections::HashSet::new()),
+            active: std::sync::Mutex::new(std::collections::HashMap::new()),
             count_tx,
+            seq: std::sync::atomic::AtomicU64::new(0),
             first_query_done: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// `begin=true` 插入（begin/create），`begin=false` 移除（end）。计数变化即广播。
@@ -206,7 +238,7 @@ impl IndexProgressTracker {
         let count = {
             let mut active = self.active.lock().unwrap();
             if begin {
-                active.insert(token.to_string());
+                active.entry(token.to_string()).or_default();
             } else {
                 active.remove(token);
             }
@@ -220,6 +252,73 @@ impl IndexProgressTracker {
                 true
             }
         });
+    }
+
+    /// `$/progress` begin：插入在飞 token 并记录载荷（GH#4）。
+    pub(crate) fn track_begin(
+        &self,
+        token: &str,
+        title: Option<String>,
+        message: Option<String>,
+        percentage: Option<u8>,
+    ) {
+        let count = {
+            let mut active = self.active.lock().unwrap();
+            let seq = self.next_seq();
+            active.insert(
+                token.to_string(),
+                InFlightProgress {
+                    title,
+                    message,
+                    percentage,
+                    seq,
+                },
+            );
+            active.len()
+        };
+        self.count_tx.send_if_modified(|c| {
+            if *c == count {
+                false
+            } else {
+                *c = count;
+                true
+            }
+        });
+    }
+
+    /// `$/progress` report：更新载荷不改计数（token 不在飞 = end 后的越界 report，
+    /// 丢弃防残留——快照不得永久复活已结束的索引）。
+    pub(crate) fn track_report(
+        &self,
+        token: &str,
+        message: Option<String>,
+        percentage: Option<u8>,
+    ) {
+        let seq = self.next_seq();
+        let mut active = self.active.lock().unwrap();
+        let Some(p) = active.get_mut(token) else {
+            return;
+        };
+        p.message = message;
+        p.percentage = percentage;
+        p.seq = seq;
+    }
+
+    /// `$/progress` end：移除在飞 token 与载荷。
+    pub(crate) fn track_end(&self, token: &str) {
+        self.track(token, false);
+    }
+
+    /// 在飞索引快照：计数 + 最新更新 token 的载荷（GH#4）。无在飞 → None。
+    pub(crate) fn snapshot(&self) -> Option<IndexProgressSnapshot> {
+        let active = self.active.lock().unwrap();
+        let best = active.values().max_by_key(|p| p.seq)?;
+        Some(IndexProgressSnapshot {
+            active_tokens: active.len(),
+            title: best.title.clone(),
+            message: best.message.clone(),
+            percentage: best.percentage,
+        })
     }
 
     pub(crate) fn active_count(&self) -> usize {
@@ -352,6 +451,20 @@ fn progress_token_to_string(v: Option<&Value>) -> Option<String> {
         return Some(n.to_string());
     }
     None
+}
+
+/// `$/progress` value 的字符串字段（GH#4 载荷解析）。
+fn progress_opt_str(value: &Value, key: &str) -> Option<String> {
+    value.get(key).and_then(|v| v.as_str()).map(str::to_string)
+}
+
+/// `$/progress` percentage：LSP 规范 UInteger 0-100；宽容收编浮点（部分 LS 发
+/// f64），clamp 到 0-100。缺省/非法 → None。
+fn progress_opt_percentage(value: &Value) -> Option<u8> {
+    value
+        .get("percentage")
+        .and_then(|v| v.as_f64())
+        .map(|f| f.round().clamp(0.0, 100.0) as u8)
 }
 
 impl std::fmt::Debug for Session {
@@ -494,12 +607,23 @@ impl Session {
                 let Some(token) = progress_token_to_string(params.get("token")) else {
                     return;
                 };
-                // cf54869a mirror：begin 插入 / end 移除在飞索引 token（report 不改
-                // 集合）。先于 registry 段执行；两把锁（active / progress）不嵌套持有。
+                // cf54869a mirror：begin 插入 / end 移除在飞索引 token；Δ GH#4：
+                // begin/report 捕获 title/message/percentage 载荷（end 清除）。
+                // 先于 registry 段执行；两把锁（active / progress）不嵌套持有。
                 if let Some(value) = params.get("value") {
                     match value.get("kind").and_then(|k| k.as_str()) {
-                        Some("begin") => session.index_progress.track(&token, true),
-                        Some("end") => session.index_progress.track(&token, false),
+                        Some("begin") => session.index_progress.track_begin(
+                            &token,
+                            progress_opt_str(value, "title"),
+                            progress_opt_str(value, "message"),
+                            progress_opt_percentage(value),
+                        ),
+                        Some("report") => session.index_progress.track_report(
+                            &token,
+                            progress_opt_str(value, "message"),
+                            progress_opt_percentage(value),
+                        ),
+                        Some("end") => session.index_progress.track_end(&token),
                         _ => {}
                     }
                 }
@@ -537,7 +661,8 @@ impl Session {
                     if let Some(params) = msg.params.as_ref()
                         && let Some(token) = progress_token_to_string(params.get("token"))
                     {
-                        session.index_progress.track(&token, true);
+                        // create 阶段尚无载荷（title/message 随首个 begin 到达）。
+                        session.index_progress.track_begin(&token, None, None, None);
                     }
                     None
                 }
@@ -705,6 +830,12 @@ impl Session {
     /// 当前在飞索引 token 数（>0 即 tsserver 等正在后台索引）。
     pub fn index_active_progress(&self) -> usize {
         self.index_progress.active_count()
+    }
+
+    /// 在飞索引快照（GH#4）：计数 + 最新载荷；无在飞 → None。wait-ready/warm
+    /// 经 supervisor 透出为 `warmup.progress`。
+    pub fn index_progress_snapshot(&self) -> Option<IndexProgressSnapshot> {
+        self.index_progress.snapshot()
     }
 
     /// 首查 latch：首次跨文件查询 true（赢家做 start-grace 等待），此后 false。
@@ -1228,6 +1359,72 @@ mod tests {
             !t.wait_drain(Duration::from_millis(50)).await,
             "end 不到应超时返 false"
         );
+    }
+
+    // ---- GH#4：$/progress 载荷捕获（begin/report/end → snapshot）----
+
+    #[test]
+    fn snapshot_captures_begin_then_report_payload() {
+        let t = IndexProgressTracker::new();
+        t.track_begin("t1", Some("Indexing".into()), None, Some(10));
+        let s = t.snapshot().expect("begin 后应有快照");
+        assert_eq!(s.active_tokens, 1);
+        assert_eq!(s.title.as_deref(), Some("Indexing"));
+        assert_eq!(s.percentage, Some(10));
+        assert!(s.message.is_none());
+
+        t.track_report("t1", Some("12/45 crates".into()), Some(26));
+        let s = t.snapshot().expect("report 后应有快照");
+        assert_eq!(s.message.as_deref(), Some("12/45 crates"));
+        assert_eq!(s.percentage, Some(26));
+        assert_eq!(
+            s.title.as_deref(),
+            Some("Indexing"),
+            "report 保留 begin title"
+        );
+    }
+
+    #[test]
+    fn snapshot_none_after_end_and_stray_report_discarded() {
+        let t = IndexProgressTracker::new();
+        t.track_begin("t1", Some("Loading".into()), None, None);
+        t.track_end("t1");
+        assert!(
+            t.snapshot().is_none(),
+            "end 后无在飞索引，快照必须为 None（残留 = 永久陈旧进度）"
+        );
+        // end 后的越界 report：不得复活载荷（否则快照永久陈旧）。
+        t.track_report("t1", Some("stale".into()), Some(99));
+        assert!(t.snapshot().is_none());
+    }
+
+    #[test]
+    fn snapshot_picks_latest_token_by_seq() {
+        let t = IndexProgressTracker::new();
+        t.track_begin("a", Some("Loading".into()), Some("1/2".into()), None);
+        t.track_begin("b", Some("Indexing".into()), Some("7/9".into()), Some(70));
+        let s = t.snapshot().expect("两在飞 token");
+        assert_eq!(s.active_tokens, 2);
+        assert_eq!(
+            s.title.as_deref(),
+            Some("Indexing"),
+            "最新更新的 token 胜出"
+        );
+        assert_eq!(s.message.as_deref(), Some("7/9"));
+    }
+
+    #[test]
+    fn progress_opt_percentage_clamps_and_accepts_float() {
+        let v = serde_json::json!({ "percentage": 55 });
+        assert_eq!(progress_opt_percentage(&v), Some(55));
+        let v = serde_json::json!({ "percentage": 33.6 });
+        assert_eq!(progress_opt_percentage(&v), Some(34));
+        let v = serde_json::json!({ "percentage": 150 });
+        assert_eq!(progress_opt_percentage(&v), Some(100), "越界收敛到 100");
+        let v = serde_json::json!({ "percentage": "x" });
+        assert_eq!(progress_opt_percentage(&v), None);
+        let v = serde_json::json!({});
+        assert_eq!(progress_opt_percentage(&v), None);
     }
 
     // ---- bd 62z：握手段预算独立解析 ----

@@ -38,6 +38,7 @@ pub mod jdtls;
 pub mod jedi_server;
 pub mod json;
 pub mod nextflow;
+pub mod path_probe;
 pub mod powershell;
 pub mod project_root;
 pub mod pyre_server;
@@ -48,6 +49,7 @@ pub mod sass;
 pub mod scala;
 pub mod svelte;
 pub mod symbol_quirks;
+pub mod ts_crash;
 pub mod ty_server;
 pub mod typescript;
 pub mod vts;
@@ -924,7 +926,15 @@ pub trait LanguageServerAdapter: Send + Sync {
     ///           跨文件查询静默返回空/部分结果。
     /// 默认空实现：不跟踪 `$/progress` 的 LS 直接放行。等待/超时不报错 —— 超时由
     /// 实现方 warn 后放行（上游 permissive 行为），请求自身超时兜底。
-    async fn wait_for_cross_file_index(&self, _session: &lsp_core::session::Session) {}
+    /// ↖ mirror: typescript_language_server.py@abb0a0f0（@187faa23 同理适用于实现方）
+    /// —— TS 家族实现必须先查 [`ts_crash::take_crash`] 再进等待（crash 后跨文件
+    /// 查询恒空伪装成功）。参数取 `&Arc<Session>`：ts_crash 按会话指针身份记账
+    /// （`&Session` 无法还原 Arc 做身份比对）。
+    async fn wait_for_cross_file_index(
+        &self,
+        _session: &std::sync::Arc<lsp_core::session::Session>,
+    ) {
+    }
 
     /// references 请求发请求前的 LS 特异前置（↖ mirror 上游 `_send_references_request`
     /// 的子类 override 前半，如 nextflow 的强制扫描 + documentSymbol 同步）。
@@ -1024,6 +1034,19 @@ pub(crate) fn which_no_unc(name: &str) -> Option<PathBuf> {
         }
         return Some(found);
     }
+    // bd serena-rust-yv7z：常见安装目录兜底（pipx bin dir · pip --user 的 Python
+    // Scripts · CARGO_HOME）——生态表（ecosystem_bin_dirs）没有这三处，而 uv/pipx/
+    // pip 装的 LS 正落于此（盲测实录 pyright 落 `%USERPROFILE%\.local\bin`、
+    // gopls 落 `%GOPATH%\bin`）。命中即用，用户不必先 `ls-use` 注册。
+    let common_hits = path_probe::find_in_common_dirs(name, &path_probe::searched_dirs());
+    if let Some(first) = common_hits.first() {
+        let found = dunce::canonicalize(first).unwrap_or_else(|_| first.clone());
+        eprintln!(
+            "[hint] discovered `{name}` at {} (common install dir; used for new launches)",
+            found.display()
+        );
+        return Some(found);
+    }
     None
 }
 
@@ -1107,8 +1130,50 @@ pub fn which_path(name: &str) -> Option<PathBuf> {
 }
 
 /// `launch_info` 找不到目标时的标准错误：`LS_NOT_INSTALLED` 语义（ARCH §6.3）。
+///
+/// bd serena-rust-yv7z：hint 里附**已搜索目录下的绝对路径候选**——用户按此直接
+/// `serena-cli ls-use <lang> <绝对路径>` 注册，不必自己猜路径（盲测实录：pyright
+/// 装在 `%USERPROFILE%\.local\bin`，旧文案只说 "register with ls-use" 不给路径）。
+/// 分类锚 `"not found in PATH"` 必须保留（supervisor 按此归类 LS_NOT_INSTALLED），
+/// `install_hint:` 之后的全部内容都会被 supervisor 抠进 wire message。
 pub(crate) fn not_installed_error(name: &str, install_hint: &str) -> anyhow::Error {
-    anyhow::anyhow!("language server `{name}` not found in PATH; install_hint: {install_hint}")
+    let candidates = candidate_install_paths(name);
+    let searched = if candidates.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; searched absolute paths: {}",
+            candidates
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    anyhow::anyhow!(
+        "language server `{name}` not found in PATH; install_hint: {install_hint}{searched}"
+    )
+}
+
+/// 已搜索的安装目录全集（生态表 + 常见安装目录）——错误信息里的绝对路径来源。
+pub(crate) fn searched_install_dirs() -> Vec<PathBuf> {
+    let mut dirs = ecosystem_bin_dirs(
+        home_dir_os().as_deref(),
+        std::env::var_os("GOPATH").as_deref(),
+        std::env::var_os("APPDATA").as_deref(),
+    );
+    for dir in path_probe::searched_dirs() {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// 某二进制在已搜索目录下的候选绝对路径（目录不存在也列——那是「装它应该落在哪」
+/// 的答案，正是用户自己猜不出来的部分）。
+pub fn candidate_install_paths(binary: &str) -> Vec<PathBuf> {
+    path_probe::candidate_paths(&searched_install_dirs(), binary)
 }
 
 /// 声明 `window.workDoneProgress`（$/progress 上报门）。lsp-core base capabilities
@@ -1146,7 +1211,7 @@ pub(crate) fn exists(p: &Path) -> bool {
 pub(crate) static ENV_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     struct DummyAdapter;
@@ -1245,12 +1310,12 @@ mod tests {
     //
     // env 是进程全局的：两个用例共用一把 tokio Mutex 串行化，防止互相污染。
 
-    static REPLAY_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(crate) static REPLAY_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// 手写回放文件：只含 initialize 应答。documentSymbol 响应不排队 —— replay 泵
     /// 启动即排空入站队列，先到的帧会因请求尚未 pending 而被丢弃；happy path 用例
     /// 改经 `Client::handle_message` 延迟注入。
-    fn write_replay(dir: &Path) -> PathBuf {
+    pub(crate) fn write_replay(dir: &Path) -> PathBuf {
         let lines = [
             r#"--> {"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
             r#"<-- {"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}"#,
@@ -1260,7 +1325,9 @@ mod tests {
         path
     }
 
-    async fn boot_replay_session(replay: &Path) -> std::sync::Arc<lsp_core::session::Session> {
+    pub(crate) async fn boot_replay_session(
+        replay: &Path,
+    ) -> std::sync::Arc<lsp_core::session::Session> {
         // SAFETY: REPLAY_ENV 保证本进程内独占访问 SERENA_REPLAY。
         unsafe { std::env::set_var("SERENA_REPLAY", replay) };
         let session = lsp_core::session::Session::start(
@@ -1469,5 +1536,74 @@ mod tests {
         }
         assert_eq!(hits.len(), 2, "两个生态目录命中都应返回: {hits:?}");
         assert_eq!(hits[0], go_bin.join(bin_name), "GOPATH 优先序");
+    }
+
+    // ---- bd serena-rust-yv7z：常见安装目录兜底 + 绝对路径注册写法 ----
+
+    /// 常见安装目录（pipx bin dir）里的假 LS 能被探测命中——**不在 PATH**，
+    /// 证明探测真的走了新目录（不只改了文案）。
+    #[test]
+    fn which_no_unc_finds_binary_in_common_install_dir() {
+        let _env = ENV_TEST_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let pipx_bin = dir.path().join("pipx/bin");
+        std::fs::create_dir_all(&pipx_bin).unwrap();
+        let bin_name = if cfg!(windows) {
+            "common-ls.exe"
+        } else {
+            "common-ls"
+        };
+        std::fs::write(pipx_bin.join(bin_name), b"").unwrap();
+
+        // SAFETY: ENV_TEST_LOCK 保证本进程内独占访问注入的 env。
+        unsafe {
+            std::env::set_var("PATH", dir.path().join("no-such-path-dir"));
+            std::env::set_var("USERPROFILE", dir.path());
+            std::env::set_var("HOME", dir.path());
+            std::env::set_var("GOPATH", dir.path().join("no-gopath"));
+            std::env::set_var("APPDATA", dir.path().join("no-appdata"));
+            std::env::set_var("PIPX_BIN_DIR", &pipx_bin);
+            std::env::remove_var("PIPX_HOME");
+            std::env::remove_var("CARGO_HOME");
+        }
+        let hit = which_no_unc("common-ls");
+        unsafe {
+            std::env::remove_var("PATH");
+            std::env::remove_var("USERPROFILE");
+            std::env::remove_var("HOME");
+            std::env::remove_var("GOPATH");
+            std::env::remove_var("APPDATA");
+            std::env::remove_var("PIPX_BIN_DIR");
+        }
+        assert_eq!(
+            hit.as_deref(),
+            Some(pipx_bin.join(bin_name).as_path()),
+            "常见安装目录的 LS 必须被找到"
+        );
+    }
+
+    /// 未找到时的错误消息带**可直接粘贴的绝对路径**（用户不用自己猜装在哪）。
+    #[test]
+    fn not_installed_error_lists_absolute_paths() {
+        let msg = format!(
+            "{:#}",
+            not_installed_error("pyright", "pip install pyright")
+        );
+        assert!(
+            msg.contains("not found in PATH"),
+            "分类锚必须保留（supervisor 按此归类 LS_NOT_INSTALLED）: {msg}"
+        );
+        assert!(
+            msg.contains("searched absolute paths:"),
+            "须给绝对路径清单: {msg}"
+        );
+        // 清单条目必须是绝对路径（用户可直接粘贴进 ls-use）。
+        let paths_line = msg
+            .split("searched absolute paths:")
+            .nth(1)
+            .expect("清单段")
+            .trim();
+        let first = paths_line.split(',').next().unwrap().trim();
+        assert!(Path::new(first).is_absolute(), "清单须为绝对路径: {first}");
     }
 }
