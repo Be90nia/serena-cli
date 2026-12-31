@@ -12,6 +12,8 @@
 //! - `general.stale_request_support = { cancel: true, retry_on_content_modified: [...] }`
 //! - `general.position_encodings = [utf-16, utf-8]`（clangd 默认 utf-16；mock_ls capabilities 同）
 //! - `window.work_done_progress = true`（$/progress 上报门，bd 0vj1：不声明则 RA 全量静默）
+//! - `text_document.type_hierarchy.dynamic_registration = true`（wave4-A1 / bd 9uji，
+//!   上游 4484201f：支持 typeHierarchy 的 LS 以此为能力门）
 //!
 //! workspace 能力保持最小集（仅声明 workspaceFolders=true），避免过度声明误导服务器。
 
@@ -19,7 +21,7 @@ use lsp_types::{
     ClientCapabilities, DocumentSymbolClientCapabilities, GeneralClientCapabilities,
     InitializeParams, PositionEncodingKind, PublishDiagnosticsClientCapabilities,
     StaleRequestSupportClientCapabilities, TextDocumentClientCapabilities,
-    WindowClientCapabilities, WorkspaceClientCapabilities,
+    TypeHierarchyClientCapabilities, WindowClientCapabilities, WorkspaceClientCapabilities,
 };
 
 /// 默认客户端信息。CLI 在 supervisor 层组装时（Task 10）可改 name/version；本模块只给个稳定默认。
@@ -71,6 +73,11 @@ pub fn base_initialize_params() -> InitializeParams {
             // 注入错误全漏报且与 languageId 无关。「机制存在≠接线生效」第四例
             // （缺声明点）。最小声明：不虚报 tag/relatedInformation 特性位。
             publish_diagnostics: Some(PublishDiagnosticsClientCapabilities::default()),
+            // ↖ mirror: ls.py@4484201f —— 客户端不声明 typeHierarchy，支持该能力的 LS 整条静默
+            // （0vj1「机制存在≠接线生效」第三例：注册点/消费点齐、声明点缺）。
+            type_hierarchy: Some(TypeHierarchyClientCapabilities {
+                dynamic_registration: Some(true),
+            }),
             ..Default::default()
         }),
         general: Some(GeneralClientCapabilities {
@@ -231,6 +238,18 @@ mod tests {
         let p = base_initialize_params();
         let w = p.capabilities.window.expect("base 必须声明 window");
         assert_eq!(w.work_done_progress, Some(WORK_DONE_PROGRESS));
+    }
+
+    #[test]
+    fn base_declares_type_hierarchy_capability() {
+        let p = base_initialize_params();
+        let caps = serde_json::to_value(&p.capabilities).unwrap();
+        let th = &caps["textDocument"]["typeHierarchy"];
+        assert!(
+            !th.is_null(),
+            "textDocument.typeHierarchy 必须声明（0vj1 缺声明点教训）"
+        );
+        assert_eq!(th["dynamicRegistration"], serde_json::json!(true));
     }
 
     #[test]
