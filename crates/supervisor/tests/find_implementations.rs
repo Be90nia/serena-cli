@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use supervisor::{Supervisor, ToolError, map_method_not_found};
+use supervisor::Supervisor;
 
 fn has_clangd() -> bool {
     if std::env::var_os("SERENA_SKIP_LS_E2E").is_some() {
