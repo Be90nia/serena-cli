@@ -46,6 +46,8 @@ fn supports_implementation_is_true() {
     assert!(ClangdAdapter.supports_implementation());
 }
 
+/// 启动参数契约（上游 0e253442 + 0994bb75）：解除 clangd references 默认 1000 条
+/// 静默截断 + stderr 降噪；既有参数不得被顺手删掉。
 #[test]
 fn request_hooks_default_is_empty() {
     let h = ClangdAdapter.request_hooks();

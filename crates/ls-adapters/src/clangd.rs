@@ -77,11 +77,7 @@ impl LanguageServerAdapter for ClangdAdapter {
                 "install LLVM clangd (https://clangd.llvm.org/installation) and ensure `clangd` is on PATH",
             )
         })?;
-        let mut cmd: Vec<std::ffi::OsString> = vec![
-            exe.into_os_string(),
-            "--background-index".into(),
-            "--limit-results=500".into(),
-        ];
+        let mut cmd = base_launch_args(exe.into_os_string());
         // M2 深度：探测 compile_commands.json。命中 → 追加 --compile-commands-dir=<dir>。
         if let Some(dir) = find_compile_commands_dir(&ctx.project_root) {
             let mut arg = std::ffi::OsString::from("--compile-commands-dir=");
@@ -170,6 +166,26 @@ impl ClangdAdapter {
             None => PROBE_FALLBACK.to_string(),
         }
     }
+}
+
+/// 启动参数基座（exe 之后的静态参数；`--compile-commands-dir=` 由 `launch_info` 按项目
+/// 探测后追加）。抽纯函数供测试直读参数集合（`launch_info` 需 PATH 上有 clangd 才能走到）。
+pub fn base_launch_args(exe: std::ffi::OsString) -> Vec<std::ffi::OsString> {
+    vec![
+        exe,
+        "--background-index".into(),
+        // ↖ mirror: clangd_language_server.py@0e253442 `_create_launch_command` —— clangd
+        // 默认把 references 静默截断到 1000 条（无任何 warning），显式解除。
+        // Δ 上游带 `_user_sets_option` 去重（ls_extra_args 用户面我方不存在，YAGNI 不做）。
+        "--limit-references=0".into(),
+        // ↖ mirror: clangd_language_server.py@0994bb75 —— 默认 --log=error 降噪：clangd
+        // 默认档每请求/每解析写一行 stderr（含完整编译命令），经 stdio 泵全量进我方
+        // tracing（上游实测占 C++ 会话日志 70%，54914/78525 行）。Δ 排障 clangd 自身时
+        // 临时移除本参数 + 我方侧 RUST_LOG=debug（用户 log 覆盖面同理不存在，不加）。
+        "--log=error".into(),
+        // 我方自选的 workspace/symbol 上限，与 references 无关。
+        "--limit-results=500".into(),
+    ]
 }
 
 /// 暴露给测试 / supervisor 的辅助：`launch_info` 找可执行时返回找到的路径（无则 None）。
