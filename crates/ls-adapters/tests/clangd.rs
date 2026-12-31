@@ -12,7 +12,7 @@
 mod common;
 use std::path::PathBuf;
 
-use ls_adapters::clangd::ClangdAdapter;
+use ls_adapters::clangd::{ClangdAdapter, base_launch_args};
 use ls_adapters::{LanguageId, LanguageServerAdapter, ProjectCtx};
 
 /// 两个 launch_info 用例都要改进程全局 `PATH` —— 并行跑会互踩（一个把 PATH 设为
@@ -48,6 +48,36 @@ fn supports_implementation_is_true() {
 
 /// 启动参数契约（上游 0e253442 + 0994bb75）：解除 clangd references 默认 1000 条
 /// 静默截断 + stderr 降噪；既有参数不得被顺手删掉。
+#[test]
+fn launch_args_disable_reference_limit_and_keep_existing() {
+    let args = base_launch_args("clangd".into());
+    let have: Vec<String> = args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        have.iter().any(|a| a == "--limit-references=0"),
+        "必须含 --limit-references=0（clangd 默认静默截断 1000 条 references，无任何 warning）: {have:?}"
+    );
+    assert!(
+        have.iter().any(|a| a == "--log=error"),
+        "必须含 --log=error（clangd 默认档每请求/每解析一行 stderr，经 stdio 泵全量进我方日志）: {have:?}"
+    );
+    assert!(
+        have.iter().any(|a| a == "--background-index"),
+        "--background-index 是跨文件引用的前提，不得丢: {have:?}"
+    );
+    assert!(
+        have.iter().any(|a| a == "--limit-results=500"),
+        "既有 workspace/symbol 上限不得被顺手删掉: {have:?}"
+    );
+    assert_eq!(
+        args[0].to_string_lossy(),
+        "clangd",
+        "cmd[0] 必须是 exe 本身"
+    );
+}
+
 #[test]
 fn request_hooks_default_is_empty() {
     let h = ClangdAdapter.request_hooks();
