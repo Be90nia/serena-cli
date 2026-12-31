@@ -3718,9 +3718,11 @@ impl Supervisor {
             .map(|ms| Duration::from_millis(ms as u64))
             .unwrap_or(TOOL_TIMEOUT);
         // Option 宽容：RA 等对未就绪文档返 null（untagged enum 不匹配 null → 硬错）。
-        let resp: Option<DocumentSymbolResponse> = session
+        let mut resp: Option<DocumentSymbolResponse> = session
             .request("textDocument/documentSymbol", params, timeout)
             .await?;
+        // wave4 B5：quirk 修正先于 flatten/缓存写入（↖ mirror: ls.py@fd473197）。
+        apply_symbol_range_quirks(lang_str, &path, &mut resp);
 
         Ok(flatten_symbols(resp, &uri, lang_str))
     }
@@ -4031,9 +4033,11 @@ impl Supervisor {
 
         let params = json!({ "textDocument": { "uri": uri.clone() } });
         // Option 宽容：RA 等对未就绪文档返 null（untagged enum 不匹配 null → 硬错）。
-        let resp: Option<DocumentSymbolResponse> = session
+        let mut resp: Option<DocumentSymbolResponse> = session
             .request("textDocument/documentSymbol", params, TOOL_TIMEOUT)
             .await?;
+        // wave4 B5：quirk 修正先于包含 walk（range 外露在 SymbolHit）。
+        apply_symbol_range_quirks(&lang_str, &path, &mut resp);
 
         Ok(collect_containing_hits(
             resp.as_ref(),
@@ -4099,9 +4103,11 @@ impl Supervisor {
             .map_err(ToolError::Core)?;
         let params = json!({ "textDocument": { "uri": target_uri.clone() } });
         // Option 宽容：RA 等对未就绪文档返 null（untagged enum 不匹配 null → 硬错）。
-        let resp: Option<DocumentSymbolResponse> = session
+        let mut resp: Option<DocumentSymbolResponse> = session
             .request("textDocument/documentSymbol", params, TOOL_TIMEOUT)
             .await?;
+        // wave4 B5：quirk 修正先于包含 walk（hit.range 切片出的符号体外露）。
+        apply_symbol_range_quirks(&target_lang, &target_path, &mut resp);
 
         // 用 def 的目标位置作为 walk key（注意：来自 LSP 的 line/col 是 0-based）。
         let hits = collect_containing_hits(
@@ -4509,7 +4515,7 @@ impl Supervisor {
                     continue;
                 };
                 let params = json!({ "textDocument": { "uri": curi.as_str() } });
-                let resp = match session
+                let mut resp = match session
                     .request::<Option<DocumentSymbolResponse>>(
                         "textDocument/documentSymbol",
                         params,
@@ -4538,6 +4544,9 @@ impl Supervisor {
                         continue;
                     }
                 };
+                // wave4 B5：quirk 修正先于 flatten/入表（修位结果外露进 find-symbol
+                // 响应与缓存，未修正 range 会被缓存持续返回）。
+                apply_symbol_range_quirks(&lang, &path, &mut resp);
                 let flat = flatten_symbols(resp, curi.as_str(), lang.as_str());
                 // docsym 自身也过磁盘校验 —— 旧 parse tree（RA 分析未跟上 didChange）
                 // 同样视为未对齐，等下一轮。（判定用全表，过滤只影响替换内容。）
@@ -5228,9 +5237,11 @@ impl Supervisor {
 
         let params = json!({ "textDocument": { "uri": uri.clone() } });
         // Option 宽容：RA 等对未就绪文档返 null（untagged enum 不匹配 null → 硬错）。
-        let resp: Option<DocumentSymbolResponse> = session
+        let mut resp: Option<DocumentSymbolResponse> = session
             .request("textDocument/documentSymbol", params, TOOL_TIMEOUT)
             .await?;
+        // wave4 B5：quirk 修正先于 range 解析与缓存写入（fd473197 教训）。
+        apply_symbol_range_quirks(&lang, &path, &mut resp);
 
         // 递归找第一个 name == symbol 的 DocumentSymbol（Nested 形态）；精确失败
         // → 回退链（vqdg）。
@@ -5481,9 +5492,11 @@ impl Supervisor {
         let _guard = session.ensure_open(path).await.map_err(ToolError::Core)?;
         let params = json!({ "textDocument": { "uri": uri_str } });
         // Option 宽容：RA 等对未就绪文档返 null（untagged enum 不匹配 null → 硬错）。
-        let resp: Option<DocumentSymbolResponse> = session
+        let mut resp: Option<DocumentSymbolResponse> = session
             .request("textDocument/documentSymbol", params, TOOL_TIMEOUT)
             .await?;
+        // wave4 B5：写门内、range 解析前应用（杜绝过期/未修正 range 进写路径）。
+        apply_symbol_range_quirks(lang, path, &mut resp);
         let (range, fallback_note) = match symbol_fallback::resolve_exact_multi(
             resp.as_ref(),
             symbol,
@@ -6171,20 +6184,14 @@ impl Supervisor {
         // 1) 锁内解析符号（杜绝过期 range）。
         let params = json!({ "textDocument": { "uri": uri_str.clone() } });
         // Option 宽容：RA 等对未就绪文档返 null（untagged enum 不匹配 null → 硬错）。
-        let resp: Option<DocumentSymbolResponse> = session
+        let mut resp: Option<DocumentSymbolResponse> = session
             .request("textDocument/documentSymbol", params, TOOL_TIMEOUT)
             .await?;
-        // per-LS quirk：fortls 的 selectionRange 恒指行首（↖ mirror
-        // fortran_language_server.py@7a296833 `_build_document_symbols_from_raw_symbols`
-        // 覆写）——references 锚点修到标识符真实位置，否则 safe-delete 的 references
-        // 恒空/错锚。读盘失败按原样放行（修正 best-effort）。
-        let mut resp = resp;
-        if lang == "fortran"
-            && let Some(DocumentSymbolResponse::Nested(items)) = resp.as_mut()
-            && let Ok(content) = std::fs::read_to_string(&path)
-        {
-            symbol_quirks::fix_fortls_selection_ranges(items, &content);
-        }
+        // per-LS quirk 修正（wave4 B5 统一分派收编原 fortran 特判；fortls
+        // selectionRange 行首 bug 锚见 symbol_quirks::fix_fortls_selection_ranges）
+        // —— 写门内、references 锚定前应用，否则锚点错位/恒空。读盘失败
+        // best-effort 放行。
+        apply_symbol_range_quirks(&lang, &path, &mut resp);
         let (range, selection) =
             find_symbol_node(resp.as_ref(), symbol, &lang).ok_or_else(|| {
                 // 保持既有 BadArgs 形态（crates/supervisor/tests/line_edit.rs 锁定该
@@ -7135,6 +7142,38 @@ pub struct SearchResponse {
     pub total_matches: Option<usize>,
 }
 
+/// wave4 B5 §5-9：documentSymbol 响应的 per-LS range quirk 统一修正。
+///
+/// 调用点纪律：写门/缓存写入之前 —— ↖ mirror: ls.py@fd473197（上游三处 quirk
+/// 均落在 `_build_document_symbols_from_raw_symbols` 内、缓存写入前；否则缓存
+/// 持续返回未修正 range）。只在 lang 命中分派表时才读盘（未覆盖语言零 IO）；
+/// 读盘失败 best-effort 放行（fortran 先例）；Flat 形态跳过（本仓库 adapter 均回
+/// Nested，见 flatten_symbols 注）。分派键权威源 = `symbol_quirks::fix_symbol_ranges`
+/// doc comment。
+fn apply_symbol_range_quirks(lang: &str, path: &Path, resp: &mut Option<DocumentSymbolResponse>) {
+    if !lang_needs_range_fix(lang) {
+        return;
+    }
+    let Some(DocumentSymbolResponse::Nested(items)) = resp.as_mut() else {
+        return;
+    };
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return;
+    };
+    symbol_quirks::fix_symbol_ranges(lang, items, &content);
+}
+
+/// `fix_symbol_ranges` 的 match 臂全集（A2 doc comment：by-ext 可达
+/// typescript/nix/fortran；变体条目 id/显式 override 可达
+/// typescript_ls/javascript/jedi/nixd）。命中即读盘修正——未覆盖语言零 IO。
+/// Δ 下沉候选：A2 后续可把它收进 symbol_quirks。
+fn lang_needs_range_fix(lang: &str) -> bool {
+    matches!(
+        lang,
+        "typescript" | "typescript_ls" | "javascript" | "jedi" | "nix" | "nixd" | "fortran"
+    )
+}
+
 /// 拍平 `DocumentSymbolResponse` → `Vec<SymbolHit>`。
 ///
 /// LSP 允许两种形态：
@@ -7370,9 +7409,12 @@ async fn overview_via_session(
         .map(|ms| Duration::from_millis(ms as u64))
         .unwrap_or(TOOL_TIMEOUT);
     let params = serde_json::json!({ "textDocument": { "uri": uri.clone() } });
-    let resp: Option<DocumentSymbolResponse> = resp_session
+    let mut resp: Option<DocumentSymbolResponse> = resp_session
         .request("textDocument/documentSymbol", params, timeout)
         .await?;
+    // wave4 B5：quirk 修正先于 flatten/缓存写入（fd473197 教训）——本路径与
+    // tool_overview 写同一张符号缓存，漏修正会让缓存回存未修正 range。
+    apply_symbol_range_quirks(&lang_str, &path, &mut resp);
     let out = flatten_symbols(resp, &uri, &session.language_id());
     // 写入走 `symbol_cache_put_impl`（与 `Supervisor::symbol_cache_put` 同语义：
     // 空不写 + 超 SYMBOL_CACHE_MAX_ENTRIES 全清）。直 .insert 会绕过容量闸门。
@@ -11859,6 +11901,139 @@ mod containing_symbol_tests {
         let hits = collect_containing_hits(Some(&resp), "file://x", 6, 0, "rust");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].name, "bar");
+    }
+}
+
+#[cfg(test)]
+#[allow(deprecated)]
+mod range_quirk_wiring_tests {
+    //! wave4 B5 §5-9：`apply_symbol_range_quirks` 接线单测（不拉 LS）。
+    //! 锁五件事：分派键门 / TS const range 修正生效 / fortl selectionRange
+    //! 修正生效（safe-delete 原 fortran 特判收编回归锁）/ 读盘失败
+    //! best-effort 放行 / Flat 形态跳过。
+    use super::*;
+    use lsp_types::{Location, SymbolInformation, SymbolKind, Uri};
+
+    fn range(sl: u32, sc: u32, el: u32, ec: u32) -> lsp_types::Range {
+        lsp_types::Range {
+            start: Position::new(sl, sc),
+            end: Position::new(el, ec),
+        }
+    }
+
+    fn sym(
+        name: &str,
+        kind: SymbolKind,
+        r: lsp_types::Range,
+        sel: lsp_types::Range,
+    ) -> DocumentSymbol {
+        DocumentSymbol {
+            name: name.into(),
+            detail: None,
+            kind,
+            tags: None,
+            range: r,
+            selection_range: sel,
+            children: None,
+            deprecated: None,
+        }
+    }
+
+    /// tsserver #1956 症状形态：`export const twice = 1;` 的 range 从标识符起
+    /// （col 13）、止于尾分号前（col 22）。
+    fn ts_const_resp() -> DocumentSymbolResponse {
+        DocumentSymbolResponse::Nested(vec![sym(
+            "twice",
+            SymbolKind::CONSTANT,
+            range(0, 13, 0, 22),
+            range(0, 13, 0, 18),
+        )])
+    }
+
+    #[test]
+    fn lang_gate_covers_full_dispatch_keys() {
+        assert!(lang_needs_range_fix("typescript"));
+        assert!(lang_needs_range_fix("typescript_ls"));
+        assert!(lang_needs_range_fix("javascript"));
+        assert!(lang_needs_range_fix("jedi"));
+        assert!(lang_needs_range_fix("nix"));
+        assert!(lang_needs_range_fix("nixd"));
+        assert!(lang_needs_range_fix("fortran"));
+        assert!(!lang_needs_range_fix("python"));
+        assert!(!lang_needs_range_fix("rust"));
+        assert!(!lang_needs_range_fix(""));
+    }
+
+    #[test]
+    fn typescript_const_range_extends_over_keyword_and_semicolon() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("mod.ts");
+        std::fs::write(&file, "export const twice = 1;\n").unwrap();
+        let mut resp = Some(ts_const_resp());
+        apply_symbol_range_quirks("typescript", &file, &mut resp);
+        let DocumentSymbolResponse::Nested(items) = resp.unwrap() else {
+            panic!("nested expected");
+        };
+        let r = items[0].range;
+        assert_eq!(r.start.character, 0, "start 回扩到 export");
+        assert_eq!(r.end.character, 23, "end 越过尾分号");
+    }
+
+    #[test]
+    fn fortran_selection_range_moves_off_line_start() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("m.f90");
+        std::fs::write(&file, "    subroutine calc()\n    end subroutine\n").unwrap();
+        // fortls 症状：selectionRange 恒指行首。
+        let mut resp = Some(DocumentSymbolResponse::Nested(vec![sym(
+            "calc",
+            SymbolKind::FUNCTION,
+            range(0, 0, 1, 18),
+            range(0, 0, 0, 0),
+        )]));
+        apply_symbol_range_quirks("fortran", &file, &mut resp);
+        let DocumentSymbolResponse::Nested(items) = resp.unwrap() else {
+            panic!("nested expected");
+        };
+        let sel = items[0].selection_range;
+        // fortran_identifier_at 跳过 `subroutine` 关键字锚到真名 calc（col 15，长 4）。
+        assert_eq!(sel.start.character, 15, "锚到标识符 calc 真实位置");
+        assert_eq!(sel.end.character, 19, "calc 长 4");
+    }
+
+    #[test]
+    fn unreadable_file_is_best_effort_passthrough() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let missing = tmp.path().join("nope.ts");
+        let mut resp = Some(ts_const_resp());
+        apply_symbol_range_quirks("typescript", &missing, &mut resp);
+        let DocumentSymbolResponse::Nested(items) = resp.unwrap() else {
+            panic!("nested expected");
+        };
+        assert_eq!(items[0].range, range(0, 13, 0, 22));
+    }
+
+    #[test]
+    fn flat_shape_is_skipped() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("mod.ts");
+        std::fs::write(&file, "export const twice = 1;\n").unwrap();
+        let mut resp = Some(DocumentSymbolResponse::Flat(vec![SymbolInformation {
+            name: "twice".into(),
+            kind: SymbolKind::CONSTANT,
+            tags: None,
+            deprecated: None,
+            location: Location {
+                uri: Uri::from_str("file:///x/mod.ts").unwrap(),
+                range: range(0, 13, 0, 22),
+            },
+            container_name: None,
+        }]));
+        apply_symbol_range_quirks("typescript", &file, &mut resp);
+        let DocumentSymbolResponse::Flat(items) = resp.unwrap() else {
+            panic!("flat expected");
+        };
+        assert_eq!(items[0].location.range, range(0, 13, 0, 22));
     }
 }
 
