@@ -543,7 +543,13 @@ impl Session {
             })
         };
         let recorder = recorder_from_env();
-        let pumps = match (child, &recorder) {
+        // ↖ mirror: ls_process.py@852d803e —— 存活判定不能只靠 stdout EOF：
+        // launcher（uvx / npm shim / tsls）退出而子孙持继承管道时 EOF 永不到达。
+        // 泵以 `..` 解构丢掉 child 字段 = 主会话原本无进程监视（§5-1 P0 根因），
+        // 故在泵按值消费 handle 之前把进程本体拆出，交独立 watcher 监视。
+        let mut child_slot = child;
+        let watch_child = child_slot.as_mut().and_then(|h| h.take_child());
+        let pumps = match (child_slot, &recorder) {
             (Some(c), r) if !r.is_passthrough() && !r.is_replay() => {
                 record_pump_with_priority(c, out_rx, reply_rx, reply_tx, on_msg, on_eof, recorder)
             }
@@ -577,6 +583,32 @@ impl Session {
         // Q2①（bd g6yp）：延迟绑定完成 —— 此后泵 on_eof 触发时经 Weak 升级把
         // session 置 Failed("stdout eof")，supervisor 自愈门即可见。
         *eof_state_slot.lock().unwrap() = Some(Arc::downgrade(&session));
+        // §5-1 P0（bd serena-rust-6q6v）：child-exit watcher —— 只等进程退，不碰管道
+        // （stdio 已在 spawn 时拆出，wait() 无 stdin 死锁风险）。launcher 死而子孙持
+        // 管道时：drain 在飞请求（立即 Terminated 而非挂满工具超时）+ 放行 shutdown 的
+        // EOF 门 + 置 Failed —— supervisor 三道自愈门（reuse 拒复用 / evict_failed_
+        // instances / with_session_retry evict+重拉）即刻看见死会话。
+        // Δ 上游 stop()「未运行也灭树」的显式分歧：watcher 不灭树 —— 灭树仍由
+        // evict / shutdown / drop 的 Job-close 路径独占负责，避免双杀竞态。
+        // Weak 持引用（P2-y5u 同源）：不把 session Arc 锚进 tokio task。
+        if let Some(mut watch_target) = watch_child {
+            let weak = Arc::downgrade(&session);
+            tokio::spawn(async move {
+                let status = watch_target.wait().await;
+                let Some(s) = weak.upgrade() else {
+                    // session 已 drop：树治理随 pumps drop 的 Job-close/进程组收走。
+                    return;
+                };
+                s.client.abort_all();
+                s.stdout_eof.notify_waiters();
+                let mut state = s.state.lock().unwrap();
+                if matches!(*state, SessionState::Ready | SessionState::Initializing) {
+                    *state = SessionState::Failed(format!(
+                        "ls process exited: {status:?} (launcher may have died while descendants hold stdio)"
+                    ));
+                }
+            });
+        }
 
         // Phase 4 基建 Task 22c：注册唯一 `$/progress` handler。LS 触发进度时会发
         // 通知 params = {token: <val>, value: {kind: "begin"|"report"|"end", ...}}。

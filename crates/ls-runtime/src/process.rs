@@ -192,9 +192,11 @@ pub struct ChildHandle {
     pub tree: Option<ProcessTreeGuard>,
     /// 直接子进程 pid（测试断言进程回收用；spawn 后理论上不为 None）。
     pub pid: Option<u32>,
-    /// 保留的进程本体：调用方需要 `wait()/try_wait()` 监视伴生进程时，在把 handle
-    /// 交给 `Session::start` 前用 `take_child` 取走（stdio 已拆出，wait 只等进程退，
-    /// 不碰管道——安全）。不取则随 handle drop（脱离，tree 兜底灭树）。
+    /// 保留的进程本体：调用方需要 `wait()/try_wait()` 监视进程时用 `take_child`
+    /// 取走（stdio 已拆出，wait 只等进程退，不碰管道——安全）。取走方：伴生会话
+    /// （vue/svelte/astro/angular 的 try_wait 轮询）+ 主会话（§5-1 child-exit
+    /// watcher，`Session::start_named` 在泵消费 handle 前取走）。不取则随 handle
+    /// drop（脱离，tree 兜底灭树）。
     pub child: Option<tokio::process::Child>,
 }
 
@@ -204,7 +206,9 @@ impl ChildHandle {
         self.tree.take();
     }
 
-    /// 取走进程本体供调用方监视（伴生进程编排：vue adapter 监听伴生 TS LS 退出）。
+    /// 取走进程本体供调用方监视（伴生进程编排：vue adapter 监听伴生 TS LS 退出；
+    /// 主会话：`Session::start_named` 的 child-exit watcher）。必须在 handle 交给
+    /// 泵之前调用——泵按值消费 `ChildHandle` 并以 `..` 丢弃 `child` 字段。
     pub fn take_child(&mut self) -> Option<tokio::process::Child> {
         self.child.take()
     }
