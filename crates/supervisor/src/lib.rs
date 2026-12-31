@@ -6062,7 +6062,9 @@ impl Supervisor {
 
     /// `safe-delete-symbol`：无引用才删，有引用拒删并返回引用位置列表。
     ///
-    /// ↖ mirror: symbol_tools.py@43ae021 SafeDeleteSymbol
+    /// Δ 自有设计：safe-delete 无上游 MIT 对应原语（ls_utils.py@8fbaa08f SymbolUtils 仅
+    /// symbol_tree_contains_name）；LSP documentSymbol/references 为标准协议用法，删除策略 /
+    /// 引用门 / 文本交叉验证拦截门为本项目设计——提请 PM 法务复核。
     /// （Δ position-free：按 file + 符号名寻址，与 symbol-body 一致；
     ///  references 不含声明本身——声明随删除一起消失；
     ///  「有引用」是正常结果而非错误，wire 层不占错误码。）
@@ -6216,7 +6218,8 @@ impl Supervisor {
     }
 
     /// `insert-at-line`：在 line（1-based）前插入，原行下移；line == total+1 追加 EOF。
-    /// ↖ mirror: file_tools.py@43ae021 InsertAtLineTool（0-based → 1-based Δ）。
+    /// ↖ mirror: ls_utils.py@13ac8c5b TextUtils.insert_text_at_position（0-based 坐标原语；
+    /// 本项目 1-based 含端、宿主主导行尾、expected_hash 对账为 Δ 自有设计）。
     /// 返回插入内容末尾的 (end_line, end_col)（1-based）。
     pub async fn tool_insert_at_line(
         &self,
@@ -6282,7 +6285,8 @@ impl Supervisor {
     }
 
     /// `replace-lines`：用 content 替换 [start_line, end_line]（1-based 含端）。
-    /// ↖ mirror: file_tools.py@43ae021 ReplaceLinesTool（0-based → 1-based Δ）。
+    /// ↖ mirror: ls_utils.py@cb38f6f8 TextUtils.delete_text_between_positions（替换 = 区间删除
+    /// + 同位插入组合；0-based 原语，本项目 1-based 含端 Δ）。
     #[allow(clippy::too_many_arguments)]
     pub async fn tool_replace_lines(
         &self,
@@ -6312,7 +6316,8 @@ impl Supervisor {
     }
 
     /// `delete-lines`：删除 [start_line, end_line]（1-based 含端）。
-    /// ↖ mirror: file_tools.py@43ae021 DeleteLinesTool（0-based → 1-based Δ）。
+    /// ↖ mirror: ls_utils.py@cb38f6f8 TextUtils.delete_text_between_positions（0-based 原语；
+    /// 本项目 1-based 含端、wrong-order/越界错误分型为 Δ 自有设计）。
     pub async fn tool_delete_lines(
         &self,
         root: &Path,

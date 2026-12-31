@@ -590,8 +590,9 @@ pub async fn apply_format_edits(
 }
 
 // ============ 行级三件套（全文行级，非符号体内；1-based 含端）============
-// ↖ mirror: file_tools.py@43ae021 InsertAtLineTool / ReplaceLinesTool / DeleteLinesTool
-// （上游 0-based → 本项目 1-based 含端，与 delete-text-in-symbol 一致；Δ expected_hash 对账）。
+// ↖ mirror: ls_utils.py@13ac8c5b TextUtils.insert_text_at_position / @cb38f6f8
+// TextUtils.delete_text_between_positions（行级坐标原语：插入末位从结果文本反推、删行含端+越
+// EOF clamp 收尾）；Δ 1-based 含端、宿主主导行尾、expected_hash 对账、写事务链为自有设计。
 
 /// 每行起始 byte 偏移表：`starts[0]=0`，末尾追加 EOF 锚点 `text.len()`。
 /// `"a\nb\n"` → `[0,2,4]`（total=2）；`"a\nb"` → `[0,2,3]`（total=2）；`""` → `[0]`（total=0）。
@@ -616,7 +617,7 @@ fn line_bounds_error(start: u32, end: u32, total: usize) -> EditError {
 
 /// 从结果文本反推插入内容末尾的 `(line, col)`（均 1-based，col 按 Unicode 标量字符计）。
 ///
-/// ↖ mirror: ls_utils.py@9554456 insert_text_at_position — 位置必须从插入后的**结果文本**
+/// ↖ mirror: ls_utils.py@13ac8c5b insert_text_at_position — 位置必须从插入后的**结果文本**
 /// 反推，而非用插入文本自身步进估算：插入落在既有 `\r` 之后的 `\n` 会与之合并成单个
 /// `\r\n` 行界，只看插入文本会错位一行。Δ 上游 0-based → 本项目行级工具 1-based 约定。
 fn end_line_col(new_text: &str, end_byte: usize) -> (u32, u32) {
@@ -650,7 +651,8 @@ pub(crate) fn apply_insert_at_line(
     let pos = starts[(line - 1) as usize];
     // 杠精 F5：插入行尾跟随宿主主导行尾——CRLF 文件硬插 \n 会漂移成 mixed 行尾
     // （read-file line_endings 变脏）。内容已有 \r\n 先折平防 \r\r\n，再统一展开。
-    // Δ 上游恒写 \n（mirror: file_tools.py@43ae021 InsertAtLineTool.apply 内容规范化）。
+    // Δ 上游内存文本恒 LF（↖ mirror: ls_utils.py@8fbaa08f FileUtils.read_file 读路径统一换行
+    // 为 LF；写路径无 EOL 规范化原语）。本项目读原始字节，插入行尾跟随宿主主导行尾（bd F5）。
     let eol = dominant_eol(text);
     let mut content = content.replace("\r\n", "\n").replace('\n', eol);
     if !content.ends_with(eol) {
@@ -701,7 +703,8 @@ pub(crate) fn apply_replace_lines(
     let to = starts[end as usize];
     // bd yim0：替换行尾跟随宿主主导行尾——CRLF 文件硬写 \n 会漂移成 mixed 行尾
     // （与 insert F5 同类）。内容已有 \r\n 先折平防 \r\r\n，再统一展开。
-    // Δ 上游恒写 \n（mirror: file_tools.py@43ae021 ReplaceLinesTool.apply）。
+    // Δ 上游内存文本恒 LF（↖ mirror: ls_utils.py@8fbaa08f FileUtils.read_file 读路径统一换行
+    // 为 LF）。本项目读原始字节，替换内容行尾跟随宿主主导行尾（bd yim0）。
     let eol = dominant_eol(text);
     let mut content = content.replace("\r\n", "\n").replace('\n', eol);
     if !content.ends_with(eol) {
@@ -1151,7 +1154,7 @@ mod tests {
         assert_eq!((l, c), (3, 1));
     }
 
-    /// ↖ mirror: ls_utils.py@9554456（PR #1842）— 插入多行内容后，end position 必须
+    /// ↖ mirror: ls_utils.py@13ac8c5b（PR #1842）— 插入多行内容后，end position 必须
     /// 等于插入内容在**结果文本**中的末尾；CRLF 文件行界按 `\n` 计，`\r` 不多算一行；
     /// col 按 Unicode 字符计而非字节。
     #[test]

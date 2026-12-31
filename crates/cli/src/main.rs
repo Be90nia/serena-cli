@@ -1337,6 +1337,9 @@ fn tool_error_exit(e: &ToolError) -> u8 {
         | ToolError::NotInstalled { .. } => 1,
         ToolError::Protocol { .. } => 1,
         ToolError::Serialize(_) => 3,
+        // P2/ADR-0014（B6）：session open filter 拒绝打开 = 参数语义层错，同
+        // BAD_ARGS 桶 exit 2；禁落 Core 兜底 exit 3（INTERNAL 不可操作）。
+        ToolError::Core(supervisor::CoreErrorWire::OpenRejected { .. }) => 2,
         ToolError::Core(_) | ToolError::Launch(_) => 3,
     }
 }
@@ -1366,6 +1369,17 @@ mod direct_error_json_tests {
         // retryable → 带「复用同一 id 重试」指引。
         let hint = v["hint"].as_str().expect("retryable 必须带 hint");
         assert!(hint.contains("--invocation-id inv-1"), "got: {hint}");
+    }
+
+    /// P2/ADR-0014（B6）：--direct 路径 OpenRejected exit 桶 = 2（BAD_ARGS 同桶），
+    /// 禁落 Core 兜底 exit 3（INTERNAL 不可操作）。
+    #[test]
+    fn open_rejected_exit_is_bad_args_bucket() {
+        let e = ToolError::Core(supervisor::CoreErrorWire::OpenRejected {
+            path: "src/lib.ts".into(),
+            reason: "svelte main session rejects ts/js documents".into(),
+        });
+        assert_eq!(tool_error_exit(&e), 2);
     }
 
     #[test]

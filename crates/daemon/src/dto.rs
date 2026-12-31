@@ -240,6 +240,18 @@ pub fn wire_error_from_tool_error(err: &supervisor::ToolError) -> WireError {
                 WireErrorCode::RpcError,
                 format!("server cancelled {method}"),
             ),
+            // P2/ADR-0014（B6）：session 级 open filter 拒绝打开（svelte 主会话拒
+            // ts/js）——参数语义层拒绝，非 LS 故障：wire 同 BAD_ARGS 桶（exit 2、
+            // 非 retryable），文案含 path/reason 并指路 `--lang typescript` / 伴生
+            // 会话；禁落 Core 兜底冒充 INTERNAL（不可操作）。
+            supervisor::CoreErrorWire::OpenRejected { path, reason } => (
+                WireErrorCode::BadArgs,
+                format!(
+                    "{}: {reason}; open TS/JS documents with `--lang typescript` \
+                     or via the companion session",
+                    path.display()
+                ),
+            ),
             // bd serena-rust-4kh：Io / Framing 曾与未知变体共用 `{:?}` debug 兜底，
             // 同码 INTERNAL 下「重读文件可解」(Io) 与「LS 流损坏须重启」(Framing)
             // 不可分辨（审计 F8 / sec-S5 共治）。wire v1 码集不变，只拆 message 臂。
@@ -413,6 +425,26 @@ mod tests {
         assert_eq!(wire_error_code_to_exit(WireErrorCode::LsSpawnFailed), 5);
         assert_eq!(wire_error_code_to_exit(WireErrorCode::LsNotReady), 5);
         assert_eq!(wire_error_code_to_exit(WireErrorCode::DaemonDraining), 3);
+    }
+
+    /// P2/ADR-0014（B6）：OpenRejected → BAD_ARGS 形态锁定（非 retryable、exit 2、
+    /// message 含 path 与指路文案）。
+    #[test]
+    fn open_rejected_maps_to_bad_args_with_guidance() {
+        let err = supervisor::ToolError::Core(supervisor::CoreErrorWire::OpenRejected {
+            path: "src/lib.ts".into(),
+            reason: "svelte main session rejects ts/js documents".into(),
+        });
+        let w = wire_error_from_tool_error(&err);
+        assert_eq!(w.code, WireErrorCode::BadArgs);
+        assert!(!w.retryable);
+        assert_eq!(wire_error_code_to_exit(w.code), 2);
+        assert!(w.message.contains("src/lib.ts"), "got: {}", w.message);
+        assert!(
+            w.message.contains("--lang typescript"),
+            "got: {}",
+            w.message
+        );
     }
 
     /// bd xvs7 A-3：第 10 wire 码 wire 形态锁定（序列化串与既有线上字节一致 +
