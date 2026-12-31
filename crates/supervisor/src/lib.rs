@@ -477,7 +477,18 @@ pub type ToolResult<T> = std::result::Result<T, ToolError>;
 /// 返回 docker 符号）。键用**原始 override**而非解析后 lang：缓存命中必须先于
 /// lang 解析（不可解析扩展名也命中，测试锁定）；None 平面（扩展名路由）与
 /// Some 平面（override 路由）天然分键、互不遮蔽。
+/// file 位相对路径经 [`normalise_rel_path`] 归一（§B4）：`\`→`/` 全平台 + Windows
+/// lowercase——`a\b` 与 `a/b` 同键，缓存不因调用方路径风格分裂。
 type SymbolCacheKey = (PathBuf, String, Option<(SystemTime, u64)>, Option<String>);
+
+/// 缓存键 file 位（相对路径）归一（↖ mirror: ls.py@ed5c2b6a `_normalise_relative_path`
+/// 语义 Δ）：`\` → `/` 全平台；lowercase 仅 Windows（Linux 大小写敏感，归一会撞键）。
+/// 与 ref_tools `drop_self_reference` 的 norm 闭包同范式（Δ：那是绝对路径 uri/盘符
+/// 归一，这里收窄到相对路径键位）。
+fn normalise_rel_path(p: &str) -> String {
+    let s = p.replace('\\', "/");
+    if cfg!(windows) { s.to_lowercase() } else { s }
+}
 
 /// O3 解析候选：(file 相对路径, 符号名, 符号全范围, kind)——kind 随候选透出，
 /// 歧义 warning 按 name(kind) file:line 列候选（bd serena-rust-ed3q 反馈6）。
@@ -508,7 +519,7 @@ pub struct SymbolCandidate {
 fn doc_symbol_cache_key(root: &Path, file: &str, lang_override: Option<&str>) -> SymbolCacheKey {
     (
         root.to_path_buf(),
-        file.to_string(),
+        normalise_rel_path(file),
         std::fs::metadata(root.join(file))
             .ok()
             .and_then(|m| Some((m.modified().ok()?, m.len()))),
@@ -602,6 +613,35 @@ fn symbol_cache_put_impl(
     cache.insert(key, hits);
 }
 
+/// 全树遍历收尾的符号缓存 prune（↖ mirror: ls.py@3d1d7aaf `RelativePathCache
+/// .prune_stale_entries` 语义）：清 same_root 且 file 不在 `discovered` 的
+/// per-file 条目——删除文件后缓存不再陈旧（`walk_root_signal` 注释「删除文件
+/// 不推进 max，重启 daemon 兜底」的 per-file 侧边界在此收口）。`ws?` workspace
+/// 级伪文件键无文件锚点，不参与（其失效走 root 信号路径）。
+///
+/// 锁内纯内存 retain（条目 ≤ [`SYMBOL_CACHE_MAX_ENTRIES`]，微秒级）；键含 mtime
+/// 只能按 (root, file) 前缀匹配。`discovered` 必须由调用方在遍历时收集（实际成功
+/// 取到符号的文件集，含空符号文件），禁止在锁内 stat 磁盘。
+fn prune_symbol_cache(
+    cache: &mut HashMap<SymbolCacheKey, Vec<SymbolHit>>,
+    root: &Path,
+    discovered: &HashSet<String>,
+) {
+    let root_id = key_root_identity(root);
+    cache.retain(|(r, f, _, _), _| {
+        f.starts_with("ws?")
+            || key_root_identity(r) != root_id
+            || discovered.contains(&normalise_rel_path(f))
+    });
+}
+
+/// prune 资格护栏：仅全量遍历（dir == root）且未截断才允许。部分集（truncated
+/// 或 subdir 扫描）的 `discovered` 不含未扫描文件——prune 会误清仍在盘上的缓存
+/// 条目（灾难性回归；§B4 硬规则：`truncated == true` → 跳过）。
+fn prune_eligible(truncated: bool, full_root: bool) -> bool {
+    !truncated && full_root
+}
+
 /// root 下（深度 ≤10，标准 ignore 过滤）源码文件的 (max mtime, 语言证据)。
 ///
 /// 单次 walk 同时收集 max mtime 与语言证据 —— 原实现 `tool_find_symbol` miss
@@ -613,7 +653,9 @@ fn symbol_cache_put_impl(
 /// 10+ 个 LS（实测 24~37s + stderr 10.9KB `not installed` 噪音），结果恒空。
 ///
 /// 只 stat 能被 resolve_lang_name 识别的文件（非源码文件变化不该失效符号缓存）。
-/// 删除文件不推进 max —— 残留已知边界，重启 daemon 兜底。
+/// 删除文件不推进 max —— `ws?`（find-symbol workspace 级）键靠本信号失效，删除
+/// 文件不推进 → 残留已知边界，重启 daemon 兜底；per-file 键的删除残留由全量遍历
+/// 收尾的 [`prune_symbol_cache`] 清理（§B4）。
 ///
 /// ponytail: 同步函数，调用方（`root_signal_cached`）包 `spawn_blocking`。
 fn walk_root_signal(root: &Path) -> lang_evidence::LanguageScan {
@@ -3557,12 +3599,13 @@ impl Supervisor {
     /// （mtime/size 变 → 全量 didChange），不在此重复发。
     fn reconcile_symbol_cache_for_file(&self, root: &Path, file: &str) -> bool {
         let stamp = doc_symbol_cache_key(root, file, None).2;
+        let file_key = normalise_rel_path(file);
         let mut cache = self.symbol_cache.lock().unwrap();
         let stale = cache
             .keys()
-            .any(|k| k.0 == root && k.1 == file && k.2 != stamp);
+            .any(|k| k.0 == root && k.1 == file_key && k.2 != stamp);
         if stale {
-            cache.retain(|k, _| !(k.0 == root && k.1 == file));
+            cache.retain(|k, _| !(k.0 == root && k.1 == file_key));
         }
         stale
     }
@@ -3723,6 +3766,9 @@ impl Supervisor {
         // 收集源码文件：只收能解析语言的扩展名；max_files 保险丝。
         let mut files: Vec<String> = Vec::new();
         let mut truncated = false;
+        // 全量遍历收尾 prune 的 discovered 集（§B4）：实际成功取到符号的文件
+        // （缓存命中 / LS 检索，含空集），经 normalise_rel_path 归一——与缓存键同口径。
+        let mut discovered: HashSet<String> = HashSet::new();
         for entry in crate::fs_tools::filtered_walker(&canon_dir).build() {
             let Ok(entry) = entry else { continue };
             let is_file = entry.file_type().as_ref().is_some_and(|t| t.is_file());
@@ -3806,12 +3852,15 @@ impl Supervisor {
                                 } else {
                                     symbols
                                 };
+                                discovered.insert(normalise_rel_path(file));
                                 entries.push((
                                     idx,
                                     serde_json::json!({ "file": file, "symbols": symbols }),
                                 ));
                             }
-                            Some(_) => {}
+                            Some(_) => {
+                                discovered.insert(normalise_rel_path(file));
+                            }
                             None => {
                                 errors.push(serde_json::json!({
                                     "file": file,
@@ -3847,12 +3896,15 @@ impl Supervisor {
                             } else {
                                 symbols
                             };
+                            discovered.insert(normalise_rel_path(file));
                             entries.push((
                                 idx,
                                 serde_json::json!({ "file": file, "symbols": symbols }),
                             ));
                         }
-                        Some(_) => {}
+                        Some(_) => {
+                            discovered.insert(normalise_rel_path(file));
+                        }
                         None => {
                             miss_indices.push(idx);
                         }
@@ -3874,13 +3926,27 @@ impl Supervisor {
                 for idx in miss_indices {
                     if !serial_mode {
                         while set.len() >= MAX_INFLIGHT {
-                            drain_one(&mut set, &mut entries, &mut errors, top_level).await;
+                            drain_one(
+                                &mut set,
+                                &mut entries,
+                                &mut errors,
+                                top_level,
+                                &mut discovered,
+                            )
+                            .await;
                         }
                     } else {
                         // >30 文件：先 drain 上一轮再启下一个，串行推进；
                         // 并行度退化到 1 = 单文件 didOpen 间歇 > 单 documentSymbol。
                         while !set.is_empty() {
-                            drain_one(&mut set, &mut entries, &mut errors, top_level).await;
+                            drain_one(
+                                &mut set,
+                                &mut entries,
+                                &mut errors,
+                                top_level,
+                                &mut discovered,
+                            )
+                            .await;
                         }
                     }
                     let file = files[idx].clone();
@@ -3902,12 +3968,26 @@ impl Supervisor {
                     });
                 }
                 while !set.is_empty() {
-                    drain_one(&mut set, &mut entries, &mut errors, top_level).await;
+                    drain_one(
+                        &mut set,
+                        &mut entries,
+                        &mut errors,
+                        top_level,
+                        &mut discovered,
+                    )
+                    .await;
                 }
             }
 
             // (idx, value) 序列稳定排序，再展平为 entries（顺序 = files 顺序）。
             entries.sort_by_key(|(idx, _)| *idx);
+        }
+
+        // 全量遍历收尾 prune（§B4，↖ mirror: ls.py@3d1d7aaf）：dir==根 且未截断时
+        // 清掉磁盘已消失文件的缓存条目——删除文件不再依赖重启 daemon 兜底。
+        // subdir / truncated / files_only 的 discovered 是部分集，护栏跳过。
+        if prune_eligible(truncated, canon_dir == canon_root) {
+            prune_symbol_cache(&mut self.symbol_cache.lock().unwrap(), root, &discovered);
         }
 
         let final_entries: Vec<serde_json::Value> = entries
@@ -7226,6 +7306,7 @@ async fn drain_one(
     entries: &mut Vec<(usize, serde_json::Value)>,
     errors: &mut Vec<serde_json::Value>,
     top_level: bool,
+    discovered: &mut HashSet<String>,
 ) {
     let Some(joined) = set.join_next().await else {
         return;
@@ -7246,9 +7327,14 @@ async fn drain_one(
             } else {
                 symbols
             };
+            discovered.insert(normalise_rel_path(&file));
             entries.push((idx, serde_json::json!({ "file": file, "symbols": symbols })));
         }
-        Ok(_) => {} // 空命中 → 不入 entries
+        Ok(_) => {
+            // 空命中 → 不入 entries；但文件「存在」计入 discovered（§B4：空符号
+            // 文件也算存在——空集本就不入缓存，此处只为 prune 口径完整）。
+            discovered.insert(normalise_rel_path(&file));
+        }
         Err(e) => {
             errors.push(serde_json::json!({ "file": file, "error": e.to_string() }));
         }
@@ -14190,6 +14276,90 @@ mod symbol_cache_tests {
             sup.symbol_cache_get(&doc_symbol_cache_key(root_b, "b0.rs", None))
                 .is_some()
         );
+    }
+
+    // ==== §B4（↖ mirror: ls.py@3d1d7aaf prune_stale_entries / ls.py@ed5c2b6a
+    // _normalise_relative_path）· 全树遍历 prune + 相对路径键归一 ====
+
+    /// prune 只清磁盘已消失文件：gone 清掉；a / `sub\b.rs` 保留；他 root 与
+    /// `ws?` 伪文件键不参与（ws? 无文件锚点，失效走 root 信号路径）。
+    #[test]
+    fn prune_removes_entries_for_deleted_files_only() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("proj");
+        let other_root = tmp.path().join("other");
+        let key = |root: &Path, file: &str| -> SymbolCacheKey {
+            (root.to_path_buf(), file.to_string(), None, None)
+        };
+        let mut cache = HashMap::from([
+            (key(&root, "a.rs"), vec![hit("a")]),
+            (key(&root, "sub\\b.rs"), vec![hit("b")]),
+            (key(&root, "gone.rs"), vec![hit("gone")]),
+            (key(&other_root, "gone.rs"), vec![hit("other")]),
+            (key(&root, "ws?divide"), vec![hit("ws")]),
+        ]);
+        // 生产侧 discovered 由 walker 相对路径经 normalise_rel_path 归一后收集
+        // （与缓存键同口径）；此处同构构造。
+        let discovered: HashSet<String> = ["a.rs", "sub/b.rs"]
+            .iter()
+            .map(|s| normalise_rel_path(s))
+            .collect();
+        prune_symbol_cache(&mut cache, &root, &discovered);
+        assert!(cache.contains_key(&key(&root, "a.rs")));
+        assert!(
+            cache.contains_key(&key(&root, "sub\\b.rs")),
+            "反斜杠键经归一后命中 discovered → 保留"
+        );
+        assert!(
+            !cache.contains_key(&key(&root, "gone.rs")),
+            "磁盘已消失 → 清"
+        );
+        assert!(
+            cache.contains_key(&key(&other_root, "gone.rs")),
+            "他 root 不参与"
+        );
+        assert!(
+            cache.contains_key(&key(&root, "ws?divide")),
+            "ws? 伪文件键不参与"
+        );
+    }
+
+    /// truncated / 子目录部分遍历的 discovered 是部分集——prune 必须被护栏挡下
+    /// （误清未扫描文件的缓存 = 灾难性回归，§B4 硬规则）。
+    #[test]
+    fn prune_is_noop_when_truncated() {
+        assert!(!prune_eligible(true, true), "truncated → 跳过");
+        assert!(!prune_eligible(false, false), "子目录扫描 → 跳过");
+        assert!(prune_eligible(false, true), "全量遍历才允许");
+    }
+
+    /// 分隔符归一全平台；lowercase 仅 Windows（Linux 大小写敏感，归一会撞键）。
+    #[test]
+    fn relative_path_key_normalises_backslash_and_windows_case() {
+        assert_eq!(normalise_rel_path("a\\b.rs"), "a/b.rs");
+        assert_eq!(
+            doc_symbol_cache_key(Path::new("/p"), "a\\b.rs", None).1,
+            doc_symbol_cache_key(Path::new("/p"), "a/b.rs", None).1,
+            "缓存键 file 位分隔符归一"
+        );
+        if cfg!(windows) {
+            assert_eq!(
+                normalise_rel_path("A\\B.RS"),
+                "a/b.rs",
+                "Windows 大小写归一"
+            );
+        } else {
+            assert_eq!(
+                normalise_rel_path("A\\B.RS"),
+                "A/B.rs",
+                "Linux 大小写敏感不归一"
+            );
+            assert_ne!(
+                normalise_rel_path("A/B.RS"),
+                normalise_rel_path("a/b.rs"),
+                "Linux 撞键防护"
+            );
+        }
     }
 }
 
