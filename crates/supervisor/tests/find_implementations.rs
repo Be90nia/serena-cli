@@ -144,20 +144,25 @@ fn ts_ls_supporting_implementation_passes_gate() {
         .expect("TLS 本体支持 implementation，无伴生也不得拦");
 }
 
-/// typescript_vts 变体门 adapter 未镜像 supports_implementation（trait 默认 false，
-/// vtsls 本体支持）——ts-like 文件必须豁免静态先验，防误拦（净提升禁回退）。
+/// F1 根修后（A5 2fcdd152：vts.rs override=true），vtsls 走正常门直通；ts-like 豁免
+/// 保留为「无 override 变体（svelte 静态 false）× ts-like 文件」的兜底（净提升禁回退）。
 #[test]
 fn ts_like_file_bypasses_gate_for_variant_servers() {
     let adapter = ls_registry::adapter_for("typescript_vts")
         .expect("typescript_vts 变体门已注册（字符串直路由）");
     assert!(
-        !adapter.supports_implementation(),
-        "vts.rs 无 override = 静态先验缺口"
+        adapter.supports_implementation(),
+        "F1 根修（A5 2fcdd152）：vts.rs override=true，vtsls 本体支持 implementation"
     );
 
-    supervisor::implementation_gate(Some(adapter.as_ref()), false, true)
-        .expect("ts-like 文件放行，vtsls 可答的请求不得被静态先验误拦");
-    let err = supervisor::implementation_gate(Some(adapter.as_ref()), false, false)
+    supervisor::implementation_gate(Some(adapter.as_ref()), false, false)
+        .expect("F1 后 vts 走正常门直通，无需豁免");
+
+    // 豁免兜底仍覆盖无 override 的变体：ts-like 文件不得被静态先验误拦
+    let svelte = ls_registry::adapter_for("svelte").expect("svelte 变体门已注册");
+    supervisor::implementation_gate(Some(svelte.as_ref()), false, true)
+        .expect("ts-like 文件放行，无 override 变体的可答请求不得被静态先验误拦");
+    let err = supervisor::implementation_gate(Some(svelte.as_ref()), false, false)
         .expect_err("非 ts-like 文件维持门判定");
     assert!(matches!(err, ToolError::BadArgs { .. }), "{err:?}");
 }
