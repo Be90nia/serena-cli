@@ -8888,6 +8888,78 @@ mod wait_ready_progress_tests {
     }
 }
 
+/// bd serena-rust-lxwk：语义相 empty-ready 闩的纯函数契约（判定 + 计数推进 +
+/// 降级载荷形态）。
+#[cfg(test)]
+mod semantic_empty_ready_latch_tests {
+    use super::*;
+
+    #[test]
+    fn latch_fires_after_two_consecutive_empty_answer_rounds_past_floor() {
+        // 契约口径：2 次交互成功且全空 → ready（degraded 标注）。
+        assert!(semantic_empty_ready_latched(2, SEMANTIC_EMPTY_READY_FLOOR));
+        assert!(semantic_empty_ready_latched(
+            5,
+            SEMANTIC_EMPTY_READY_FLOOR + Duration::from_secs(30)
+        ));
+    }
+
+    #[test]
+    fn latch_holds_below_time_floor_for_slow_semantic_ls() {
+        // rust 4.2s / jdtls 3.2s 冷启动 hover 空窗（D2 实测）必须走真 ready 路径：
+        // 地板内连击再多不闩，防 17 个达标语言的 ready 语义被砍成假 ready。
+        assert!(!semantic_empty_ready_latched(
+            2,
+            SEMANTIC_EMPTY_READY_FLOOR - Duration::from_millis(1)
+        ));
+        assert!(!semantic_empty_ready_latched(9, Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn latch_needs_full_round_count() {
+        assert!(!semantic_empty_ready_latched(1, SEMANTIC_EMPTY_READY_FLOOR));
+        assert!(!semantic_empty_ready_latched(0, SEMANTIC_EMPTY_READY_FLOOR));
+    }
+
+    #[test]
+    fn failed_probe_interaction_resets_streak_not_counts() {
+        // 契约：1 次交互失败不计入闩——失败轮清零连击（空,空,失败,空 → 1，不闩）。
+        let mut streak = 0;
+        streak = bump_empty_answer_rounds(streak, 2, false);
+        streak = bump_empty_answer_rounds(streak, 2, false);
+        assert_eq!(streak, 2);
+        streak = bump_empty_answer_rounds(streak, 0, true);
+        assert_eq!(streak, 0, "失败轮必须断连击");
+        streak = bump_empty_answer_rounds(streak, 3, false);
+        assert_eq!(streak, 1);
+        assert!(!semantic_empty_ready_latched(
+            streak,
+            SEMANTIC_EMPTY_READY_FLOOR
+        ));
+    }
+
+    #[test]
+    fn round_without_semantic_probes_keeps_streak_untouched() {
+        // 无落点轮（probe_count==0）既不推进也不清零——powershell 类「无探针
+        // 落点」形态不能靠无交互轮凑闩。
+        assert_eq!(bump_empty_answer_rounds(1, 0, false), 1);
+        assert_eq!(bump_empty_answer_rounds(2, 0, false), 2);
+    }
+
+    #[test]
+    fn empty_ready_payload_carries_stage_ready_true_and_degraded_marker() {
+        let p = semantic_empty_ready_payload(WaitStage::Semantic);
+        assert_eq!(p.get("stage").and_then(|v| v.as_str()), Some("semantic"));
+        assert_eq!(p.get("ready").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            p.get("degraded").and_then(|v| v.as_str()),
+            Some("probe-answered-empty")
+        );
+        let d = semantic_empty_ready_payload(WaitStage::Def);
+        assert_eq!(d.get("stage").and_then(|v| v.as_str()), Some("def"));
+    }
+}
+
 /// P0-3（盲测模式 C）：探针「方法不支持」fail-fast 判定的纯函数契约。
 #[cfg(test)]
 mod fix_p0_unsupported_probe_tests {
