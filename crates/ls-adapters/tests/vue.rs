@@ -20,7 +20,8 @@ use lsp_types::InitializeParams;
 #[test]
 fn metadata() {
     common::assert_basic_metadata(VueAdapter, "vue-language-server", &[LanguageId::Vue]);
-    // hybrid 模式下 implementation 由 tsserver 桥承担。
+    // hybrid 模式下 implementation 由伴生 TS 会话承担（主 LS -32601 实测，
+    // ↖ mirror: vue_language_server.py@addcff04）。
     assert!(VueAdapter.supports_implementation());
 }
 

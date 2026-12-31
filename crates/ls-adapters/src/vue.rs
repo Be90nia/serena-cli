@@ -462,7 +462,12 @@ impl LanguageServerAdapter for VueAdapter {
     }
 
     fn supports_implementation(&self) -> bool {
-        // hybrid 模式下 Volar 将 implementation 转发 tsserver（3.x 全转发形态）。
+        // ↖ mirror: vue_language_server.py@addcff04 `supports_implementation_request`
+        // （Δ：上游另加 `request_implementation` 委派 _ts_server，我方委派 =
+        // `semantic_session` 路由伴生，见 trait doc）。主 LS 广告 implementationProvider
+        // 却不处理该方法——真机实测 -32601 Unhandled method（record
+        // local/a3-vue-impl-record.jsonl 帧 id 3/4），「3.x 全转发」旧注释已证伪。
+        // 能力由伴生提供；supervisor 消费路由随 wave4 B3 生效。
         true
     }
 }
