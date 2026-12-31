@@ -23,6 +23,7 @@ use serde_json::json;
 use supervisor::{Supervisor, SupervisorTrait, ToolError};
 
 mod lint_shell;
+mod tools_schema;
 
 /// 转发超时（工具请求 300s；管理命令 3s，daemon 卡死时 stop-all 快速失败）。
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(300);
@@ -65,13 +66,13 @@ const BEFORE_HELP_GUIDE: &str = "\
 
 /// 杠精 ke2a：65 个功能子命令无分组导读 → AI 一次 help 定位候选命令，减少盲猜轮次。
 const AFTER_HELP_GUIDE: &str = "\
-按用途找命令（全 66 个，不含 help 元命令；用法细节 `<cmd> --help`）:
+按用途找命令（全 67 个，不含 help 元命令；用法细节 `<cmd> --help`）:
   读/导航      overview symbol-tree read-file list-dir find-file search find-symbol symbol-body edit-context containing-symbol defining-symbol repo-map
   语义查询     def refs hover find-implementations find-referencing-symbols find-referencing-code-snippets completion signature-help code-action document-highlight call-hierarchy type-hierarchy moniker document-link inlay-hint folding-range semantic-tokens code-lens
   诊断         diagnostics workspace-diagnostic
   写/编辑      replace-body replace-text-in-symbol fuzzy-edit insert-text-before-symbol insert-text-after-symbol delete-text-in-symbol insert-at-line replace-lines delete-lines rename-symbol safe-delete-symbol create-text-file format format-range
   事务/工作流  undo redo diff find-test test recipe
-  LS/环境      status project-info change-history warm wait-ready stop-all install uninstall ls-use ls-list ls-remove doctor shell lint-shell
+  LS/环境      status project-info change-history warm wait-ready stop-all install uninstall ls-use ls-list ls-remove doctor shell lint-shell tools-schema
 
 约定: 行号一律 1-based 含端；stdout 只出 JSON（成功=data 载荷 / 失败=error 对象 {code,message,retryable}，用法错 rc=2 同流），stderr=[warn]/[hint]/[error] 人读行；
 全局旗在子命令前后均可传: --project --lang --json --compress --max-tokens --dry-run --invocation-id --request-timeout --index-timeout --warmup-timeout；
@@ -887,6 +888,7 @@ enum Cmd {
     ///   {"id":1,"cmd":"find-symbol","args":{"query":"foo","limit":10}}
     ///   {"id":2,"cmd":"status"}
     ///   {"id":3,"cmd":"exit"}
+    ///   {"id":3,"cmd":"__schema__"}              —— 导出全工具 schema（GH#13）
     /// 响应：{"id":<n>,"ok":true,"data":...} 或 {"id":<n>,"ok":false,"error":...}。
     /// 单 daemon 顺序多 project：跨 project 调用会隐式切换 active_project（LS
     /// session 按 project 复用池），首次切换响应带 `project switched: A -> B`
@@ -930,6 +932,9 @@ enum Cmd {
         #[arg(long)]
         strict: bool,
     },
+    /// 导出全部子命令的机器可读 schema（GH#13）：宿主读 exe 自动注册工具，
+    /// 禁下游手写映射表。stdout 纯 JSON rc=0；与 shell `__schema__` 内建同源。
+    ToolsSchema,
 }
 
 fn main() -> ExitCode {
@@ -1127,6 +1132,8 @@ async fn cli_main() -> ExitCode {
             };
             return ExitCode::from(lint_shell::run(&text, *json, *strict));
         }
+        // tools-schema：纯本地 clap 反射导出，不碰 daemon/lock。
+        Some(Cmd::ToolsSchema) => return cmd_tools_schema(),
         // install 内部自建 blocking runtime（下载），必须在阻塞线程跑。
         Some(Cmd::Install {
             lang,
@@ -3401,6 +3408,7 @@ fn tool_request(cmd: &Option<Cmd>) -> Option<(&'static str, serde_json::Value)> 
         | Some(Cmd::Shell)
         | Some(Cmd::Doctor { .. })
         | Some(Cmd::LintShell { .. })
+        | Some(Cmd::ToolsSchema)
         | Some(Cmd::WaitReady { .. })
         | None => return None,
     })
@@ -5574,6 +5582,21 @@ fn print_json(v: &serde_json::Value) -> Result<(), ToolError> {
     );
     Ok(())
 }
+/// `tools-schema` 子命令：stdout 纯 JSON 导出全部子命令 schema（GH#13）。
+/// 与 shell `__schema__` 内建共用 tools_schema::tools_schema_json（禁两份实现）。
+fn cmd_tools_schema() -> ExitCode {
+    match serde_json::to_string_pretty(&tools_schema::tools_schema_json()) {
+        Ok(s) => {
+            println!("{s}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("tools-schema: serialize: {e}");
+            ExitCode::from(3)
+        }
+    }
+}
+
 // ============== shell 模式 (Task 18) ==============
 
 /// 长连接 shell：stdin/stdout JSONL。
@@ -5803,6 +5826,11 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<(String, String), String>>,
 {
+    // GH#13：schema 内建 —— 与 tools-schema 子命令共用同一 builder（禁两份实现）。
+    if cmd == "__schema__" {
+        return Ok(tools_schema::tools_schema_json());
+    }
+
     // 管理命令。
     if cmd == "status" {
         let resp = client
@@ -5820,63 +5848,12 @@ where
         return Ok(data);
     }
 
-    // LSP 工具：透传到 /tools/{name}。
-    let tool = match cmd {
-        "overview"
-        | "symbol-tree"
-        | "hover"
-        | "diagnostics"
-        | "def"
-        | "refs"
-        | "containing-symbol"
-        | "defining-symbol"
-        | "signature-help"
-        | "symbol-body"
-        | "replace-body"
-        | "completion"
-        | "search"
-        | "find-symbol"
-        | "find-implementations"
-        | "rename-symbol"
-        | "code-action"
-        | "format"
-        | "format-range"
-        | "inlay-hint"
-        | "document-highlight"
-        | "folding-range"
-        | "semantic-tokens"
-        | "code-lens"
-        | "document-link"
-        | "call-hierarchy"
-        | "type-hierarchy"
-        | "moniker"
-        | "workspace-diagnostic"
-        | "read-file"
-        | "list-dir"
-        | "find-file"
-        | "find-referencing-symbols"
-        | "find-referencing-code-snippets"
-        | "replace-text-in-symbol"
-        | "insert-text-after-symbol"
-        | "insert-text-before-symbol"
-        | "delete-text-in-symbol"
-        | "safe-delete-symbol"
-        | "insert-at-line"
-        | "replace-lines"
-        | "delete-lines"
-        // 内容寻址编辑（omp edit 语义，bd serena-rust-294o）。
-        | "fuzzy-edit"
-        // IDE undo/redo（事务版快照栈）+ 新建文件 —— supervisor 侧 tool 层实现。
-        | "create-text-file"
-        | "undo"
-        | "redo"
-        // recipe 批1 地基三原子命令。
-        | "test"
-        | "diff"
-        | "find-test"
-        // recipe 批4 编排层单入口。
-        | "recipe" => cmd,
-        other => return Err(format!("unknown cmd: {other}")),
+    // LSP 工具：透传到 /tools/{name}。名单本体 = tools_schema::SHELL_TOOLS
+    // （GH#13：dispatch 与 tools-schema builder 同表，禁另列副本）。
+    let tool = if tools_schema::SHELL_TOOLS.contains(&cmd) {
+        cmd
+    } else {
+        return Err(format!("unknown cmd: {cmd}"));
     };
     let body = json!({
         "project_root": project_root.to_string_lossy(),

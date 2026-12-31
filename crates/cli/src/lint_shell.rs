@@ -143,6 +143,8 @@ const TOOL_NAMES: &[&str] = &[
     "shell",
     "doctor",
     "lint-shell",
+    // tools-schema（GH#13）：CLI 面自省导出，非 lint 对象——仅为与 enum Cmd 对账。
+    "tools-schema",
     "wait-ready",
 ];
 

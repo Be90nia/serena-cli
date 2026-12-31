@@ -36,7 +36,7 @@ Test / diff / find-test (4): `test <target> [name]` (cargo/npm backends auto-sel
 
 Completion (1): `completion` (with `--limit` and per-file-suffix trigger inference)
 
-Admin (9): `status` · `project-info` (project root + git branch/HEAD + daemon/LS state; probe semantics, never lazy-spawns) · `stop-all` · `install <lang>` · `uninstall <lang>` · `ls-use <lang-or-id> <path>` · `ls-list` · `ls-remove <id>` · `shell` (JSONL stdin/stdout session)
+Admin (10): `status` · `project-info` (project root + git branch/HEAD + daemon/LS state; probe semantics, never lazy-spawns) · `stop-all` · `install <lang>` · `uninstall <lang>` · `ls-use <lang-or-id> <path>` · `ls-list` · `ls-remove <id>` · `shell` (JSONL stdin/stdout session) · `tools-schema` (machine-readable subcommand schema for host auto-registration; `__schema__` builtin inside shell sessions)
 
 Long-tail (20): `defining-symbol` · `edit-context` · `repo-map` · `warm` · `wait-ready` · `doctor` · `lint-shell` · `workspace-diagnostic` · `format` · `format-range` · `inlay-hint` · `document-highlight` · `folding-range` · `semantic-tokens` · `code-lens` · `document-link` · `call-hierarchy` · `type-hierarchy` · `moniker` · `code-action` (list available codeActions; `--kind` filter)
 
