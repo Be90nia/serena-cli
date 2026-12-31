@@ -2906,7 +2906,8 @@ impl Supervisor {
         });
         let resp: Option<serde_json::Value> = session
             .request("textDocument/prepareTypeHierarchy", params, TOOL_TIMEOUT)
-            .await?;
+            .await
+            .map_err(|e| map_type_hierarchy_err(lang.as_str(), e))?;
         let raw = resp.unwrap_or(serde_json::Value::Null);
         let (parsed, _degraded) = parse_lsp_items(raw, "type-hierarchy:prepare");
         Ok(parsed)
@@ -2925,10 +2926,13 @@ impl Supervisor {
         let params = json!({ "item": item });
         let resp: Option<serde_json::Value> = session
             .request("typeHierarchy/supertypes", params, TOOL_TIMEOUT)
-            .await?;
+            .await
+            .map_err(|e| map_type_hierarchy_err(lang.as_str(), e))?;
         let raw = resp.unwrap_or(serde_json::Value::Null);
         let (parsed, _degraded) = parse_lsp_items(raw, "type-hierarchy:supertypes");
-        Ok(parsed)
+        // 仓库外（标准库/已装包）/非文件/ignore 命名条目静默过滤 + 去重（§5-3；
+        // prepare 不过滤：其输出是后续调用的输入）。
+        Ok(filter_type_hierarchy_items(root, parsed))
     }
 
     /// `typeHierarchy/subtypes`：子类型列表（OOP 继承链向下）。
@@ -2944,10 +2948,12 @@ impl Supervisor {
         let params = json!({ "item": item });
         let resp: Option<serde_json::Value> = session
             .request("typeHierarchy/subtypes", params, TOOL_TIMEOUT)
-            .await?;
+            .await
+            .map_err(|e| map_type_hierarchy_err(lang.as_str(), e))?;
         let raw = resp.unwrap_or(serde_json::Value::Null);
         let (parsed, _degraded) = parse_lsp_items(raw, "type-hierarchy:subtypes");
-        Ok(parsed)
+        // 同 supertypes：仓库外过滤 + 去重。
+        Ok(filter_type_hierarchy_items(root, parsed))
     }
 
     /// `textDocument/moniker`：符号的全局 / 项目 / 局部标识符（用于跨仓库跳转 / git
@@ -6446,6 +6452,82 @@ pub(crate) fn uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
         s[..1].make_ascii_uppercase();
     }
     Some(std::path::PathBuf::from(s.replace('\\', "/")))
+}
+
+/// type-hierarchy supertypes/subtypes 结果过滤：仓库外条目（标准库/已装包）、
+/// 非文件 uri、内置 ignore 命名条目丢弃，再按 (uri 归一小写, line, col, kind)
+/// 去重。↖ mirror: ls.py@4484201f（is_relative_to+isfile+去重；Windows 跨盘
+/// containment 用 strip_prefix 判空——commonpath 跨盘抛 ValueError，上游同位炸点）。
+pub fn filter_type_hierarchy_items(
+    root: &Path,
+    items: Vec<lsp_types::TypeHierarchyItem>,
+) -> Vec<lsp_types::TypeHierarchyItem> {
+    let canon_root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut seen: Vec<(String, u32, u32, lsp_types::SymbolKind)> = Vec::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(path) = uri_to_path(item.uri.as_str()) else {
+            continue; // 非文件 uri（untitled:/jdt: 等）丢弃
+        };
+        // 两侧都 canonicalize：短名（8.3）/大小写漂移环境两侧形态仍一致。
+        let path = dunce::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !path_is_under(&canon_root, &path) || !path.is_file() {
+            continue; // 仓库外 / 非文件条目
+        }
+        if path.components().any(|c| {
+            c.as_os_str()
+                .to_str()
+                .is_some_and(crate::fs_tools::should_ignore)
+        }) {
+            continue; // target/node_modules/venv 等内置 ignore 命名（与 filtered_walker 同表）
+        }
+        let key = (
+            item.uri.as_str().to_lowercase(),
+            item.range.start.line,
+            item.range.start.character,
+            item.kind,
+        );
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        out.push(item);
+    }
+    out
+}
+
+/// Windows 大小写不敏感 containment（LS 推送 uri 盘符大小写漂移，路径大小写双重
+/// 身份教训）；其余平台精确比对。前缀不合（含跨盘）即 false——禁 commonpath。
+fn path_is_under(root: &Path, p: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let root_lower = root.to_string_lossy().to_lowercase();
+        let p_lower = p.to_string_lossy().to_lowercase();
+        Path::new(&p_lower)
+            .strip_prefix(Path::new(&root_lower))
+            .is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        p.strip_prefix(root).is_ok()
+    }
+}
+
+/// type-hierarchy 三工具的请求错误映射：`-32601 MethodNotFound` = LS 不实现
+/// typeHierarchy（或此处无层级），裸穿 rpc 码对 AI 不可操作 → 转 BadArgs 指路
+/// （workspace-diagnostic 同款先例；wire 码表不动，禁「warming」话术——该形态
+/// 是永久态，等不出来）。其余错误原样透传。
+pub fn map_type_hierarchy_err(lang: &str, e: CoreError) -> ToolError {
+    match e {
+        CoreError::Rpc { code: -32601, .. } => ToolError::BadArgs {
+            detail: format!(
+                "type-hierarchy: LS `{lang}` does not implement typeHierarchy (MethodNotFound); \
+                 no hierarchy known here — switch to a language whose LS supports \
+                 typeHierarchy, or use `find-implementations` as an alternative"
+            ),
+        },
+        other => ToolError::Core(other),
+    }
 }
 
 /// 符号名错位容差窗：`location.range` 是含 attribute/doc 的 full range，起点行
