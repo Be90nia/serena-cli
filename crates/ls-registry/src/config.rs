@@ -128,14 +128,39 @@ pub(crate) fn load_external(path: &Path) -> Option<spec::ServersToml> {
 
 /// 覆盖/冲突可观测性（PM 拍板：保留显式覆盖 + warn，非拒绝）。内置表无 priority
 /// 字段恒 0，故 external priority ≥ 0 的冲突条目必在 `merge_pick` 中胜出，加载时
-/// 逐条 warn 一行；负 priority = 显式让位内置，不告警。扩展名撞内置路由时内置优先，
+/// warn；负 priority = 显式让位内置，不告警。扩展名撞内置路由时内置优先，
 /// external 条目间互撞时命中未定义——均 warn 提醒。
+///
+/// bd serena-rust-khki（D4-B）：逐条 warn 在本机 26 行/命令，stderr[:400] 截断把
+/// 真错误整体挤掉——折叠为 1 行汇总；逐条明细存 `CONFLICT_DETAIL_LINES`，由
+/// `doctor --json` 的 `external_conflicts` 字段透出（汇总行文案即指向它）。
 fn warn_external_conflicts(ext: &spec::ServersToml) {
     let mut lines = Vec::new();
     collect_conflict_warnings(ext, &CONFLICT_WARNINGS_EMITTED, &mut lines);
-    for line in lines {
-        eprintln!("{line}");
+    if lines.is_empty() {
+        return;
     }
+    let _ = CONFLICT_DETAIL_LINES.set(lines.clone());
+    eprintln!("{}", conflict_summary_line(lines.len()));
+}
+
+/// 折叠汇总行（可测锚）：stderr 每命令最多 1 行；明细走 `doctor --json`。
+fn conflict_summary_line(count: usize) -> String {
+    format!(
+        "warning: external-servers.toml: {count} override/conflict entries applied \
+         (run `serena-cli doctor --json` for detail)"
+    )
+}
+
+/// 本进程首次加载external-servers.toml 时记录的冲突明细（doctor --json 透出面）。
+static CONFLICT_DETAIL_LINES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// 首次加载记录的逐条冲突明细（空 = 本机无 external-servers.toml 或无冲突）。
+pub fn external_conflict_details() -> &'static [String] {
+    CONFLICT_DETAIL_LINES
+        .get()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
 }
 
 /// 进程级「已告警」位（bd serena-rust-fdwb ①）：首次加载收编全部冲突警告，后续
@@ -1782,6 +1807,22 @@ package = "@vue/language-server"
                 .binary_name,
             "fake-marksman"
         );
+    }
+
+    // bd serena-rust-khki（D4-B）：26 行/命令的冲突警告折叠为 1 行汇总——
+    // stderr[:400] 截断保序（真错误不再被逐条明细挤掉），明细走 doctor --json。
+    #[test]
+    fn conflict_summary_line_is_single_line_with_count_and_doctor_pointer() {
+        let s = conflict_summary_line(26);
+        assert!(!s.contains('\n'), "summary must fold to one line: {s}");
+        assert!(s.contains("26"), "count must appear: {s}");
+        assert!(s.contains("doctor --json"), "pointer to detail sink: {s}");
+        assert!(
+            s.starts_with("warning: "),
+            "stderr channel prefix kept: {s}"
+        );
+        let one = conflict_summary_line(1);
+        assert!(!one.contains('\n') && one.contains('1'), "{one}");
     }
 
     /// fdwb ①：重复加载只告一次——首个调用者收编全部冲突警告行，后续调用得空

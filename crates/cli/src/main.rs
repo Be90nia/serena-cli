@@ -2124,12 +2124,13 @@ async fn cmd_wait_ready(
         match &overview {
             Err(ProbeFailure::Other(e)) => {
                 if let Some(code) = not_installed_exit(e, lang.as_deref()) {
-                    ls_env_mismatch_hint(lang.as_deref(), &root).await;
+                    ls_env_mismatch_hint(&client, &base, &token, lang.as_deref(), &root).await;
                     return code;
                 }
                 // P0-3：-32601 类确定性「方法不支持」→ 立即失败，禁无限轮询。
+                //（khki：此路径无 LS_NOT_INSTALLED，禁发环境错位 hint——能力不支持
+                // 与 daemon/客户端装态无关，发了即误导排障方向。）
                 if let Some(reason) = unsupported_probe_reason(None, Some(e)) {
-                    ls_env_mismatch_hint(lang.as_deref(), &root).await;
                     return unsupported_exit(&reason, lang.as_deref());
                 }
                 // 7m8 观测补口：.ok() 静默吞错会让「恒 symbol-pending」无法与「真未就绪」
@@ -2177,8 +2178,9 @@ async fn cmd_wait_ready(
         }
         // P0-3：overview_skipped（LS 不实现 documentSymbol）= 符号索引探针永久失效，
         // 各档位判据全建立在 overview 上——立即失败并明说，禁继续轮询。
+        // khki：overview_skipped 载荷 = LS 能力缺失（会话已建立、无 NotInstalled）
+        // ——禁发 DAEMON_STALE/LS_MISSING 类环境错位 hint（D2 sql 误报实锤）。
         if let Some(reason) = unsupported_probe_reason(overview.as_ref(), None) {
-            ls_env_mismatch_hint(lang.as_deref(), &root).await;
             return unsupported_exit(&reason, lang.as_deref());
         }
         let symbol_up = overview.as_ref().and_then(|data| {
@@ -2291,7 +2293,14 @@ async fn cmd_wait_ready(
                         Err(ProbeFailure::Other(e)) => {
                             probe_timeouts = 0;
                             if let Some(code) = not_installed_exit(&e, lang.as_deref()) {
-                                ls_env_mismatch_hint(lang.as_deref(), &root).await;
+                                ls_env_mismatch_hint(
+                                    &client,
+                                    &base,
+                                    &token,
+                                    lang.as_deref(),
+                                    &root,
+                                )
+                                .await;
                                 return code;
                             }
                             if let Some(reason) = unsupported_probe_reason(None, Some(&e)) {
@@ -2357,7 +2366,8 @@ async fn cmd_wait_ready(
                     Err(ProbeFailure::Other(e)) => {
                         probe_timeouts = 0;
                         if let Some(code) = not_installed_exit(&e, lang.as_deref()) {
-                            ls_env_mismatch_hint(lang.as_deref(), &root).await;
+                            ls_env_mismatch_hint(&client, &base, &token, lang.as_deref(), &root)
+                                .await;
                             return code;
                         }
                         if let Some(reason) = unsupported_probe_reason(None, Some(&e)) {
@@ -2415,7 +2425,8 @@ async fn cmd_wait_ready(
                     }
                     Err(ProbeFailure::Other(e)) => {
                         if let Some(code) = not_installed_exit(&e, lang.as_deref()) {
-                            ls_env_mismatch_hint(lang.as_deref(), &root).await;
+                            ls_env_mismatch_hint(&client, &base, &token, lang.as_deref(), &root)
+                                .await;
                             return code;
                         }
                         // P0-3：find-symbol 全 lang 不支持 → BadArgs detail 含
@@ -3463,15 +3474,39 @@ fn path_escapes_hint(err: &serde_json::Value) -> Option<&'static str> {
 /// 2) hint 用 [hint][ACTION] 前缀（伪彩色 ANSI 大写），与 daemon 启动进度行
 ///    等行宽内区分，stderr 末尾定位更稳；
 /// 3) 两套分支给不同行动指引——错位（stop-all 重试）vs 真没装（install / 生态命令）。
-async fn ls_env_mismatch_hint(lang: Option<&str>, root: &Path) {
+///
+/// bd serena-rust-khki（D4-B）代际校验：`[hint][DAEMON_STALE]` 的「旧二进制」指控
+/// 先对 /status 的 `binary_path`（daemon current_exe）与当前 exe 核代际——同代
+/// （同 exe）时 daemon 并非旧二进制，改发 `[hint][DAEMON_ENV]`（PATH/APPDATA 快照
+/// 或失败 memo 陈旧，行动同为 stop-all 重试）；/status 不可达或缺字段（旧 daemon）
+/// → 未知，维持 DAEMON_STALE 原文。另：本 hint 只应在 daemon 真报 LS_NOT_INSTALLED
+/// 的路径调用——overview_skipped 类「能力不支持」载荷与 NotInstalled 无关，调用即
+/// 误报（D2 sql 实锤）。
+async fn ls_env_mismatch_hint(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    lang: Option<&str>,
+    root: &Path,
+) {
     let Some(lang) = lang else {
         return;
     };
     match ls_registry::probe_launch(lang, root).await {
-        Ok(()) => eprintln!(
-            "[hint][DAEMON_STALE] `{lang}` LS is launchable from this shell, but the daemon reports LS_NOT_INSTALLED — daemon was spawned with a different PATH (or by an older binary). \
-             Fix: run `serena-cli stop-all` and retry your command."
-        ),
+        Ok(()) => {
+            let stale_text = format!(
+                "[hint][DAEMON_STALE] `{lang}` LS is launchable from this shell, but the daemon reports LS_NOT_INSTALLED — daemon was spawned with a different PATH (or by an older binary). \
+                 Fix: run `serena-cli stop-all` and retry your command."
+            );
+            let text = match daemon_binary_path(client, base, token).await {
+                Some(exe) if same_binary_generation(&exe) => format!(
+                    "[hint][DAEMON_ENV] `{lang}` LS is launchable from this shell, but the daemon (same binary) reports LS_NOT_INSTALLED — the daemon's env snapshot (PATH/APPDATA) or in-memory install state predates this shell. \
+                     Fix: run `serena-cli stop-all` and retry your command."
+                ),
+                _ => stale_text,
+            };
+            eprintln!("{text}");
+        }
         // 永久类（本平台无产物/规格无效，bd serena-rust-fdwb ②）：install 是死路、
         // ls-use 指引 stdout wire message 已带一次——stderr 只标状态，不重复指引。
         Err(e) if probe_err_is_permanent(&e) => eprintln!("{}", ls_unavailable_hint_text(lang)),
@@ -3498,6 +3533,47 @@ fn ls_unavailable_hint_text(lang: &str) -> String {
         "[hint][LS_UNAVAILABLE] `{lang}` LS is unavailable on this platform (no published artifact) — \
          this is permanent, not a missing binary; the stdout error payload lists the alternatives."
     )
+}
+
+/// daemon /status 的 `binary_path`（bd ulq 观测字段）。/status 不可达或旧 daemon
+/// 缺字段 → None = 代际未知，调用方回落保守文案。
+async fn daemon_binary_path(client: &reqwest::Client, base: &str, token: &str) -> Option<String> {
+    let resp = client
+        .get(format!("{base}/status"))
+        .header("X-Serena-Token", token)
+        .timeout(MGMT_TIMEOUT)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    body.get("binary_path")
+        .and_then(|p| p.as_str())
+        .map(str::to_string)
+}
+
+/// 代际比对：daemon exe 与当前进程 exe 是否同一二进制。字面比对（Windows 大小写
+/// 不敏感归一）失配时 canonicalize 兜底（8.3 短名 / 符号链接安装路径的同文件形态）。
+fn same_binary_generation(daemon_exe: &str) -> bool {
+    let Ok(cur) = std::env::current_exe() else {
+        return false;
+    };
+    let norm = |s: &str| {
+        if cfg!(windows) {
+            s.to_lowercase()
+        } else {
+            s.to_string()
+        }
+    };
+    if norm(daemon_exe) == norm(&cur.to_string_lossy()) {
+        return true;
+    }
+    match (PathBuf::from(daemon_exe).canonicalize(), cur.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// 按子命令转发 HTTP。
@@ -3606,7 +3682,7 @@ async fn forward(
                 .and_then(|v| v.as_str())
                 .is_some_and(|w| w.contains("not installed"))
             {
-                ls_env_mismatch_hint(lang, &project_root).await;
+                ls_env_mismatch_hint(&client, base, token.as_str(), lang, &project_root).await;
             }
             // 空结果 + warning = 「没符号」可能是「没就绪」（we0/暖机窗口）→
             // 误导性最强的形态，额外给固定 hint；正常空（无 warning）不打，不误报。
@@ -3640,7 +3716,7 @@ async fn forward(
             // 浮顶 = agent 看到 hint 可立即停手决策（stop-all 重试 vs install），
             // 错误全文仅供人肉诊断。
             if err.get("code").and_then(|c| c.as_str()) == Some("LS_NOT_INSTALLED") {
-                ls_env_mismatch_hint(lang, &project_root).await;
+                ls_env_mismatch_hint(&client, base, token.as_str(), lang, &project_root).await;
             }
             // bd fdmj-F10：错误统一裸 JSON 走 stdout（与成功载荷/clap 用法错同流
             // 同形，agent 不再分形态解析）。盲测 P2：stderr 的 [error] 行原样打
@@ -4817,6 +4893,16 @@ fn inject_known_issues(v: &mut serde_json::Value) {
     }
 }
 
+/// bd serena-rust-khki（D4-B）：external-servers.toml 冲突明细注入 doctor --json
+/// 顶层 `external_conflicts`（首次加载时 ls-registry 已记录；无冲突省略键，
+/// StatusResponse skip 语义同款）。
+fn inject_external_conflicts(v: &mut serde_json::Value) {
+    let details = ls_registry::config::external_conflict_details();
+    if !details.is_empty() {
+        v["external_conflicts"] = serde_json::json!(details);
+    }
+}
+
 /// bd serena-rust-pogs：doctor 文本面同源标注——KNOWN_ISSUES 并入 hint 行
 /// （装没装都标，与安装态无关；已有 hint 用 ` | ` 接续）。
 fn annotate_known_issues(report: &mut supervisor::doctor::DoctorReport) {
@@ -4864,10 +4950,12 @@ async fn cmd_doctor(json: bool, fix: bool, lock_path: &Path, project_root: &Path
     }
     if json {
         // bd serena-rust-pogs：先落 Value 注入 `known_issues` 字段再 pretty 打印
-        // （错误话术与退出路径不变）。
+        // （错误话术与退出路径不变）。khki：external-servers.toml 冲突明细同面
+        // 透出（stderr 汇总行「run doctor --json for detail」的指向本体）。
         match serde_json::to_value(&report)
             .map(|mut v| {
                 inject_known_issues(&mut v);
+                inject_external_conflicts(&mut v);
                 v
             })
             .and_then(|v| serde_json::to_string_pretty(&v))
@@ -8596,6 +8684,28 @@ mod blindfix_b_tests {
         // 其他 wire code ≠ 未装（如 BAD_ARGS）不该误判成 install 问题。
         let bad = r#"{"code":"BAD_ARGS","message":"invalid file"}"#;
         assert!(not_installed_exit(bad, None).is_none());
+    }
+
+    // bd serena-rust-khki（D4-B）：DAEMON_STALE 代际校验——同 exe 不指控旧二进制。
+    #[test]
+    fn same_binary_generation_rejects_unrelated_path() {
+        assert!(!same_binary_generation("D:/definitely/not/the/daemon.exe"));
+    }
+
+    #[test]
+    fn same_binary_generation_accepts_current_exe_verbatim() {
+        let cur = std::env::current_exe().expect("test binary exe resolvable");
+        assert!(same_binary_generation(&cur.to_string_lossy()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_binary_generation_matches_case_insensitively_on_windows() {
+        let cur = std::env::current_exe().expect("test binary exe resolvable");
+        let upper = cur.to_string_lossy().to_uppercase();
+        if upper != cur.to_string_lossy() {
+            assert!(same_binary_generation(&upper));
+        }
     }
 
     #[test]

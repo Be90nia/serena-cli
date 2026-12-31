@@ -625,6 +625,27 @@ mod tests {
         assert_eq!(cpp_exts, vec!["c", "cpp", "cc", "cxx", "h", "hpp"]);
     }
 
+    /// bd serena-rust-khki（D4-B）：全体 EXT_TABLE 条目的解析面一致性——
+    /// resolve_lang_name（daemon 工具层）与 file_detect（CLI 探针层）对每个
+    /// 扩展名给出同一语言。任一分裂 = symbol/semantic 两相路由分裂。
+    #[test]
+    fn ext_resolution_matches_detect_language_for_all_ext_table_entries() {
+        for (ext, lang) in EXT_TABLE {
+            let name = format!("probe.{ext}");
+            let path = std::path::Path::new(&name);
+            assert_eq!(
+                resolve_lang_name(path),
+                Some(lang.as_str()),
+                "resolve_lang_name 与 EXT_TABLE 不一致: .{ext}"
+            );
+            assert_eq!(
+                file_detect::detect_language(path),
+                Some(*lang),
+                "file_detect 与 EXT_TABLE 不一致: .{ext}"
+            );
+        }
+    }
+
     #[test]
     fn resolve_handles_no_extension() {
         assert_eq!(resolve(&PathBuf::from("Makefile")), None);
