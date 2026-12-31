@@ -7,7 +7,7 @@
 
 - **项目**：serena-rust — Rust 复刻 oraios/serena@`7a296833`（CLI + skill，无 MCP，用户明确拒绝 MCP）
 - **形态**：7-crate Cargo workspace + 唯一 bin（`serena-cli.exe` 内含 daemon）
-- **上游基线**：oraios/serena@`7a296833`（2026-09-24 main；mirror 锚多锚并存见 `ARCHITECTURE.md` 卷首）
+- **上游基线**：oraios/serena@`8fbaa08f`（2026-12-28 main，2026-12-31 wave4 同步；mirror 锚多锚并存见 `ARCHITECTURE.md` 卷首）
 - **复刻范围**：只读 `src/solidlsp/`（MIT）取行为语义；`src/serena/`（GPL）禁读禁参考
 - **工作平台**：Windows 优先（用户环境 win32 x64）；Unix 等价路径标注但不阻塞
 - **rust-toolchain**：`channel = "1.89"`（`rust-toolchain.toml` 钉版）
