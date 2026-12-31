@@ -345,8 +345,8 @@ fn phase3_pkg_entries_parse_with_upstream_pins() {
     assert_eq!(ty.package, "ty");
     assert_eq!(ty.args, Some(vec!["server".to_string()]));
     let pyrefly = servers["python_pyrefly"].uvx.as_ref().unwrap();
-    // W6 批升版：上游 PYREFLY_VERSION = 1.2.0（pyrefly_server.py@7a296833）。
-    assert_eq!(pyrefly.version.as_deref(), Some("1.2.0"));
+    // W6 批 adopt 1.2.0（pyrefly_server.py@7a296833）；4ae5e870 升版 1.5.3。
+    assert_eq!(pyrefly.version.as_deref(), Some("1.5.3"));
     assert_eq!(pyrefly.args, Some(vec!["lsp".to_string()]));
     assert_eq!(
         servers["fortls"].uvx.as_ref().unwrap().version.as_deref(),
@@ -1360,10 +1360,25 @@ fn w3_php_lua_scala_swift_doors_wired() {
         adapter_for("scala").is_some(),
         "scala 已 T2 接管（bd 69e W3 采纳）"
     );
-    // phpactor 仍占语言路由 `php`（存量条目本体不动）。
+    // phpactor 仍占语言路由 `php`（存量条目本体不动）；Windows 默认门 P3 切
+    // intelephense（fd91b165：Phpactor Windows indexer 600s 空索引）——平台别名
+    // 见 config.rs `platform_lang_alias`，本断言按平台择期望值。
     let (php_route_id, _) =
         spec_for("php").unwrap_or_else(|| panic!("--lang php must route to a spec"));
-    assert_eq!(php_route_id, "phpactor", "语言路由 php 归 phpactor（存量）");
+    let php_default = if cfg!(windows) {
+        "intelephense"
+    } else {
+        "phpactor"
+    };
+    assert_eq!(
+        php_route_id, php_default,
+        "语言路由 php 默认门（P3：Windows 切 intelephense）"
+    );
+    assert_eq!(
+        spec_for("phpactor").map(|(i, _)| i),
+        Some("phpactor"),
+        "显式 id `--lang phpactor` 路由不变"
+    );
 
     // LSP didOpen 官方口径：仅 intelephense→php 显式映射；lua/scala/swift 恒等。
     // r8.5：devsense_php 同样映射到 "php"（同 intelephense 理由）。
@@ -1840,7 +1855,7 @@ fn w3b_pyrefly_angular_doors_wired() {
 
     let servers = parsed_servers();
 
-    // pyrefly：T2 接管（W3b），uvx pin 1.2.0 + args lsp 与上游 Uvx provider 对齐。
+    // pyrefly：T2 接管（W3b），uvx pin 1.5.3（4ae5e870）+ args lsp 与上游对齐。
     let (pyrefly_id, _) =
         spec_for("python_pyrefly").unwrap_or_else(|| panic!("--lang python_pyrefly must route"));
     assert_eq!(pyrefly_id, "python_pyrefly");
@@ -1849,7 +1864,7 @@ fn w3b_pyrefly_angular_doors_wired() {
         "pyrefly 已 T2 接管（bd 69e W3b 采纳）"
     );
     let pyrefly = servers["python_pyrefly"].uvx.as_ref().unwrap();
-    assert_eq!(pyrefly.version.as_deref(), Some("1.2.0"));
+    assert_eq!(pyrefly.version.as_deref(), Some("1.5.3"));
     assert_eq!(pyrefly.args, Some(vec!["lsp".to_string()]));
     // .py 扩展名仍归主 Python 门（变体门仅 --lang 显式可达）。
     assert_eq!(LanguageId::from_extension("py"), Some(LanguageId::Python));

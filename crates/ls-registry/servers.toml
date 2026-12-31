@@ -358,6 +358,8 @@ install_hint = "fetch the vspackage, gunzip it, then extract with python3 -m zip
 install_hint_windows = "fetch the vspackage, gunzip it, then extract with python -m zipfile, and put the directory containing Microsoft.Dynamics.Nav.EditorServices.Host.exe (self-contained, bundles .NET 8.0.24) on PATH (Windows has no /usr/local/bin; e.g. copy it to a folder already on PATH or extend PATH via Settings > Environment Variables)"
 
 [servers.bsl]
+# P5 拍板不升级：上游 97bf527a 已 0.29.0→1.0.7（DownloadedDependency+hash DB+新增
+# allowed_hosts），升级前置 = 重算 5 平台 sha256 + allowed_hosts 扩充。
 languages = ["bsl"]
 install = "download"
 exec = ["java", "-jar", "{bin}"]
@@ -916,6 +918,11 @@ allowed_hosts = ["github.com", "release-assets.githubusercontent.com", "objects.
 # 需 FPC（apt fpc）。
 
 [servers.phpactor]
+# ↖ mirror: phpactor.py@fd91b165 —— 上游 docstring 平台事实：Windows 上 indexer
+# 宣告 "Indexing workspace" 后零进度（CI 实测 600s 仍空索引，同 workspace 其它平台
+# ~9s），indexing_timeout 到期后跨文件查询全空；上游建议 Windows 用 Intelephense /
+# PHPantom。我方 P3 拍板：Windows 语言 `php` 默认门经 platform_lang_alias（config.rs）
+# 改指 intelephense；本条目 `--lang phpactor` 显式路由/安装不变。
 languages = ["php"]
 install = "download"
 exec = ["php", "{bin}", "language-server"]
@@ -1462,12 +1469,13 @@ languages = ["python_pyrefly"]
 install = "uvx"
 source_commit = "7a296833"
 [servers.python_pyrefly.uvx]
-# 上游 adopt W6：PYREFLY_VERSION = "1.2.0"（pyrefly_server.py@7a296833 L36）。
+# 上游 adopt W6：PYREFLY_VERSION = "1.2.0"（pyrefly_server.py@7a296833 L36）；
+# 1.5.3 升版锚 pyrefly_server.py@4ae5e870（Bump Pyrefly 1.2.0 -> 1.5.3）。
 # W3b 起 T2 接管会话（pyrefly_server.rs：workspace/configuration 必答 + pyrefly.toml
 # workspace 边界 + $/progress 索引等待；--lang python_pyrefly 显式路由，.py 归主
 # Python 门）——本条目留 install/doctor 面（nextflow 同款）。
 package = "pyrefly"
-version = "1.2.0"
+version = "1.5.3"
 entrypoint = "pyrefly"
 args = ["lsp"]
 
@@ -1512,6 +1520,8 @@ tool = "csharp-ls"
 # ---- E 类 gem（2 条；要求 ruby + gem 在 PATH）----
 
 [servers.ruby_lsp]
+# P6 拍板不收 .erb：上游 7a2d4fb4 收 .erb 且以 languageId "erb" 打开（以 ruby 打开
+# ERB → 每个 HTML class= 被当未闭合 class，ruby-lsp 失答，#2312）；我方 .erb 不路由。
 languages = ["ruby"]
 # blindtest v5.2 P2-D：.rb 已入 EXT_TABLE（LanguageId::Ruby）→ 裸 .rb 扩展名路由
 # 可达 ruby_lsp；本 extensions 字段退居报错文案分流读（registered_lang_for_extension）。
