@@ -68,6 +68,7 @@ HTTP 保留：`404` 未知工具名、`503` daemon 关停中（CLI 自愈 ≤5s 
 - 入口：`docs/rpc-catalog.json`（已构建产物，对外可读）
 - 源：`crates/supervisor/src/catalog.rs` 内嵌 `json!`（编译期检查）
 - **catalog 双源**纪律：增 `execute_tool` 分支 = 两处同步（教训：undo/redo 战役 agent 漏内嵌源，本地 dev 全绿 + CI 对账测试红）
+- **`tools-schema` 豁免**（GH#13）：CLI 自省面（`serena-cli tools-schema` / shell `__schema__`）是 **CLI 第三源**，由 `crates/cli/src/tools_schema.rs` builder 生成，**不进 catalog 双源同步**；方向守卫相反——`tools-schema` 的 `shell_cmd` 集合 ⊆ catalog 分支集合由漂移守卫测试单向锁定（catalog 增分支不强制回写 tools-schema 表，builder 侧手表 `SHELL_TOOLS` 需手动跟进）
 
 ## 6. 协议版本
 
