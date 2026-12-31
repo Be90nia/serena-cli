@@ -81,8 +81,7 @@ fn windows_lock_path(local_app_data: Option<&str>, user_profile: Option<&str>) -
             .map(|u| PathBuf::from(u).join("AppData").join("Local"))
             .unwrap_or_else(|| PathBuf::from(".")),
     };
-    base.join("serena")
-        .join("daemon.lock")
+    base.join("serena").join("daemon.lock")
 }
 
 /// 工具调用重放日志（d3a）：daemon.lock 同目录 `invocations.jsonl`。
