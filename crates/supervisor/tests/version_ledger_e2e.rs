@@ -23,8 +23,13 @@ async fn sup() -> Supervisor {
     Supervisor::direct().await.expect("direct supervisor")
 }
 
-#[tokio::test]
-async fn write_bumps_version_and_response_carries_it() {
+// 测试 worker 栈对齐生产 16MB（cli/src/main.rs 批2-F 同款；debug poll 帧贴 2MB 悬崖，bd serena-rust-6q6v A0-r1）
+#[test]
+fn write_bumps_version_and_response_carries_it() {
+    run_on_16mb_stack(|| Box::pin(write_bumps_version_and_response_carries_it_body()));
+}
+
+async fn write_bumps_version_and_response_carries_it_body() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
     let s = sup().await;
@@ -61,8 +66,15 @@ async fn write_bumps_version_and_response_carries_it() {
     assert_eq!(r3["content_version"], json!(1), "读类响应带版本: {r3}");
 }
 
-#[tokio::test]
-async fn stale_expected_rejects_without_touching_file_or_txn_stack() {
+// 测试 worker 栈对齐生产 16MB（cli/src/main.rs 批2-F 同款；debug poll 帧贴 2MB 悬崖，bd serena-rust-6q6v A0-r1）
+#[test]
+fn stale_expected_rejects_without_touching_file_or_txn_stack() {
+    run_on_16mb_stack(|| {
+        Box::pin(stale_expected_rejects_without_touching_file_or_txn_stack_body())
+    });
+}
+
+async fn stale_expected_rejects_without_touching_file_or_txn_stack_body() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_string_lossy().to_string();
     let s = sup().await;
@@ -140,8 +152,37 @@ async fn stale_expected_rejects_without_touching_file_or_txn_stack() {
     );
 }
 
-#[tokio::test]
-async fn current_or_absent_expected_passes() {
+// 测试 worker 栈对齐生产 16MB（cli/src/main.rs 批2-F 同款；debug poll 帧贴 2MB 悬崖，bd serena-rust-6q6v A0-r1）
+#[test]
+fn current_or_absent_expected_passes() {
+    run_on_16mb_stack(|| Box::pin(current_or_absent_expected_passes_body()));
+}
+
+/// 深链（execute_tool→session_for→LS launch）poll 帧在调用线程上展开，测试体
+/// 必须搬进 16MB 栈线程执行（生产 cli 同款）；future 在该线程内构造（不要求
+/// Send，与原 #[tokio::test] 语义一致）；panic 经 resume_unwind 保真上抛。
+/// flavor 保持与原 #[tokio::test] 一致（current_thread）。
+fn run_on_16mb_stack<T: Send + 'static>(
+    fut_fn: impl FnOnce() -> std::pin::Pin<Box<dyn Future<Output = T>>> + Send + 'static,
+) -> T {
+    let joined = std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime (current_thread, test thread stack=16MB)")
+                .block_on(fut_fn())
+        })
+        .expect("spawn 16MB test thread")
+        .join();
+    match joined {
+        Ok(v) => v,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+async fn current_or_absent_expected_passes_body() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_string_lossy().to_string();
     let s = sup().await;
@@ -169,8 +210,13 @@ async fn current_or_absent_expected_passes() {
     assert_eq!(r2["content_version"], json!(1));
 }
 
-#[tokio::test]
-async fn others_active_flows_to_write_response() {
+// 测试 worker 栈对齐生产 16MB（cli/src/main.rs 批2-F 同款；debug poll 帧贴 2MB 悬崖，bd serena-rust-6q6v A0-r1）
+#[test]
+fn others_active_flows_to_write_response() {
+    run_on_16mb_stack(|| Box::pin(others_active_flows_to_write_response_body()));
+}
+
+async fn others_active_flows_to_write_response_body() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_string_lossy().to_string();
     let s = sup().await;

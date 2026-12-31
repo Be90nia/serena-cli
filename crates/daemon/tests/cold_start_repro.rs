@@ -37,8 +37,26 @@ fn rust_analyzer_on_path() -> Option<PathBuf> {
     None
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cold_start_overview_via_daemon_http() {
+// 测试 worker 栈对齐生产 16MB（cli/src/main.rs 批2-F 同款；debug poll 帧贴 2MB 悬崖，bd serena-rust-6q6v A0-r1）
+/// worker 栈 16MB（wave4 A0-r1）：本测试跑 overview → tool dispatch → session_for →
+/// RA launch → wait_indexing 的生产级 await 深链，debug poll 帧深贴 2MB 默认 worker
+/// 栈悬崖——批2-F 前科同一条链（`cli/src/main.rs` build_runtime：彼时生产 runtime
+/// 已因此提到 16MB；"poll 帧深 = await 链长度，Future 层 Box::pin 截不断它，扩线程
+/// 栈是唯一治本点"）。A0 child-exit watcher 对 start_named 的增量把贴线帧推过崖点
+/// （STATUS_STACK_OVERFLOW 三连崩复现），对齐生产栈配置后恢复绿。
+/// `#[tokio::test]` 宏不支持 thread_stack_size，故手工 build_runtime。
+#[test]
+fn cold_start_overview_via_daemon_http() {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(16 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .expect("tokio runtime (worker_threads=2, worker stack=16MB)")
+        .block_on(cold_start_overview_body());
+}
+
+async fn cold_start_overview_body() {
     eprintln!("=== cold-start repro (daemon HTTP in-process) ===");
     let root = rust_demo_path();
     if rust_analyzer_on_path().is_none() {

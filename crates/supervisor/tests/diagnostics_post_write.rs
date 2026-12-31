@@ -55,8 +55,38 @@ fn has_clangd() -> bool {
     false
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn post_write_diagnostics_appears_in_tool_result() {
+// 测试 worker 栈对齐生产 16MB（cli/src/main.rs 批2-F 同款；debug poll 帧贴 2MB 悬崖，bd serena-rust-6q6v A0-r1）
+#[test]
+fn post_write_diagnostics_appears_in_tool_result() {
+    run_on_16mb_stack(|| Box::pin(post_write_diagnostics_appears_in_tool_result_body()));
+}
+
+/// 深链（execute_tool→session_for→LS launch）poll 帧在调用线程上展开，测试体
+/// 必须搬进 16MB 栈线程执行（生产 cli 同款）；future 在该线程内构造（不要求
+/// Send，与原 #[tokio::test] 语义一致）；panic 经 resume_unwind 保真上抛。
+fn run_on_16mb_stack<T: Send + 'static>(
+    fut_fn: impl FnOnce() -> std::pin::Pin<Box<dyn Future<Output = T>>> + Send + 'static,
+) -> T {
+    let joined = std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(16 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .expect("tokio runtime (multi_thread, worker stack=16MB)")
+                .block_on(fut_fn())
+        })
+        .expect("spawn 16MB test thread")
+        .join();
+    match joined {
+        Ok(v) => v,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+async fn post_write_diagnostics_appears_in_tool_result_body() {
     if !has_clangd() {
         println!("skipped: clangd not in PATH");
         return;
