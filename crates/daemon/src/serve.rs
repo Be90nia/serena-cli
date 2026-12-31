@@ -36,14 +36,20 @@ impl Default for ServeConfig {
     }
 }
 
-/// lock 路径：Windows `%LOCALAPPDATA%/serena/daemon.lock`；Unix 优先
+/// lock 路径：Windows `%LOCALAPPDATA%/serena/daemon.lock`（LOCALAPPDATA 未设
+/// 回落 `%USERPROFILE%\AppData\Local`——GH#12：沙箱白名单剥离 LOCALAPPDATA 时
+/// 旧实现的 `./serena/daemon.lock` 相对路径会污染 cwd 且与既有健康 daemon 脑裂；
+/// 两者全缺才落 cwd 绝对兜底）；Unix 优先
 /// `$XDG_RUNTIME_DIR/serena/daemon.lock`（runtime dir 是 tmpfs + 0700，lock 含
 /// token 落这里比家目录更严，bd t5ji），未设 XDG_RUNTIME_DIR 回落
 /// `~/.serena/daemon.lock`（既有布局，老升级路径不受影响）。
 pub fn default_lock_path() -> PathBuf {
     #[cfg(windows)]
     {
-        windows_lock_path(std::env::var("LOCALAPPDATA").ok().as_deref())
+        windows_lock_path(
+            std::env::var("LOCALAPPDATA").ok().as_deref(),
+            std::env::var("USERPROFILE").ok().as_deref(),
+        )
     }
     #[cfg(not(windows))]
     {
@@ -66,10 +72,16 @@ fn unix_lock_path(runtime_dir: Option<&std::ffi::OsStr>, home: Option<&str>) -> 
 }
 
 /// `default_lock_path` 的 Windows 分支纯函数（参数注入供单测，不碰进程 env）。
+/// GH#12：LOCALAPPDATA 缺失回退 USERPROFILE\AppData\Local（绝对），全缺才 cwd。
 #[cfg(windows)]
-fn windows_lock_path(local_app_data: Option<&str>) -> PathBuf {
-    PathBuf::from(local_app_data.unwrap_or("."))
-        .join("serena")
+fn windows_lock_path(local_app_data: Option<&str>, user_profile: Option<&str>) -> PathBuf {
+    let base = match local_app_data {
+        Some(p) => PathBuf::from(p),
+        None => user_profile
+            .map(|u| PathBuf::from(u).join("AppData").join("Local"))
+            .unwrap_or_else(|| PathBuf::from(".")),
+    };
+    base.join("serena")
         .join("daemon.lock")
 }
 
@@ -196,18 +208,25 @@ mod windows_tests {
     use super::*;
 
     #[test]
-    fn windows_lock_path_joins_localappdata_and_falls_back_to_cwd() {
+    fn windows_lock_path_prefers_localappdata_then_userprofile_then_cwd() {
         assert_eq!(
-            windows_lock_path(Some(r"C:\Users\u\AppData\Local")),
+            windows_lock_path(Some(r"C:\Users\u\AppData\Local"), Some(r"C:\Users\u")),
             PathBuf::from(r"C:\Users\u\AppData\Local")
                 .join("serena")
                 .join("daemon.lock"),
-            "LOCALAPPDATA 设置时必须拼接 serena/daemon.lock"
+            "LOCALAPPDATA 设置时优先"
         );
         assert_eq!(
-            windows_lock_path(None),
+            windows_lock_path(None, Some(r"C:\Users\u")),
+            PathBuf::from(r"C:\Users\u\AppData\Local")
+                .join("serena")
+                .join("daemon.lock"),
+            "GH#12：LOCALAPPDATA 缺失时回退 USERPROFILE\\AppData\\Local（绝对路径，禁 cwd）"
+        );
+        assert_eq!(
+            windows_lock_path(None, None),
             PathBuf::from("./serena/daemon.lock"),
-            "缺省回落 cwd（既有 unwrap_or 语义）"
+            "两者全缺才落 cwd（真兜底，沙箱连 USERPROFILE 都剥离的极端）"
         );
     }
 
