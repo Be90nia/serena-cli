@@ -66,10 +66,14 @@ async fn locate_symbol(
     let timeout = ls_registry::adapter_for(&session.language_id())
         .map(|a| a.write_probe_budget())
         .unwrap_or(std::time::Duration::from_secs(30));
-    let resp: Option<DocumentSymbolResponse> = session
+    let mut resp: Option<DocumentSymbolResponse> = session
         .request("textDocument/documentSymbol", params, timeout)
         .await?;
     let lang = session.language_id();
+    // wave4 B5r1：per-LS range quirk 修正（line-edit 按符号寻址的落点含 quirk
+    // 修正）——先于 range 解析与返回（↖ mirror: ls.py@fd473197）。守卫同 lib.rs
+    // 8 站点：lang 门零 IO / Flat 跳过 / 读盘失败 best-effort 放行。
+    crate::apply_symbol_range_quirks(&lang, file, &mut resp);
     let lang = lang.as_str();
     match symbol_fallback::resolve_exact_multi(resp.as_ref(), symbol_name, lang, false, pos_hint) {
         symbol_fallback::ExactResolution::Unique { range, warning } => Ok((range, warning)),
@@ -1141,6 +1145,67 @@ fn _force_use_position(_p: Position) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- wave4 B5r1：locate_symbol 接线 quirk 修正（line-edit 落点）---
+
+    /// tsserver #1956 症状形态：`export const twice = 1;` 的 range 从标识符起
+    /// （col 13）、止于尾分号前（col 22）。
+    #[allow(deprecated)]
+    fn ts_const_doc_symbol() -> lsp_types::DocumentSymbol {
+        let r = |sl: u32, sc: u32, el: u32, ec: u32| lsp_types::Range {
+            start: Position::new(sl, sc),
+            end: Position::new(el, ec),
+        };
+        lsp_types::DocumentSymbol {
+            name: "twice".into(),
+            detail: None,
+            kind: lsp_types::SymbolKind::CONSTANT,
+            tags: None,
+            range: r(0, 13, 0, 22),
+            selection_range: r(0, 13, 0, 18),
+            children: None,
+            deprecated: None,
+        }
+    }
+
+    #[test]
+    fn locate_quirk_puts_insert_before_point_at_statement_start() {
+        // locate_symbol 同款接线（quirk 修正 → resolve_exact_multi(false)）后，
+        // insert-text-before 的落点 = 语句行首，不再落在 `export const` 与
+        // 标识符之间（该症状 = 插入内容粘进声明关键字中间）。
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("mod.ts");
+        std::fs::write(&file, "export const twice = 1;\n").unwrap();
+        let mut resp = Some(DocumentSymbolResponse::Nested(vec![ts_const_doc_symbol()]));
+        crate::apply_symbol_range_quirks("typescript", &file, &mut resp);
+        let resolved = match symbol_fallback::resolve_exact_multi(
+            resp.as_ref(),
+            "twice",
+            "typescript",
+            false,
+            None,
+        ) {
+            symbol_fallback::ExactResolution::Unique { range, .. } => range,
+            _ => panic!("unique exact hit expected for single-symbol resp"),
+        };
+        assert_eq!((resolved.start.line, resolved.start.character), (0, 0));
+        assert_eq!((resolved.end.line, resolved.end.character), (0, 23));
+    }
+
+    #[test]
+    fn locate_quirk_gate_is_noop_for_uncovered_langs() {
+        // rust 等未覆盖语言：quirk 门零 IO 恒等——range 原样透传。
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("m.rs");
+        std::fs::write(&file, "const TWICE: u32 = 1;\n").unwrap();
+        let mut resp = Some(DocumentSymbolResponse::Nested(vec![ts_const_doc_symbol()]));
+        crate::apply_symbol_range_quirks("rust", &file, &mut resp);
+        let Some(DocumentSymbolResponse::Nested(items)) = resp else {
+            panic!("nested expected");
+        };
+        assert_eq!(items[0].range.start.character, 13);
+        assert_eq!(items[0].range.end.character, 22);
+    }
 
     #[test]
     fn line_starts_anchors() {
