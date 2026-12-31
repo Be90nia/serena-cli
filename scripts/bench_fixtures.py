@@ -213,10 +213,15 @@ FIXTURES: dict[str, Spec] = {
         "probe": "data.json",
         "note": "vscode-json-languageserver 单文件 schema 校验；JSON 无跨文件语义（硬规则③未列引用形态），schema.json 供 LS 侧校验面。",
         "files": {
-            "data.json": '{\n  "widget": {\n    "run": 1\n  }\n}\n',
+            # bd serena-rust-lxwk 语义锚：data.json 挂 $schema 相对关联（D2 实证无
+            # schema 时 hover 恒 null → semantic 相 180s DNF）；schema 侧补
+            # description 供 hover 非空。既有内容只增不改。
+            "data.json": '{\n  "$schema": "schema.json",\n  "widget": {\n    "run": 1\n  }\n}\n',
             "schema.json": (
                 '{\n  "$schema": "http://json-schema.org/draft-07/schema#",\n  "title": "widget",\n  "type": "object",\n'
-                '  "properties": {\n    "run": {\n      "type": "integer"\n    }\n  },\n  "required": ["run"]\n}\n'
+                '  "properties": {\n    "widget": {\n      "type": "object",\n      "description": "bench widget object (hover anchor)"\n    },\n'
+                '    "run": {\n      "type": "integer",\n      "description": "run count (hover anchor)"\n    }\n  },\n'
+                '  "required": ["run"]\n}\n'
             ),
         },
     },
@@ -224,7 +229,14 @@ FIXTURES: dict[str, Spec] = {
         "probe": "main.ps1",
         "note": "PowerShellEditorServices；dot-source（. ./lib.ps1）跨文件函数引用（Invoke-Widget 定义于 lib.ps1）。",
         "files": {
-            "main.ps1": '. "$PSScriptRoot/lib.ps1"\n\nInvoke-Widget\n',
+            # bd serena-rust-lxwk 语义锚：探针文件自身带函数定义（D2 实证纯
+            # dot-source+调用文件 documentSymbol 恒 [] → symbol 相 180s DNF）。
+            # 既有内容只增不改。
+            "main.ps1": (
+                '. "$PSScriptRoot/lib.ps1"\n\nInvoke-Widget\n\n'
+                "function New-BenchItem {\n    param([string]$Name)\n    \"item: $Name\"\n}\n\n"
+                "New-BenchItem bench | Out-Null\n"
+            ),
             "lib.ps1": "function Invoke-Widget {\n    return 1\n}\n",
         },
     },
@@ -280,12 +292,40 @@ FIXTURES: dict[str, Spec] = {
         "probe": "main.yaml",
         "note": "yaml-language-server 无跨文件语义 → 引用用注释声明（硬规则③）；锚点 &defaults / 别名 *defaults + 顶层/嵌套 map 齐备。",
         "files": {
+            # bd serena-rust-lxwk 语义锚：modeline 挂 $schema（D2 实证 schema-less
+            # 时 hover 恒 null → semantic 相 180s DNF）+ bench.schema.json 供键级
+            # description。既有内容只增不改。
             "main.yaml": (
+                "# yaml-language-server: $schema=bench.schema.json\n"
                 "# cross-file note: sibling lib.yaml defines shared_defaults"
                 " (YAML LS 无跨文件语义，注释型声明)\n"
                 "defaults: &defaults\n  run: 1\n  mode: fast\nwidget:\n  settings: *defaults\n  nested:\n    deep:\n      key: value\n"
             ),
             "lib.yaml": "shared_defaults:\n  run: 1\n  mode: fast\n",
+            "bench.schema.json": (
+                '{\n  "type": "object",\n  "properties": {\n'
+                '    "defaults": {\n      "type": "object",\n      "description": "anchored defaults block (hover anchor)",\n'
+                '      "properties": {\n'
+                '        "run": {\n          "type": "integer",\n          "description": "run count (hover anchor)"\n        },\n'
+                '        "mode": {\n          "type": "string",\n          "description": "mode name (hover anchor)"\n        }\n'
+                '      }\n    },\n'
+                '    "widget": {\n      "type": "object",\n      "description": "widget settings (hover anchor)",\n'
+                '      "properties": {\n'
+                '        "settings": {\n          "type": "object",\n          "description": "aliased defaults (hover anchor)"\n        },\n'
+                '        "nested": {\n          "type": "object",\n          "description": "nested mapping (hover anchor)",\n'
+                '          "properties": {\n'
+                '            "deep": {\n              "type": "object",\n              "description": "deep mapping (hover anchor)",\n'
+                '              "properties": {\n'
+                '                "key": {\n                  "type": "string",\n                  "description": "deep key (hover anchor)"\n'
+                '                }\n'
+                '              }\n'
+                '            }\n'
+                '          }\n'
+                '        }\n'
+                '      }\n'
+                '    }\n'
+                '  }\n}\n'
+            ),
         },
     },
     "html": {

@@ -1542,6 +1542,18 @@ const PROBE_TIMEOUT_EXIT_AFTER: usize = 3;
 const PROBE_TIMEOUT_HINT: &str =
     "file may be orphaned (not in module tree); try a wired file or check mod declarations";
 
+/// bd serena-rust-lxwk 语义相 empty-ready 闩：连续 N 轮「语义探针全部成功应答且
+/// 结果全空」→ LS 活且对每次语义请求都有答案，空是该语言/fixture 的语义形态
+/// （裸探针实测 marksman 标题/内联链接/链接定义 hover 全 null）而非未就绪 →
+/// 判 ready，响应带 degraded=probe-answered-empty 说明口径。与 probe_timeout
+/// 早退不同：这是正向 ready 宣告，`--wait-until-ready` 不抑制（基准脚本硬编码
+/// 该旗标，语义永空语言靠闩脱离 180s×3 轮烧窗）。
+const SEMANTIC_EMPTY_READY_AFTER_ROUNDS: usize = 2;
+/// 闩时间地板：rust-analyzer/jdtls 冷启动 hover 空窗实测 4.2s/3.2s（D2 报告），
+/// 2 轮空交互（~1.5s）分不清「索引中」与「永空」——地板后仍全空才判永空
+/// （最慢已知收敛的 2.4× 余量）。
+const SEMANTIC_EMPTY_READY_FLOOR: Duration = Duration::from_secs(10);
+
 /// 探针调用失败二分：Timeout 进连续超时计数；Other 走既有瞬态路径
 /// （not-installed / unsupported / keep-waiting）。
 enum ProbeFailure {
@@ -1586,6 +1598,35 @@ fn probe_timeout_payload(stage: WaitStage) -> serde_json::Value {
         "ready": false,
         "reason": "probe_timeout",
         "hint": PROBE_TIMEOUT_HINT,
+    })
+}
+
+/// bd serena-rust-lxwk：empty-ready 闩判定（连击轮数 + 时间地板双门）。
+fn semantic_empty_ready_latched(consecutive_empty_rounds: usize, elapsed: Duration) -> bool {
+    consecutive_empty_rounds >= SEMANTIC_EMPTY_READY_AFTER_ROUNDS
+        && elapsed >= SEMANTIC_EMPTY_READY_FLOOR
+}
+
+/// 闩计数推进：轮内任一探针交互失败（超时/错误）→ 连击清零（失败轮不计入且
+/// 断连击，LS 重启/抖动后旧空应答不再背书）；轮内无语义探针（无落点）→ 不动；
+/// 有交互且全空 → +1。
+fn bump_empty_answer_rounds(prev: usize, probes_ok: usize, any_probe_failed: bool) -> usize {
+    if any_probe_failed {
+        0
+    } else if probes_ok > 0 {
+        prev + 1
+    } else {
+        prev
+    }
+}
+
+/// bd serena-rust-lxwk：empty-ready 闩的 stdout 机器读载荷（与 probe_timeout
+/// 对称；degraded 说明口径——ready = LS 应答可达，语义内容可能恒空）。
+fn semantic_empty_ready_payload(stage: WaitStage) -> serde_json::Value {
+    json!({
+        "stage": wait_stage_name(stage),
+        "ready": true,
+        "degraded": "probe-answered-empty",
     })
 }
 
@@ -1753,14 +1794,26 @@ fn hover_probe_positions(data: &serde_json::Value, file_text: Option<&str>) -> V
         let Some(start_line) = range_start.get("line").and_then(|v| v.as_u64()) else {
             continue;
         };
-        for off in 0..3u64 {
-            let Some(l) = lines.get((start_line + off) as usize) else {
-                break;
-            };
-            let l = l.strip_suffix('\r').unwrap_or(l);
-            if let Some(col) = name_column_in_line(l, name) {
-                out.push(((start_line + off) as u32, col));
-                break;
+        // bd serena-rust-lxwk：整名优先（既有行为）；整名不在窗口内时逐词回退
+        // （签名形态 documentSymbol name——PSES 报 `function Name ()` 整签名，
+        // 整名匹配恒灭 → 探针零落点 hover-pending 挂满超时窗）。含字母数字的
+        // token 倒序尝试：签名形态把标识符放尾部（跳过 `function`/`()` 噪音）。
+        let mut candidates = vec![name];
+        candidates.extend(
+            name.split_whitespace()
+                .filter(|t| t.chars().any(char::is_alphanumeric))
+                .rev(),
+        );
+        'outer: for cand in candidates {
+            for off in 0..3u64 {
+                let Some(l) = lines.get((start_line + off) as usize) else {
+                    break;
+                };
+                let l = l.strip_suffix('\r').unwrap_or(l);
+                if let Some(col) = name_column_in_line(l, cand) {
+                    out.push(((start_line + off) as u32, col));
+                    break 'outer;
+                }
             }
         }
     }
@@ -2036,11 +2089,17 @@ async fn cmd_wait_ready(
     let mut reensure = false;
     // bd serena-rust-1aon：语义探针连续单次超时计数——任何一次有答案即清零。
     let mut probe_timeouts = 0usize;
+    // bd serena-rust-lxwk：语义相 empty-ready 闩连击数（推进见
+    // bump_empty_answer_rounds，判定见 semantic_empty_ready_latched）。
+    let mut empty_answer_rounds = 0usize;
     // GH#4：最近一轮探针响应里的索引进度（warmup.progress）人读形态 + 跨轮留底
     // （ready 行带最后进度，运行中每轮进度行实时刷新）。
     let mut last_progress: Option<String> = None;
     loop {
         let mut round_progress: Option<String> = None;
+        // 本轮语义探针交互计数：全空连击推进 + 任一失败清零的输入。
+        let mut round_probes_ok = 0usize;
+        let mut round_probe_failed = false;
         if reensure {
             reensure = false;
             match ensure_daemon(lock_path).await {
@@ -2077,6 +2136,7 @@ async fn cmd_wait_ready(
                 // 区分（实例：token 失配 403 / LS spawn 失败被误读为索引未就绪）。
                 eprintln!("probe overview error (keep waiting): {e}");
                 reensure = true;
+                round_probe_failed = true;
             }
             Err(ProbeFailure::Timeout { tool, cap }) => {
                 eprintln!(
@@ -2084,6 +2144,7 @@ async fn cmd_wait_ready(
                     cap.as_secs()
                 );
                 reensure = true;
+                round_probe_failed = true;
             }
             Ok(_) => {}
         }
@@ -2205,6 +2266,7 @@ async fn cmd_wait_ready(
                         }
                         Ok(data) => {
                             probe_timeouts = 0;
+                            round_probes_ok += 1;
                             // P0-3：空结果 + 「不支持」warning = 永久态，禁续等。
                             if let Some(reason) = unsupported_probe_reason(Some(&data), None) {
                                 return unsupported_exit(&reason, lang.as_deref());
@@ -2212,6 +2274,7 @@ async fn cmd_wait_ready(
                         }
                         Err(ProbeFailure::Timeout { tool, cap }) => {
                             probe_timeouts += 1;
+                            round_probe_failed = true;
                             eprintln!(
                                 "probe {tool} timed out after {}s (keep waiting)",
                                 cap.as_secs()
@@ -2236,6 +2299,7 @@ async fn cmd_wait_ready(
                             }
                             eprintln!("probe def error (keep waiting): {e}");
                             reensure = true;
+                            round_probe_failed = true;
                         }
                     }
                     continue;
@@ -2268,6 +2332,7 @@ async fn cmd_wait_ready(
                     }
                     Ok(data) => {
                         probe_timeouts = 0;
+                        round_probes_ok += 1;
                         // P0-3：空结果 + 「不支持」warning = 永久态，禁续等。
                         if let Some(reason) = unsupported_probe_reason(Some(&data), None) {
                             return unsupported_exit(&reason, lang.as_deref());
@@ -2275,6 +2340,7 @@ async fn cmd_wait_ready(
                     }
                     Err(ProbeFailure::Timeout { tool, cap }) => {
                         probe_timeouts += 1;
+                        round_probe_failed = true;
                         eprintln!(
                             "probe {tool} timed out after {}s (keep waiting)",
                             cap.as_secs()
@@ -2299,6 +2365,7 @@ async fn cmd_wait_ready(
                         }
                         eprintln!("probe error (keep waiting): {e}");
                         reensure = true;
+                        round_probe_failed = true;
                     }
                 }
             }
@@ -2361,6 +2428,22 @@ async fn cmd_wait_ready(
                     }
                 }
             }
+        }
+        // bd serena-rust-lxwk：语义相 empty-ready 闩——连击推进 + 双门判定后
+        // 提前判 ready（degraded 标注），永空语言不再烧满总超时窗。
+        empty_answer_rounds =
+            bump_empty_answer_rounds(empty_answer_rounds, round_probes_ok, round_probe_failed);
+        if matches!(stage, WaitStage::Semantic | WaitStage::Def)
+            && semantic_empty_ready_latched(empty_answer_rounds, started.elapsed())
+        {
+            println!("{}", semantic_empty_ready_payload(stage));
+            eprintln!(
+                "ready ({}, degraded probe-answered-empty) in {}s{}",
+                wait_stage_name(stage),
+                started.elapsed().as_secs(),
+                ready_progress_note(last_progress.as_deref())
+            );
+            return ExitCode::SUCCESS;
         }
         let progress = wait_ready_progress(stage, symbol_up.is_some(), probe_count, &rel);
         if Instant::now() >= deadline {
