@@ -245,19 +245,6 @@ pub fn effective_index_timeout_ms(lang: &str, cli_override: Option<&LsOverride>)
     spec_for(lang).and_then(|(_, spec)| spec.index_timeout_ms)
 }
 
-/// P3 拍板：Windows 上语言 `php` 默认门改指 intelephense 条目。
-/// ↖ mirror: phpactor.py@fd91b165 —— Windows 上 Phpactor indexer 不出进度、600s
-/// 仍空索引（CI 实测），跨文件查询全空；上游建议 Windows 用 Intelephense / PHPantom。
-/// Δ 仅改「语言名 → 条目 id」的默认解析；`--lang phpactor` / `--lang intelephense`
-/// 显式 id 与 external 用户注册（ls-use）路由均不变。
-fn platform_lang_alias(lang_or_id: &str) -> Option<&'static str> {
-    if cfg!(windows) && lang_or_id.eq_ignore_ascii_case("php") {
-        Some("intelephense")
-    } else {
-        None
-    }
-}
-
 /// 按 id 或语言名在单表中查找（`languages` 数组含 lang，或 id 精确匹配）。
 fn table_hit(
     table: &'static spec::ServersToml,
@@ -294,14 +281,7 @@ pub fn merge_pick<'a>(
 /// 内置 + external 双表合并命中（merged_spec_for / spec_source 的共享主体）。
 fn merged_hit(lang_or_id: &str) -> Option<(&'static str, &'static ServerSpec, bool)> {
     let external = EXTERNAL.as_ref().and_then(|t| table_hit(t, lang_or_id));
-    // external 命中原 key = 用户注册显式拥有该语言/id（ls-use，bd 9z0x「external
-    // 胜出」教义）→ 平台别名让位，按原 key 走双表合并。
-    if external.is_some() {
-        return merge_pick(table_hit(&SERVERS, lang_or_id), external);
-    }
-    let key = platform_lang_alias(lang_or_id).unwrap_or(lang_or_id);
-    let external = EXTERNAL.as_ref().and_then(|t| table_hit(t, key));
-    merge_pick(table_hit(&SERVERS, key), external)
+    merge_pick(table_hit(&SERVERS, lang_or_id), external)
 }
 
 /// spec_for 的合并版（§3 优先级链：CLI flag > user config.toml > external-servers.toml
@@ -2282,51 +2262,5 @@ install_hint = \"y\"
             err.contains("no published artifact") && err.contains(id),
             "须自述「本平台无产物」并点名条目: {err}"
         );
-    }
-
-    /// P3 拍板单测（fd91b165）：Windows 语言 `php` 默认门 = intelephense（Phpactor
-    /// Windows indexer 600s 空索引）；显式 id `phpactor` / `intelephense` 路由不变。
-    #[test]
-    fn windows_php_default_resolves_to_intelephense() {
-        // 用户 external 注册拥有 `php` 时别名让位——merged 断言不得被环境事实
-        // 污染（bd dgky 同款防线），本机有注册则跳过默认门断言。
-        if spec_source("php") == Some("external") {
-            return;
-        }
-        let (id, _) = spec_for("php").expect("php 必须可解析");
-        if cfg!(windows) {
-            assert_eq!(
-                id, "intelephense",
-                "Windows php 默认门 = intelephense（P3）"
-            );
-        } else {
-            assert_eq!(id, "phpactor", "非 Windows php 默认门 = phpactor（不变）");
-        }
-        assert_eq!(
-            spec_for("phpactor").map(|(i, _)| i),
-            Some("phpactor"),
-            "显式 id `--lang phpactor` 路由不变"
-        );
-        assert_eq!(
-            spec_for("intelephense").map(|(i, _)| i),
-            Some("intelephense"),
-            "显式 id `--lang intelephense` 路由不变"
-        );
-    }
-
-    /// 别名只吃语言名 `php`（大小写不敏感）；条目 id 与其它语言恒 None。
-    #[test]
-    fn platform_lang_alias_matches_only_php() {
-        let want = if cfg!(windows) {
-            Some("intelephense")
-        } else {
-            None
-        };
-        assert_eq!(platform_lang_alias("php"), want);
-        assert_eq!(platform_lang_alias("PHP"), want, "语言名大小写不敏感");
-        assert_eq!(platform_lang_alias("phpactor"), None, "显式 id 不别名");
-        assert_eq!(platform_lang_alias("intelephense"), None);
-        assert_eq!(platform_lang_alias("php_devsense"), None);
-        assert_eq!(platform_lang_alias("python"), None);
     }
 }

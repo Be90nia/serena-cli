@@ -22,7 +22,7 @@
 //!   （nextflow `wait_workspace_scan` 同款），30s 封顶超时 warn 放行。
 //! - **didOpen languageId**：恒 "python"（↖ mirror `_get_language_id_for_file`
 //!   :226-228；`lsp_language_id` 已显式映射，不赌 LS 对自名的宽容）。
-//! - **launch**：`uvx --from pyrefly==1.5.3 pyrefly lsp`（↖ mirror
+//! - **launch**：`uvx --from pyrefly==1.2.0 pyrefly lsp`（↖ mirror
 //!   `LanguageServerDependencyProviderUvx` + `extra_args=["lsp"]`；servers.toml
 //!   `[servers.python_pyrefly].uvx` 留 install/doctor 面，版本 pin 同源）。
 //! - 上游 `request_defining_symbol` 的 `__init__` → enclosing class 校正与
@@ -46,9 +46,8 @@ use crate::{
 };
 
 /// 版本 pin（= servers.toml [servers.python_pyrefly].uvx，禁随意改）。
-/// ↖ mirror: `PYREFLY_VERSION`（pyrefly_server.py@7a296833 L36；1.5.3 升版锚
-/// pyrefly_server.py@4ae5e870）
-const PYREFLY_VERSION: &str = "1.5.3";
+/// ↖ mirror: `PYREFLY_VERSION`（pyrefly_server.py@7a296833 L36）
+const PYREFLY_VERSION: &str = "1.2.0";
 
 /// 初始 workspace 索引等待上限。
 /// ↖ mirror: `_indexing_complete.wait(timeout=30.0)`（`_start_server` 尾）
@@ -344,7 +343,7 @@ mod tests {
         let cmd = uvx_launch_argv();
         assert_eq!(cmd[0].to_string_lossy(), "uvx");
         assert_eq!(cmd[1], "--from");
-        assert_eq!(cmd[2].to_string_lossy(), "pyrefly==1.5.3");
+        assert_eq!(cmd[2].to_string_lossy(), "pyrefly==1.2.0");
         assert_eq!(cmd[3].to_string_lossy(), "pyrefly");
         assert_eq!(cmd[4].to_string_lossy(), "lsp");
         // PATH 真跑仅作宽容冒烟：并发 set_var 测试可能瞬时清空 PATH，
