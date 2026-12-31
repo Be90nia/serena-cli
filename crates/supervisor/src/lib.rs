@@ -5746,6 +5746,15 @@ impl Supervisor {
             );
         }
 
+        // ↖ mirror: ls.py@40911d1a `_pre_open_for_cross_file_references` +
+        // `_wait_for_cross_file_references_if_needed` —— rename 改的是「所有引用」，
+        // 必须与 references 同等对待跨文件就绪；否则项目加载期由 syntax server
+        // 应答（只知已打开文件）→ 只改定义处仍报成功。位次：ensure_open 之后、
+        // prepareRename/rename 之前（同 references）；等待失败/超时不阻断（trait
+        // 契约 warn 后放行）。不加 pre_references：references 专属钩子，与 rename 无关。
+        if let Some(adapter) = ls_registry::adapter_for(lang.as_str()) {
+            adapter.wait_for_cross_file_index(&session).await;
+        }
         let _gate = write_gate::acquire("rename-symbol").await?;
 
         let pos = lsp_position_from_byte(&path, file, line, col, session.offset_encoding()).await?;
