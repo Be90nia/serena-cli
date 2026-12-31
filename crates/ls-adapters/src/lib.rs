@@ -149,7 +149,9 @@ pub enum LanguageId {
     /// T0 配置驱动（W3 批，servers.toml phpactor/intelephense 条目）：语言路由
     /// `php` 归 phpactor（download PHAR，存量避撞先例同 phpantom）；PM 拍板冒烟门
     /// 走 intelephense（npm，`--lang intelephense` 按 entry id 显式路由，phpantom
-    /// 同款）。↖ mirror: intelephense.py@43ae021。
+    /// 同款）。↖ mirror: intelephense.py@43ae021。Δ Windows 默认门（P3 拍板，
+    /// fd91b165）：`php` 经 registry `platform_lang_alias` 改指 intelephense
+    /// （Phpactor Windows indexer 空索引）；`--lang phpactor` 显式路由不变。
     Php,
     /// T0 配置驱动（r8.5 adopt 批，servers.toml [servers.devsense_php] 条目）：
     /// Devsense 维护的 devsense-php-ls npm 包（多 arch platform binary）。本机
@@ -283,7 +285,7 @@ pub enum LanguageId {
     /// .geom/.tesc/.tese/.comp/.wgsl（上游支持全清单 15 个）。
     Hlsl,
     /// T2 手写适配器（上游对拍采纳 W3b 批，pyrefly_server.rs，上游 7a296833）：
-    /// Meta pyrefly Python 类型检查器，`uvx --from pyrefly==1.2.0 pyrefly lsp`。
+    /// Meta pyrefly Python 类型检查器，`uvx --from pyrefly==1.5.3 pyrefly lsp`。
     /// Python 变体门（python_ty 同族）——.py 归主 Python 门，仅 `--lang
     /// python_pyrefly` 显式路由可达（deno/pgsql 先例）；didOpen 官方 languageId
     /// "python"（`lsp_language_id` 已映射）。
@@ -416,7 +418,8 @@ impl LanguageId {
             "deno" => Some(Self::Deno),
             "sass" => Some(Self::Sass),
             // W3 批：intelephense 别名（phpantom 同款按 entry id 显式路由——
-            // 语言路由 `php` 归 phpactor 条目，冒烟门 --lang intelephense）。
+            // 语言路由 `php` 的默认门见 registry platform_lang_alias：Windows 归
+            // intelephense（P3，fd91b165），其余平台归 phpactor 条目）。
             "php" | "intelephense" => Some(Self::Php),
             // r8.5 adopt：devsense_php 仅按 entry id 显式路由，不抢语言 `php`。
             "php_devsense" => Some(Self::PhpDevsense),

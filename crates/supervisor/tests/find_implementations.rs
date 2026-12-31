@@ -98,3 +98,106 @@ async fn virtual_method_finds_all_implementations() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// ==== B3 §5-6 消费侧接线：implementation_gate / map_method_not_found 纯函数单测
+// （plan Step 2 降级方案：adapter 不可注入真 LS 之外，用 ls_registry 真适配器——
+// svelte=false / typescript=true 均为惰性结构体，不起 LS、无伴生槽占用）。
+
+/// svelte（supports_implementation=false）无伴生 → BadArgs 可操作文案含 LS id 与方法名。
+#[test]
+fn unsupported_ls_gate_returns_actionable_bad_args() {
+    let adapter = ls_registry::adapter_for("svelte").expect("svelte adapter registered");
+    assert!(
+        !adapter.supports_implementation(),
+        "上游静态先验 svelte=false"
+    );
+
+    let err = supervisor::implementation_gate(Some(adapter.as_ref()), false, false)
+        .expect_err("无伴生且主 LS 不支持必须被门拦下");
+    let ToolError::BadArgs { detail } = &err else {
+        panic!("应为 BadArgs，got: {err:?}");
+    };
+    assert!(
+        detail.contains("does not support textDocument/implementation"),
+        "{detail}"
+    );
+    assert!(detail.contains(adapter.id()), "文案应含 LS id: {detail}");
+}
+
+/// 伴生承接（per-file 重路由或语义伴生命中）→ 门放行：主 LS 能力不代表实际承接方
+/// （svelte 主 LS false 但伴生 TS 支持 implementation）。
+#[test]
+fn companion_routed_request_skips_gate() {
+    let adapter = ls_registry::adapter_for("svelte").expect("svelte adapter registered");
+    supervisor::implementation_gate(Some(adapter.as_ref()), true, false)
+        .expect("伴生承接时 svelte 主 LS supports_implementation=false 不应拦");
+}
+
+/// typescript 本体支持 implementation（typescript.rs 静态先验 true）→ 无伴生也放行，
+/// vts/ts 家走正常主会话不被门误拦。
+#[test]
+fn ts_ls_supporting_implementation_passes_gate() {
+    let adapter = ls_registry::adapter_for("typescript").expect("typescript adapter registered");
+    assert!(adapter.supports_implementation());
+
+    supervisor::implementation_gate(Some(adapter.as_ref()), false, false)
+        .expect("TLS 本体支持 implementation，无伴生也不得拦");
+}
+
+/// typescript_vts 变体门 adapter 未镜像 supports_implementation（trait 默认 false，
+/// vtsls 本体支持）——ts-like 文件必须豁免静态先验，防误拦（净提升禁回退）。
+#[test]
+fn ts_like_file_bypasses_gate_for_variant_servers() {
+    let adapter = ls_registry::adapter_for("typescript_vts")
+        .expect("typescript_vts 变体门已注册（字符串直路由）");
+    assert!(
+        !adapter.supports_implementation(),
+        "vts.rs 无 override = 静态先验缺口"
+    );
+
+    supervisor::implementation_gate(Some(adapter.as_ref()), false, true)
+        .expect("ts-like 文件放行，vtsls 可答的请求不得被静态先验误拦");
+    let err = supervisor::implementation_gate(Some(adapter.as_ref()), false, false)
+        .expect_err("非 ts-like 文件维持门判定");
+    assert!(matches!(err, ToolError::BadArgs { .. }), "{err:?}");
+}
+
+/// LS 广告支持但运行时回 -32601（vue 主 LS 实锚）→ map_method_not_found 转 BadArgs
+/// 可操作文案；其余错误码原样透传不吞。
+#[test]
+fn implementation_method_not_found_maps_to_bad_args() {
+    let err = map_method_not_found(
+        "find-implementations",
+        "vue",
+        "textDocument/implementation",
+        "no implementations known here — switch to a language whose LS supports implementation requests",
+        lsp_core::error::CoreError::Rpc {
+            code: -32601,
+            message: "Unhandled method textDocument/implementation".into(),
+        },
+    );
+    let ToolError::BadArgs { detail } = &err else {
+        panic!("-32601 应转 BadArgs，got: {err:?}");
+    };
+    assert!(detail.contains("MethodNotFound"), "{detail}");
+    assert!(detail.contains("vue"), "{detail}");
+    assert!(detail.contains("textDocument/implementation"), "{detail}");
+
+    let passthrough = map_method_not_found(
+        "find-implementations",
+        "vue",
+        "textDocument/implementation",
+        "hint",
+        lsp_core::error::CoreError::Rpc {
+            code: -32602,
+            message: "invalid params".into(),
+        },
+    );
+    assert!(
+        matches!(
+            passthrough,
+            ToolError::Core(lsp_core::error::CoreError::Rpc { code: -32602, .. })
+        ),
+        "非 -32601 原样透传: {passthrough:?}"
+    );
+}

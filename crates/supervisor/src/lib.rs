@@ -6589,6 +6589,53 @@ pub fn map_method_not_found(
     }
 }
 
+/// type-hierarchy 三工具的请求错误映射：`-32601 MethodNotFound` = LS 不实现
+/// typeHierarchy（或此处无层级）→ 转 BadArgs 指路（映射逻辑见
+/// [`map_method_not_found`]，B2/B3 共用；文案与原实现逐字节一致）。
+pub fn map_type_hierarchy_err(lang: &str, e: CoreError) -> ToolError {
+    map_method_not_found(
+        "type-hierarchy",
+        lang,
+        "typeHierarchy",
+        "no hierarchy known here — switch to a language whose LS supports typeHierarchy, \
+         or use `find-implementations` as an alternative",
+        e,
+    )
+}
+
+/// find-implementations 不可操作文案共用尾注（能力门与 -32601 映射同款）。
+const IMPL_UNSUPPORTED_HINT: &str = "no implementations known here — switch to a language whose LS supports implementation requests";
+
+/// find-implementations 能力门（B3 §5-6 决策规则 2）：伴生承接（per-file 重路由
+/// 或语义伴生命中）时主 LS 的 `supports_implementation` 不代表实际承接方 → 放行；
+/// 否则主 LS 明确不支持 → BadArgs 指路（不发请求、不静默空）。ts/js 文件豁免：
+/// 其承接方（tsls / vtsls / deno / TS 伴生）全部支持 implementation，而
+/// typescript_vts 变体门未镜像 override（trait 默认 false，ls-adapters 缺口），
+/// 不豁免会把此前可答的变体门请求打回 BadArgs（净提升禁回退）；根修 =
+/// vts.rs 补 override，届时本豁免无害可留。adapter 缺位仅纯函数直调可达
+/// （生产路径路由成功必有 adapter），按不支持处理保函数总性。
+pub fn implementation_gate(
+    adapter: Option<&dyn ls_adapters::LanguageServerAdapter>,
+    has_companion: bool,
+    is_ts_like: bool,
+) -> Result<(), ToolError> {
+    if is_ts_like || has_companion {
+        return Ok(());
+    }
+    let (id, supported) = adapter
+        .map(|a| (a.id(), a.supports_implementation()))
+        .unwrap_or(("unknown", false));
+    if supported {
+        return Ok(());
+    }
+    Err(ToolError::BadArgs {
+        detail: format!(
+            "find-implementations: LS `{id}` does not support textDocument/implementation; \
+             {IMPL_UNSUPPORTED_HINT}"
+        ),
+    })
+}
+
 /// 符号名错位容差窗：`location.range` 是含 attribute/doc 的 full range，起点行
 /// 可能不含符号名（如 `#[derive(..)]` 行）—— 起点行起向后 5 行内 contains(name)
 /// 视为一致。
