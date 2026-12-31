@@ -37,6 +37,11 @@
 //! - `_wrap_notify_send_for_ts_js_mirror`（didChange 附加 `$/onDidChangeTsOrJsFile`）
 //!   未抄 —— 需要 lsp-core 出站通知包装钩子（RequestHooks 仅入站占位）；主 LS 内部
 //!   TS 快照仅影响上述未抄的自定义方法，与省略项同批。
+//! - `MAIN_LANGUAGE_IDS`（wave3 镜像 @abb0a0f0 + @0a86d3ec）**已被上游 0e3fdc7a 取代**：
+//!   主 svelteserver 不得打开 ts/js 文档（didOpen 会 invalidate 其 export snapshot）。
+//!   wave3 用 per-file languageId 表让主会话「正确地打开」，上游改为「根本不打开」
+//!   （`can_open_in_ls` 覆写 + `_open_in_ls` 前置检查）—— 本仓同向：主会话 open
+//!   filter 拒绝 ts/js，拒绝走显式 `CoreError::OpenRejected`（禁静默空）。
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -97,20 +102,39 @@ const COMPANION_LANGUAGE_IDS: &[(&str, &str)] = &[
     ("cjs", "javascript"),
 ];
 
-/// 主会话 didOpen languageId per-file 覆盖（↖ mirror: 主 LS
-/// `_get_language_id_for_file`@abb0a0f0 + @0a86d3ec；TS_EXT→"typescript"、
-/// JS_EXT→"javascript"、tsx/jsx→*react，基础值 "svelte" 由 supervisor 注入 —— 主 LS
-/// 会打开用户查询的 ts/js 文档，宿主语言 id 打开会被插件当模板破解析）。
-const MAIN_LANGUAGE_IDS: &[(&str, &str)] = &[
-    ("ts", "typescript"),
-    ("tsx", "typescriptreact"),
-    ("mts", "typescript"),
-    ("cts", "typescript"),
-    ("js", "javascript"),
-    ("jsx", "javascriptreact"),
-    ("mjs", "javascript"),
-    ("cjs", "javascript"),
-];
+/// 主会话 open filter 的 ts/js 判定（↖ mirror: ls.py@0e3fdc7a `SvelteLanguageServer
+/// .can_open_in_ls` = `not _is_ts_file(uri)`）。扩展名集合与 supervisor
+/// `is_ts_like_file` 同源：ts/tsx/mts/cts/js/jsx/mjs/cjs，小写归一（Windows
+/// `App.TS` 同拒，supervisor 单测同锚）。
+fn is_ts_like_path(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .is_some_and(|e| {
+            matches!(
+                e.as_str(),
+                "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"
+            )
+        })
+}
+
+/// 主会话拒开 ts/js 的人读原因（进 `CoreError::OpenRejected.reason` → wire
+/// BAD_ARGS 文案；含「svelte 主会话」锚词与调用方出路指路 —— VERIFY-B 文案锚）。
+const TS_REJECT_REASON: &str = "svelte 主会话拒绝打开 ts/js 文档（上游 0e3fdc7a：主会话 didOpen ts/js 会 invalidate svelteserver 的 export snapshot）；请去掉 --lang svelte 改用 typescript 会话，或经伴生 TS 会话查询该文件";
+
+/// 主会话 open filter（↖ mirror: ls.py@0e3fdc7a `can_open_in_ls` 覆写 +
+/// `LSPFileBuffer._open_in_ls` 前置检查）：ts/js 系一概拒绝（显式 OpenRejected），
+/// 其余放行。wave3 的 `MAIN_LANGUAGE_IDS` languageId 表已被该上游 commit 取代
+/// （挡不如拒，见头注释 Δ 段）。
+fn main_open_filter() -> lsp_core::session::OpenFilter {
+    Arc::new(|p: &Path| {
+        if is_ts_like_path(p) {
+            Err(TS_REJECT_REASON.to_string())
+        } else {
+            Ok(())
+        }
+    })
+}
 
 /// 当前会话项目 root 表（per-project 键化，bd serena-rust-4y6）。adapter 是零字段
 /// 单例存不了实例状态 —— 会话级数据放静态槽，由 supervisor::session_for 在
@@ -374,8 +398,10 @@ impl LanguageServerAdapter for SvelteAdapter {
         // 只有 window/logMessage(Error) 自报一条路。消费方 = typescript adapter 的
         // cross-file waiter（伴生会话 language_id 归 typescript 门路由）。
         ts_crash::arm(&companion);
-        // 主会话同样按扩展名分派（表见 MAIN_LANGUAGE_IDS 镜像注）。
-        session.set_language_id_for_extensions(MAIN_LANGUAGE_IDS);
+        // 主会话 open filter：永不 didOpen ts/js（↖ mirror: ls.py@0e3fdc7a
+        // `can_open_in_ls`；取代 wave3 的 MAIN_LANGUAGE_IDS 表，见头注释 Δ 段）。
+        // 伴生会话不设 filter —— 它就该吃 ts/js + svelte。
+        session.set_open_filter(Some(main_open_filter()));
 
         // 2. 双向 configuration 应答 + 主 LS 的 applyEdit 拒绝（↖ mirror
         //    `workspace_apply_edit_handler` 回 {applied:false}）。
@@ -487,32 +513,56 @@ fn probe_uri_for_svelte(root: &Path) -> String {
 mod tests {
     use super::*;
 
-    /// ↖ mirror: 上游 test_jsx_language_ids.py 同款回归面（#2066/#1436）——主/伴生
-    /// 两表映射回退在 CI 即红，无需真 LS。
+    /// ↖ mirror: 上游 test_jsx_language_ids.py 同款回归面（#2066/#1436）——伴生表
+    /// 映射回退在 CI 即红，无需真 LS。主会话 languageId 表已随上游 0e3fdc7a 撤销
+    /// （open filter 取代，见 `main_open_filter` / 头注释 Δ 段），只断言伴生表。
     #[test]
-    fn svelte_tsx_jsx_use_react_language_ids_in_both_sessions() {
-        for (table, label) in [
-            (COMPANION_LANGUAGE_IDS, "companion"),
-            (MAIN_LANGUAGE_IDS, "main"),
-        ] {
-            let id_of = |ext: &str| table.iter().find(|(e, _)| *e == ext).map(|(_, id)| *id);
-            assert_eq!(id_of("tsx"), Some("typescriptreact"), "{label}: tsx");
-            assert_eq!(id_of("jsx"), Some("javascriptreact"), "{label}: jsx");
-            assert_eq!(id_of("js"), Some("javascript"), "{label}: js 不受影响");
-            // .ts：主表显式 "typescript"；伴生表无条目 → 基础值 "typescript"
-            //（set_language_id）兜底——两路语义等价，形态按表实况断言。
-            if label == "main" {
-                assert_eq!(id_of("ts"), Some("typescript"), "{label}: ts 显式条目");
-            } else {
-                assert_eq!(id_of("ts"), None, "{label}: ts 落基础值兜底");
-            }
-        }
+    fn svelte_tsx_jsx_use_react_language_ids_in_companion_session() {
+        let id_of = |ext: &str| {
+            COMPANION_LANGUAGE_IDS
+                .iter()
+                .find(|(e, _)| *e == ext)
+                .map(|(_, id)| *id)
+        };
+        assert_eq!(id_of("tsx"), Some("typescriptreact"), "tsx");
+        assert_eq!(id_of("jsx"), Some("javascriptreact"), "jsx");
+        assert_eq!(id_of("js"), Some("javascript"), "js 不受影响");
+        assert_eq!(id_of("ts"), None, "ts 落基础值兜底");
         // 伴生专属：.svelte 必须以宿主语言 id 打开（plugin 激活前提）。
         assert_eq!(
             COMPANION_LANGUAGE_IDS.iter().find(|(e, _)| *e == "svelte"),
             Some(&("svelte", "svelte")),
             "companion: .svelte 激活 plugin"
         );
+    }
+
+    /// §A5：主会话 open filter 行为锁（纯判定函数，无需真 LS）—— ts/js 系 8 扩展
+    /// 一概拒绝（大小写不敏感），其余放行；拒绝文案含「svelte 主会话」锚词与
+    /// 出路指路（wire BAD_ARGS 文案验收锚）。
+    #[test]
+    fn main_open_filter_rejects_ts_like_and_allows_other() {
+        let f = main_open_filter();
+        for p in [
+            "src/lib.ts",
+            "a.tsx",
+            "b.mts",
+            "c.cts",
+            "d.js",
+            "e.jsx",
+            "f.mjs",
+            "g.cjs",
+            "H.TS",
+        ] {
+            let err = f(Path::new(p)).expect_err("ts-like must reject");
+            assert!(err.contains("svelte 主会话拒绝打开"), "{p}: {err}");
+            assert!(
+                err.contains("--lang svelte") && err.contains("typescript"),
+                "{p} 缺出路指路: {err}"
+            );
+        }
+        for p in ["src/App.svelte", "readme.md", "noext"] {
+            assert!(f(Path::new(p)).is_ok(), "放行 {p}");
+        }
     }
 
     #[test]

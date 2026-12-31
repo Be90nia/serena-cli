@@ -162,6 +162,14 @@ impl Session {
         let mtime = meta.modified().ok();
         let size = Some(meta.len());
 
+        // open filter（↖ mirror: ls.py@0e3fdc7a `_open_in_ls` 前置检查）：循环外先取
+        // Arc（叶锁，临界区只 clone）；仅首开（Snap::Missing）判定，已开 buffer 不查。
+        let open_filter = self
+            .open_filter
+            .lock()
+            .expect("docsync open filter mutex poisoned")
+            .clone();
+
         enum Action {
             Send { method: &'static str, params: Value },
             None,
@@ -218,6 +226,16 @@ impl Session {
                 let mut map = self.buffers.lock().expect("docsync buffers mutex poisoned");
                 match (snap, map.get_mut(&uri)) {
                     (Snap::Missing, None) => {
+                        // open filter 拒绝：不落账、不发 didOpen（显式 OpenRejected，
+                        // 禁静默空）；已开 buffer 走 Present 分支不受影响。
+                        if let Some(filter) = open_filter.as_ref()
+                            && let Err(reason) = filter(path)
+                        {
+                            return Err(CoreError::OpenRejected {
+                                path: path.to_path_buf(),
+                                reason,
+                            });
+                        }
                         let text = text.expect("missing entry requires didOpen text");
                         let version = INITIAL_VERSION;
                         map.insert(

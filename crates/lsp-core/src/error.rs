@@ -5,6 +5,7 @@
 //! 重试/上报。
 
 use std::io;
+use std::path::PathBuf;
 
 /// lsp-core 错误。`ServerCancelled` 对应 LSP ErrorCodes.ServerCancelled(-32802)。
 /// `ContentModified(-32801)` **不**设独立变体 —— 由 `client.rs` 在内部消化重试，
@@ -44,6 +45,14 @@ pub enum CoreError {
     /// ↖ mirror: ls_process.py@43ae021 `ServerCancelled`。
     #[error("server cancelled request `{method}`")]
     ServerCancelled { method: String },
+
+    /// 会话 open filter 拒绝打开该文档（↖ mirror: ls.py@0e3fdc7a
+    /// `SolidLanguageServer.can_open_in_ls` + `LSPFileBuffer._open_in_ls` 前置检查；
+    /// svelte 主会话拒 ts/js：didOpen 会 invalidate 其 export snapshot）。
+    /// 不落 buffer、不发 didOpen；非 retryable，wire 映射 `BAD_ARGS`（wave4 B6 同波，
+    /// 消费 Display —— `reason` 含调用方出路指路）。
+    #[error("cannot open `{path}` in this session: {reason}")]
+    OpenRejected { path: PathBuf, reason: String },
 }
 
 pub type Result<T, E = CoreError> = std::result::Result<T, E>;

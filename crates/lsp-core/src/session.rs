@@ -428,6 +428,12 @@ pub struct Session {
     /// `_get_language_id_for_file` per-file languageId quirk：languageId 错了 plugin
     /// 会把 .ts 当模板破解析）。空表 = 其余语言行为不变（单值 [`Self::language_id`]）。
     language_by_ext: std::sync::Mutex<std::collections::HashMap<Box<str>, Box<str>>>,
+    /// didOpen 前置 open filter（↖ mirror: ls.py@0e3fdc7a `SolidLanguageServer
+    /// .can_open_in_ls` + `LSPFileBuffer._open_in_ls` 前置检查）。None = 全放行；
+    /// Err = 拒绝 + 人读原因（svelte 主会话拒 ts/js：didOpen 会 invalidate 其
+    /// export snapshot）。叶锁：临界区只 clone Arc，不 await；仅首开（Snap::Missing）
+    /// 判定，已开 buffer 不受影响。
+    pub(crate) open_filter: std::sync::Mutex<Option<OpenFilter>>,
     /// 跨文件索引 `$/progress` 跟踪（cf54869a mirror；写入方见 [`IndexProgressTracker`]）。
     /// TS adapter 跨文件引用查询前经 [`Session::wait_for_cross_file_index`] 消费。
     index_progress: IndexProgressTracker,
@@ -466,6 +472,11 @@ fn progress_opt_percentage(value: &Value) -> Option<u8> {
         .and_then(|v| v.as_f64())
         .map(|f| f.round().clamp(0.0, 100.0) as u8)
 }
+
+/// session 级 didOpen 前置 open filter（↖ mirror: ls.py@0e3fdc7a
+/// `SolidLanguageServer.can_open_in_ls`）：`Err(reason)` = 拒绝并给出人读原因
+/// （透传 `CoreError::OpenRejected.reason` → wire BAD_ARGS 文案），`Ok(())` 放行。
+pub type OpenFilter = std::sync::Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
 
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -577,6 +588,7 @@ impl Session {
             progress: std::sync::Mutex::new(ProgressRegistry::default()),
             language_id: std::sync::Mutex::new("cpp".into()),
             language_by_ext: std::sync::Mutex::new(std::collections::HashMap::new()),
+            open_filter: std::sync::Mutex::new(None),
             index_progress: IndexProgressTracker::new(),
         });
 
@@ -914,6 +926,13 @@ impl Session {
                 lang.to_ascii_lowercase().into(),
             );
         }
+    }
+
+    /// 装会话级 open filter（↖ mirror: ls.py@0e3fdc7a `can_open_in_ls` 覆写机制）。
+    /// `ensure_open` 首开（Missing）前调用；`Err` 文案随 `CoreError::OpenRejected`
+    /// 透传到 wire（BAD_ARGS），须含拒绝原因与调用方出路（如换 --lang / 伴生会话）。
+    pub fn set_open_filter(&self, f: Option<OpenFilter>) {
+        *self.open_filter.lock().unwrap() = f;
     }
 
     /// didOpen 应上送的 languageId：扩展名命中覆盖表用表值，否则会话单值。

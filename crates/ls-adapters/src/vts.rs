@@ -95,6 +95,14 @@ impl LanguageServerAdapter for VtsAdapter {
         LANGS
     }
 
+    fn supports_implementation(&self) -> bool {
+        // vtsls 本体支持 `textDocument/implementation`（typescript.rs 同款静态先验）。
+        // wave4 F1（B3 上报）：此前缺 override 走基类 false，supervisor
+        // implementation_gate 静态先验误拒 —— 根修在本 adapter（B3 侧 ts-like
+        // 豁免留作 supervisor 兜底，其车道收口时自行清理）。
+        true
+    }
+
     async fn launch_info(&self, ctx: &ProjectCtx) -> anyhow::Result<LaunchInfo> {
         let exe = resolve_vtsls()?;
         Ok(LaunchInfo {
