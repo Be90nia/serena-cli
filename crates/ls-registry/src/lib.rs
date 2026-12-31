@@ -801,6 +801,14 @@ mod tests {
     /// （TS 家族扩展名不进 EXT_TABLE）；lsp_language_id 官方口径换算。
     #[test]
     fn adapter_for_routes_w2_languages() {
+        // 机器态防线（bd dgky 同款）：D1 基准注册等外部 external-servers.toml
+        // 拥有该语言时 9z0x 让位生效，本测试断言的是内置 T2 路由——真机注册
+        // 态下跳过（CI 无外部文件恒跑）。
+        for lang in ["svelte", "deno", "sass"] {
+            if config::spec_source(lang) == Some("external") {
+                return;
+            }
+        }
         for lang in ["svelte", "deno", "sass"] {
             let a =
                 adapter_for(lang).unwrap_or_else(|| panic!("--lang {lang} 必须路由到 T2 adapter"));
@@ -900,6 +908,13 @@ mod tests {
     /// 缺失[高]）已升 T2（build-root 探测/metals 编排）。
     #[test]
     fn w3_php_lua_scala_swift_t0_routing() {
+        // 机器态防线（bd dgky 同款）：外部注册拥有 scala 时 T2 让位
+        // （adapter_for("scala")=None），lua 同理——跳过内置路由断言。
+        for lang in ["scala", "lua"] {
+            if config::spec_source(lang) == Some("external") {
+                return;
+            }
+        }
         // T0：语言名 + intelephense 别名无手写 adapter（scala 除外，已 T2）。
         // r8.5：php_devsense 也走 T0（按 entry id 显式路由，无手写 adapter）。
         for lang in ["php", "intelephense", "lua", "swift", "php_devsense"] {

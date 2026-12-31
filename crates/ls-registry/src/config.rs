@@ -2265,6 +2265,12 @@ install_hint = \"y\"
     /// 不带 "not installed"。
     #[test]
     fn ensure_launch_reports_no_artifact_for_unsupported_platform() {
+        // 机器态防线（bd dgky 同款）：外部注册拥有 toml 时 ensure_launch 解析
+        // 到外部条目（可能有本平台产物），本测试断言内置 toml 的无产物分支——
+        // 跳过。
+        if spec_source("toml") == Some("external") {
+            return;
+        }
         // 用平台判定函数直接验证 toml 条目在本平台的分支（测试机平台各异，
         // 故只在「本平台确无产物」时断言）。
         let (id, spec) = builtin_spec_for("toml").expect("toml 条目在表内");

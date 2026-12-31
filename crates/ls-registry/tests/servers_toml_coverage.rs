@@ -840,6 +840,14 @@ fn w1b_ansible_rego_nextflow_routes_and_ext_roundtrip() {
     use ls_registry::adapter_for;
     use ls_registry::config::spec_for;
 
+    // 机器态防线（bd dgky 同款）：外部注册（如 D1 基准装机 ansible-language-server
+    // / regal）拥有语言时 spec_for 条目 id / 让位语义随真机账变化——本测试断言
+    // 内置表路由，真机注册态下跳过（CI 无外部文件恒跑）。
+    for lang in ["ansible", "rego"] {
+        if ls_registry::config::spec_source(lang) == Some("external") {
+            return;
+        }
+    }
     for (lang, want_id) in [("ansible", "ansible"), ("rego", "regal")] {
         // --lang 透传值 → spec_for 命中条目（install 链 / doctor hint 同源）。
         let (id, _) =
@@ -1227,6 +1235,11 @@ fn w2_svelte_deno_sass_doors_wired() {
 
     let servers = parsed_servers();
 
+    // 机器态防线（bd dgky 同款）：外部注册拥有 deno 时 T2 让位（adapter_for=None）
+    // ——本测试断言内置 T2 路由，真机注册态下跳过。
+    if ls_registry::config::spec_source("deno") == Some("external") {
+        return;
+    }
     // --lang 透传值 → spec_for 命中条目；三门 T2 分流（session_for 走手写 adapter）。
     for (lang, want_id) in [("svelte", "svelte"), ("deno", "deno"), ("sass", "scss")] {
         let (id, _) =
@@ -1336,6 +1349,11 @@ fn w3_php_lua_scala_swift_doors_wired() {
 
     let servers = parsed_servers();
 
+    // 机器态防线（bd dgky 同款）：外部注册（D1 metals→scala）拥有 scala 时 T2
+    // 让位（adapter_for=None）——跳过内置路由断言。
+    if ls_registry::config::spec_source("scala") == Some("external") {
+        return;
+    }
     // T0 分流：--lang 透传值 → spec_for 命中条目；三门 adapter_for 全 None。
     // scala 除外：W3 采纳（bd 69e batchA 缺失[高]）已升 T2。
     // r8.5：devsense_php 入表（upstream PR #1917；同 intelephense T0+entry id 路由）。
