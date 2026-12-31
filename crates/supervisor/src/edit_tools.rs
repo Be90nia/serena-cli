@@ -636,8 +636,8 @@ fn dominant_eol(text: &str) -> &'static str {
 }
 
 /// 在 `line`（1-based）前插入 content（补尾行尾跟随宿主主导行尾），原有行整体下移；
-/// `line == total+1` 即追加到文件尾。返回 `(new_text, end_line, end_col)`：
-/// end position = 插入内容末尾（1-based，col 按字符计）。
+/// `line == total+1` 即追加到文件尾（宿主末行无终止符时先补分隔、内容起于新行；bd yo16）。
+/// 返回 `(new_text, end_line, end_col)`：end position = 插入内容末尾（1-based，col 按字符计）。
 pub(crate) fn apply_insert_at_line(
     text: &str,
     line: u32,
@@ -655,11 +655,25 @@ pub(crate) fn apply_insert_at_line(
     // 为 LF；写路径无 EOL 规范化原语）。本项目读原始字节，插入行尾跟随宿主主导行尾（bd F5）。
     let eol = dominant_eol(text);
     let mut content = content.replace("\r\n", "\n").replace('\n', eol);
+    // bd yo16（处置 A，↖ mirror: ls_utils.py@13ac8c5b insert_text_at_position past-EOF 分支
+    // "insert at end, adding the missing newline"）：追加且宿主末行无终止符时补一行分隔，
+    // 内容起于新行，不再融进末行（旧融合形态 `ax\n` 且 end 自相矛盾）。content 已以宿主
+    // 行尾开头 = 自带分隔，不重复补——ct/recipe 内部 EOF 追加调用方 prepend-sep 范式
+    // 保持逐字节零变化。空文件无末行（total == 0），不触发。
+    let sep = if line as usize == total + 1
+        && total > 0
+        && !text.ends_with('\n')
+        && !content.starts_with(eol)
+    {
+        eol
+    } else {
+        ""
+    };
     if !content.ends_with(eol) {
         content.push_str(eol);
     }
-    let new_text = format!("{}{}{}", &text[..pos], content, &text[pos..]);
-    let (end_line, end_col) = end_line_col(&new_text, pos + content.len());
+    let new_text = format!("{}{}{}{}", &text[..pos], sep, content, &text[pos..]);
+    let (end_line, end_col) = end_line_col(&new_text, pos + sep.len() + content.len());
     Ok((new_text, end_line, end_col))
 }
 
@@ -1189,6 +1203,34 @@ mod tests {
         // LF 宿主行为对称：内容自带 \r\n 折平为 \n。
         let (out, _, _) = apply_insert_at_line("a\nb\n", 1, "x\r\n").unwrap();
         assert_eq!(out, "x\na\nb\n");
+    }
+
+    /// bd serena-rust-yo16（处置 A，↖ mirror: ls_utils.py@13ac8c5b past-EOF 分支
+    /// "insert at end, adding the missing newline"）：追加到末行无终止符的宿主时补一行
+    /// 宿主行尾分隔，内容起于新行——旧融合形态 `ax\n`（内容融进末行 + end (2,1)
+    /// 自相矛盾）废除；带尾换行宿主与普通插入分支零变化。
+    #[test]
+    fn insert_past_eof_appends_on_new_line_when_host_has_no_trailing_newline() {
+        // LF 宿主无尾换行：补 \n 分隔 → `a\nx\n`（旧: `ax\n` 融合）。
+        let (out, l, c) = apply_insert_at_line("a", 2, "x").unwrap();
+        assert_eq!(out, "a\nx\n");
+        assert_eq!((l, c), (3, 1));
+        // 多行宿主末行无终止符同型。
+        let (out, _, _) = apply_insert_at_line("a\nb", 3, "x").unwrap();
+        assert_eq!(out, "a\nb\nx\n");
+        // content 已以宿主行尾开头 = 自带分隔，不重复补（ct/recipe EOF 追加的
+        // prepend-sep 范式输出保持逐字节不变，防双空行）。
+        let (out, _, _) = apply_insert_at_line("a", 2, "\nx").unwrap();
+        assert_eq!(out, "a\nx\n");
+        // 带尾换行宿主（phantom 空行前插入）既有行为零变化，
+        // 与无尾换行分支形态收敛一致（同样 `a\nx\n`）。
+        let (out, l, c) = apply_insert_at_line("a\n", 2, "x").unwrap();
+        assert_eq!(out, "a\nx\n");
+        assert_eq!((l, c), (3, 1));
+        // CRLF 宿主（bd F5 范式）：分隔符 = \r\n，文件保持纯 CRLF。
+        let (out, l, c) = apply_insert_at_line("a\r\nb", 3, "x").unwrap();
+        assert_eq!(out, "a\r\nb\r\nx\r\n");
+        assert_eq!((l, c), (4, 1));
     }
 
     #[test]
