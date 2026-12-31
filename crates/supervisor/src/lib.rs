@@ -2448,6 +2448,46 @@ impl Supervisor {
         self.semantic_session_or_main(root, lang).await
     }
 
+    /// find-implementations 的 per-file 语义路由（B3 §5-6）：与
+    /// [`Self::semantic_session_for_file`] 同款判定，两处刻意差异——① method
+    /// 参数化（angular `.html` 按 `textDocument/implementation` 分派，禁复用
+    /// 硬编码 references 路径）；② 主会话首拉后重查语义伴生槽并改道：冷启动
+    /// 首请求经 [`Self::semantic_session_or_main`] 时伴生尚未起（session_for
+    /// → on_session_ready 才拉起），仍持主会话会把 hybrid 宿主文件打到不处理
+    /// implementation 的主 LS（vue 主 LS 广告 true 实答 -32601，A3 spike 录帧
+    /// 实锚）。返回第二位 = 请求由伴生承接，供 [`implementation_gate`] 放行
+    /// 能力门。
+    async fn semantic_session_for_method(
+        &self,
+        root: &Path,
+        file: &str,
+        lang: &str,
+        method: &str,
+    ) -> ToolResult<(Arc<Session>, bool)> {
+        // 伴生槽 key 归一同 [`Self::semantic_session_for_file`]（audit 竞锁 #7）。
+        let slot_root = Self::key(root, lang).root;
+        if let Some(adapter) = ls_registry::adapter_for(lang)
+            && let Some(s) = adapter.session_for_file(&slot_root, Path::new(file), method)
+        {
+            return Ok((s, true));
+        }
+        if is_ts_like_file(file)
+            && let Some(adapter) = ls_registry::adapter_for(lang)
+            && let Some(s) = adapter.semantic_session(&slot_root)
+        {
+            return Ok((s, true));
+        }
+        let session = self.semantic_session_or_main(root, lang).await?;
+        // 主会话首拉（或伴生此前已起）后再查伴生槽：命中 = hybrid 语言伴生已就位，
+        // implementation 由伴生承接（vue/svelte/astro 主 LS 均不处理该方法）。
+        if let Some(adapter) = ls_registry::adapter_for(lang)
+            && let Some(s) = adapter.semantic_session(&slot_root)
+        {
+            return Ok((s, true));
+        }
+        Ok((session, false))
+    }
+
     /// per-request 会话重路由：adapter 的 session_for_file（angular `.html` →
     /// ngserver/html 伴生，↖ mirror 上游 (扩展名 × 方法) 路由表）优先；未路由回落
     /// [`Self::semantic_session_or_main`]。
@@ -4514,7 +4554,13 @@ impl Supervisor {
         lang_override: Option<&str>,
     ) -> ToolResult<Vec<Location>> {
         let lang = resolve_lang_for_file(file, lang_override)?;
-        let session = self.session_for(root, lang.as_str()).await?;
+        let (session, companion_routed) = self
+            .semantic_session_for_method(root, file, lang.as_str(), "textDocument/implementation")
+            .await?;
+        // 门在路由之后（plan §B3 决策规则 2）：伴生承接时主 LS 能力不代表实际
+        // 承接方（vue 主 LS 广告 true 实答 -32601，真能力在伴生）。
+        let adapter = ls_registry::adapter_for(lang.as_str());
+        implementation_gate(adapter.as_deref(), companion_routed)?;
         let path = root.join(file);
         let uri = path_to_uri_str(&path);
         let _guard = session.ensure_open(&path).await.map_err(ToolError::Core)?;
@@ -4527,7 +4573,16 @@ impl Supervisor {
         });
         let raw: Option<serde_json::Value> = session
             .request("textDocument/implementation", params, TOOL_TIMEOUT)
-            .await?;
+            .await
+            .map_err(|e| {
+                map_method_not_found(
+                    "find-implementations",
+                    lang.as_str(),
+                    "textDocument/implementation",
+                    IMPL_UNSUPPORTED_HINT,
+                    e,
+                )
+            })?;
         Ok(normalize_implementations(raw.as_ref()))
     }
     /// `textDocument/references` → 全部引用 `Location[]`（angular `.ts` 为两路
@@ -6513,17 +6568,21 @@ fn path_is_under(root: &Path, p: &Path) -> bool {
     }
 }
 
-/// type-hierarchy 三工具的请求错误映射：`-32601 MethodNotFound` = LS 不实现
-/// typeHierarchy（或此处无层级），裸穿 rpc 码对 AI 不可操作 → 转 BadArgs 指路
-/// （workspace-diagnostic 同款先例；wire 码表不动，禁「warming」话术——该形态
-/// 是永久态，等不出来）。其余错误原样透传。
-pub fn map_type_hierarchy_err(lang: &str, e: CoreError) -> ToolError {
+/// 位置类语义请求的 `-32601 MethodNotFound` 统一映射（B2 type-hierarchy / B3
+/// find-implementations 共用，plan §B3 DRY 条款）：LS 不实现该方法时裸穿 rpc 码
+/// 对 AI 不可操作 → 转 BadArgs 指路（workspace-diagnostic 同款先例；wire 码表
+/// 不动，禁「warming」话术——该形态是永久态，等不出来）。其余错误原样透传。
+pub fn map_method_not_found(
+    tool: &str,
+    lang: &str,
+    method: &str,
+    hint: &str,
+    e: CoreError,
+) -> ToolError {
     match e {
         CoreError::Rpc { code: -32601, .. } => ToolError::BadArgs {
             detail: format!(
-                "type-hierarchy: LS `{lang}` does not implement typeHierarchy (MethodNotFound); \
-                 no hierarchy known here — switch to a language whose LS supports \
-                 typeHierarchy, or use `find-implementations` as an alternative"
+                "{tool}: LS `{lang}` does not implement {method} (MethodNotFound); {hint}"
             ),
         },
         other => ToolError::Core(other),

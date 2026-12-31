@@ -38,31 +38,44 @@ fn by_filename(name: &str) -> Option<LanguageId> {
     }
 }
 
-/// shebang 解释器（首段）→ LanguageId。
+/// 路径/命令末段（兼容 `/` 与 `\` 分隔；rsplit 恒产至少一项）。
+fn basename(p: &str) -> &str {
+    p.rsplit(['/', '\\']).next().unwrap_or(p)
+}
+
+/// shebang 解释器 → LanguageId。
 ///
-/// 仅识别上游 ls-lang-extensions.md 已收的语言入口；其它解释器（perl/python3 等）
+/// ↖ mirror: ls_config.py@5eb24d66 FilenameMatcher.shebang_interpreters —— 解释器 =
+/// `env` 之后第一个既非选项（非 `-` 开头）也非赋值（不含 `=`）的 token；basename 后
+/// 剥 `.exe/.bat/.cmd` 与尾部 `[0-9.]`（python3 / python3.12 → python）。未声明解释器
 /// 一律 None（用户可显式 --lang 覆盖）。
+/// Δ `node|nodejs|deno|bun → TypeScript` 为本仓先于该上游提交的既有路由（§0.6-3 净提升
+/// 保留，禁静默删除）。
 fn by_shebang(hebang: &str) -> Option<LanguageId> {
-    // 形如 `#!/usr/bin/env python` / `#!/usr/bin/python` / `#!/bin/bash`。
-    // 末个空白分隔 token 作为解释器名（自动剥离 `env` wrapper：取最末 token 而非第二段）。
-    let mut tokens = hebang.split_whitespace();
-    let raw = tokens.next_back()?.trim();
-    let interp = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
-    let interp = interp
+    // 形如 `#!/usr/bin/env -S python3 -u` / `#!/usr/bin/python3.12` / `#!C:\py\python.exe`。
+    let mut tokens = hebang.trim_start_matches("#!").split_whitespace();
+    let first = tokens.next()?;
+    let interp_raw = if basename(first) == "env" {
+        tokens.find(|t| !t.starts_with('-') && !t.contains('='))?
+    } else {
+        first
+    };
+    let base = basename(interp_raw);
+    let base = base
         .strip_suffix(".exe")
-        .or_else(|| interp.strip_suffix(".bat"))
-        .or_else(|| interp.strip_suffix(".cmd"))
-        .unwrap_or(interp);
-    // 去版本号后缀（python3 → python）。
-    let interp = interp
-        .trim_end_matches(|c: char| c.is_ascii_digit())
-        .trim_end_matches('-');
+        .or_else(|| base.strip_suffix(".bat"))
+        .or_else(|| base.strip_suffix(".cmd"))
+        .unwrap_or(base);
+    // 去版本号后缀（含点：python3.12 → python；node.js 尾部非数字不剥）。
+    let interp = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
     match interp {
-        "python" | "python2" => Some(LanguageId::Python),
+        "python" | "pypy" => Some(LanguageId::Python),
+        "ruby" => Some(LanguageId::Ruby),
+        "perl" => Some(LanguageId::Perl),
+        // Δ 保留既有路由（先于上游 5eb24d66 存在）。
         "node" | "nodejs" | "deno" | "bun" => Some(LanguageId::TypeScript),
         // shell 系（bash/POSIX sh/zsh）→ bash-language-server（tree-sitter-bash 解析）。
-        "bash" | "sh" | "zsh" => Some(LanguageId::Bash),
-        "ruby" => None, // 无 LanguageId=Ruby（M3 未收）
+        "sh" | "bash" | "zsh" => Some(LanguageId::Bash),
         _ => None,
     }
 }
@@ -179,7 +192,8 @@ mod tests {
     fn shebang_unknown_interpreter_returns_none() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("script");
-        std::fs::write(&p, "#!/usr/bin/env perl\nprint 'hi';\n").unwrap();
+        // fish 不在解释器声明清单（perl/ruby 自 5eb24d66 起收编，不再作未知样本）。
+        std::fs::write(&p, "#!/usr/bin/env fish\necho hi\n").unwrap();
         assert_eq!(detect_language(&p), None);
     }
 
@@ -285,5 +299,56 @@ mod tests {
         // 无点粘连（dockerfile2）不算 Dockerfile 变体；未知扩展名不受牵连。
         assert_eq!(detect_language(&PathBuf::from("dockerfile2")), None);
         assert_eq!(detect_language(&PathBuf::from("readme.dockerfilex")), None);
+    }
+
+    /// A6（上游 5eb24d66）：env -S / VAR=val 过滤 + 版本后缀剥离（含点）+ ruby/perl 收编。
+    #[test]
+    fn shebang_env_s_and_assignments_resolve_interpreter() {
+        assert_eq!(
+            by_shebang("#!/usr/bin/env -S python3 -u"),
+            Some(LanguageId::Python)
+        );
+        assert_eq!(
+            by_shebang("#!/usr/bin/env FOO=1 python3"),
+            Some(LanguageId::Python)
+        );
+        assert_eq!(
+            by_shebang("#!/usr/bin/python3.12"),
+            Some(LanguageId::Python)
+        );
+        assert_eq!(by_shebang("#!/bin/bash"), Some(LanguageId::Bash));
+        assert_eq!(by_shebang("#!/usr/bin/env ruby"), Some(LanguageId::Ruby));
+        assert_eq!(by_shebang("#!/usr/bin/perl"), Some(LanguageId::Perl));
+    }
+
+    /// A6：畸形 / 未声明解释器 → None。契约原文的 `env node → None` 断言被 §0.6-3
+    /// 覆盖（node→TS 是本仓既有 Δ 路由，见 node_deno_bun_shebang_route_preserved），
+    /// 未声明样本换 fish。
+    #[test]
+    fn shebang_unknown_and_malformed_stay_none() {
+        assert_eq!(by_shebang("#!/usr/bin/env -S"), None);
+        assert_eq!(by_shebang("#!"), None);
+        assert_eq!(by_shebang("#!/usr/bin/env fish"), None);
+    }
+
+    /// A6：版本剥离只吃尾部 [0-9.]，不吃名字主体的点（node.js ≠ node）。
+    #[test]
+    fn version_suffix_strip_does_not_eat_dotted_names() {
+        assert_eq!(by_shebang("#!/usr/bin/env node.js"), None);
+    }
+
+    /// Δ（§0.6-3 净提升保留）：node/deno/bun shebang → TypeScript 路由先于上游
+    /// 5eb24d66 存在，重写不得静默删除。
+    #[test]
+    fn node_deno_bun_shebang_route_preserved() {
+        assert_eq!(
+            by_shebang("#!/usr/bin/env node"),
+            Some(LanguageId::TypeScript)
+        );
+        assert_eq!(
+            by_shebang("#!/usr/bin/env deno"),
+            Some(LanguageId::TypeScript)
+        );
+        assert_eq!(by_shebang("#!/usr/bin/bun"), Some(LanguageId::TypeScript));
     }
 }
