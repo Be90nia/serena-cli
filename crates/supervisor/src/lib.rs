@@ -250,6 +250,23 @@ pub enum ToolError {
     },
 }
 
+impl ToolError {
+    /// omp-SOP #1：失败的机器可读判别原因（wire `reason` 可选字段的权威映射，
+    /// daemon/CLI 翻译层统一消费）。additive：表外变体返回 None → 字段缺席，
+    /// 旧 wire 零扰动。`no_change` 不在表内——no-change 行为未拍板
+    /// （bd serena-rust-z1ue），禁凭空发明状态。
+    pub fn machine_reason(&self) -> Option<&'static str> {
+        match self {
+            ToolError::BadArgsWithReason { reason, .. } => Some(reason),
+            // STALE_READ 与 WRITE_CONFLICT 同桶（变体 doc：写拒绝非参数错）；
+            // 精细归因走 expected_version/current_version/changed_since 专字段。
+            ToolError::WriteConflict { .. } | ToolError::StaleRead { .. } => Some("write_conflict"),
+            ToolError::AmbiguousSymbol { .. } => Some("ambiguous"),
+            _ => None,
+        }
+    }
+}
+
 /// LS 未安装类错误的**文案分类**（bd serena-rust-w1pp）。
 ///
 /// 同一 wire 码（LS_NOT_INSTALLED）下有两种根因，措辞必须分开：
@@ -5702,6 +5719,8 @@ impl Supervisor {
                 })
             })?;
 
+        // omp-SOP #7：完整扫描零命中 → empty:true（截断不算纯零命中）。
+        let empty = hits.is_empty() && !truncated;
         Ok(SearchResponse {
             hits,
             truncated,
@@ -5709,6 +5728,7 @@ impl Supervisor {
             // 批1-B：截断即给降噪 hint（旗标语义不变，防裸打脏目录 12.8KB 复演）。
             hint: truncated.then(|| SEARCH_NOISE_HINT.to_string()),
             total_matches,
+            empty,
         })
     }
 
@@ -7140,6 +7160,10 @@ pub struct SearchResponse {
     /// 时给值 = 跳过数 + 返回条数；截断时未知 → 省略键（`truncated:true` 兜底）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_matches: Option<usize>,
+    /// omp-SOP #7：纯零命中标记（扫描完整且零命中——编排层可折叠/丢弃的空转
+    /// 结果）。false 省略（additive，旧 wire 零扰动）。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub empty: bool,
 }
 
 /// wave4 B5 §5-9：documentSymbol 响应的 per-LS range quirk 统一修正。
@@ -7917,10 +7941,17 @@ fn dry_run_envelope(
                         Ok(s) => (s, false),
                         Err(_) => (String::new(), true),
                     };
-                    serde_json::json!({
+                    let mut entry = serde_json::json!({
                         "file": p,
                         "patch": recipe::unified_diff(&rel, &before, &c, created),
-                    })
+                    });
+                    // omp-SOP #6：写前盘上内容 hash（read-file 同口径 content_hash，
+                    // sha256 前 16 hex），调用方可链 --expected-hash。新建文件盘上
+                    // 无内容可对账 → 省略。
+                    if !created {
+                        entry["hash"] = serde_json::Value::String(content_hash(&before));
+                    }
+                    entry
                 })
                 .collect(),
         ),
@@ -8059,7 +8090,13 @@ fn resolve_search_path_specs(
 fn search_summary(resp: &SearchResponse) -> String {
     let files: std::collections::BTreeSet<&str> =
         resp.hits.iter().map(|h| h.file.as_str()).collect();
-    let mut s = format!("{} hits in {} files", resp.hits.len(), files.len());
+    // omp-SOP D：空命中报 files_scanned——"0 hits in 0 files" 会误读为没扫任何文件。
+    let n_files = if resp.hits.is_empty() {
+        resp.files_scanned
+    } else {
+        files.len()
+    };
+    let mut s = format!("{} hits in {} files", resp.hits.len(), n_files);
     if resp.truncated {
         s.push_str("; truncated");
     }
@@ -9211,8 +9248,11 @@ impl SupervisorTrait for Supervisor {
                 let abs = path_guard::guarded_join(root, f)
                     .map_err(|detail| ToolError::BadArgs { detail })?;
                 if tool != "create-text-file" && !abs.is_file() {
-                    return Err(ToolError::BadArgs {
+                    // omp-SOP #1：写类目标缺失带判别原因（读类同文维持裸 BadArgs）。
+                    return Err(ToolError::BadArgsWithReason {
                         detail: format!("file not found: {f}"),
+                        reason: "not_found",
+                        candidates: None,
                     });
                 }
             } else if !root.join(f).is_file() {
@@ -17906,10 +17946,127 @@ mod sweep_a3a_unit_tests {
             files_scanned: 9,
             hint: None,
             total_matches: None,
+            empty: false,
         };
         assert_eq!(search_summary(&resp), "3 hits in 2 files");
         resp.truncated = true;
         assert_eq!(search_summary(&resp), "3 hits in 2 files; truncated");
+        // omp-SOP D：空命中报 files_scanned（"0 hits in 0 files" 误读为没扫过文件）。
+        resp.hits.clear();
+        resp.truncated = false;
+        assert_eq!(search_summary(&resp), "0 hits in 9 files");
+    }
+
+    // ==== omp-SOP #7：search 纯零命中 empty 标记 ====
+
+    #[test]
+    fn search_response_marks_pure_zero_hit_as_empty() {
+        let mk = |file: &str| SearchHit {
+            file: file.into(),
+            line: 1,
+            col: 1,
+            text: "x".into(),
+            match_start: 0,
+            match_end: 1,
+            symbol: None,
+            container: None,
+        };
+        // 纯零命中：empty:true 上 wire。
+        let empty = SearchResponse {
+            hits: vec![],
+            truncated: false,
+            files_scanned: 2,
+            hint: None,
+            total_matches: None,
+            empty: true,
+        };
+        let j = serde_json::to_value(&empty).unwrap();
+        assert_eq!(j["empty"], serde_json::json!(true));
+        // 非空命中：键缺席（additive，旧 wire 零扰动）。
+        let non_empty = SearchResponse {
+            hits: vec![mk("a.rs")],
+            truncated: false,
+            files_scanned: 1,
+            hint: None,
+            total_matches: None,
+            empty: false,
+        };
+        let j = serde_json::to_value(&non_empty).unwrap();
+        assert!(j.get("empty").is_none(), "{j}");
+    }
+
+    // ==== omp-SOP #1：写类失败机器可读判别原因 ====
+
+    #[test]
+    fn machine_reason_maps_write_failure_variants() {
+        let with_reason = |reason: &'static str| ToolError::BadArgsWithReason {
+            detail: "d".into(),
+            reason,
+            candidates: None,
+        };
+        // 既有判别透传。
+        assert_eq!(
+            with_reason("symbol_not_found").machine_reason(),
+            Some("symbol_not_found")
+        );
+        // 写冲突族同桶（StaleRead 变体 doc：写拒绝非参数错；精细三要素走专字段）。
+        let conflict = ToolError::WriteConflict {
+            path: "a.rs".into(),
+            reason: "hash mismatch".into(),
+        };
+        assert_eq!(conflict.machine_reason(), Some("write_conflict"));
+        let stale = ToolError::StaleRead {
+            path: "a.rs".into(),
+            expected: 1,
+            current: 2,
+            changed_since: "undo".into(),
+        };
+        assert_eq!(stale.machine_reason(), Some("write_conflict"));
+        // 多候选拒写。
+        let amb = ToolError::AmbiguousSymbol {
+            candidates: vec![],
+            detail: "d".into(),
+        };
+        assert_eq!(amb.machine_reason(), Some("ambiguous"));
+        // 表外变体缺席（additive 契约：读类错误无 reason）。
+        let plain = ToolError::BadArgs {
+            detail: "missing dir".into(),
+        };
+        assert_eq!(plain.machine_reason(), None);
+    }
+
+    // ==== omp-SOP #6：dry-run 预览带写前内容 hash ====
+
+    #[test]
+    fn dry_run_envelope_hashes_previewed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("a.rs");
+        std::fs::write(&f, "fn main() {}\n").unwrap();
+        let mut obj = serde_json::Map::new();
+        dry_run_envelope(
+            &mut obj,
+            dir.path(),
+            vec![(
+                f.to_string_lossy().into_owned(),
+                "fn main() {}\n// new\n".into(),
+            )],
+        );
+        let entry = &obj["would_write"].as_array().unwrap()[0];
+        // hash = 写前盘上内容（read-file 同口径 content_hash）。
+        assert_eq!(
+            entry["hash"],
+            serde_json::json!(content_hash("fn main() {}\n"))
+        );
+        // 新建文件盘上无内容可对账 → hash 省略。
+        let new_f = dir.path().join("b.rs");
+        let mut obj2 = serde_json::Map::new();
+        dry_run_envelope(
+            &mut obj2,
+            dir.path(),
+            vec![(new_f.to_string_lossy().into_owned(), "x".into())],
+        );
+        let entry2 = &obj2["would_write"].as_array().unwrap()[0];
+        assert!(entry2.get("hash").is_none(), "{entry2}");
     }
 
     // ==== z0kg：env 默认条数 ====

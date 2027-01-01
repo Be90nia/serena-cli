@@ -48,7 +48,7 @@
 
 | error.code | retryable | CLI exit |
 |---|---|---|
-| `BAD_ARGS` | false | 2（载荷可附**可选判别字段** `reason`：如 `symbol_not_found` 符号不存在 / `position_out_of_range` 位置越界，缺省省略、既有三键语义不变——bd serena-rust-jjn4，详见 `ARCHITECTURE.md §6.3` 注） |
+| `BAD_ARGS` | false | 2（载荷可附**可选判别字段** `reason`：如 `symbol_not_found` 符号不存在 / `position_out_of_range` 位置越界 / `file_already_broken` 写前语法闸 / `not_found` 写类目标文件缺失，缺省省略、既有三键语义不变——bd serena-rust-jjn4，详见 `ARCHITECTURE.md §6.3` 注）；写类失败各码同附可选 `reason` 判别：`WRITE_CONFLICT`/`STALE_READ` → `write_conflict`、`AMBIGUOUS_SYMBOL` → `ambiguous`（omp SOP #1，additive） |
 | `LS_NOT_INSTALLED` | false | 1 |
 | `LS_SPAWN_FAILED` | true | 5 |
 | `LS_NOT_READY` | true | 5 |

@@ -328,11 +328,10 @@ pub fn wire_error_from_tool_error(err: &supervisor::ToolError) -> WireError {
         );
         candidates = Some(c.clone());
     }
-    // bd serena-rust-jjn4：机器可读判别原因（可选字段；仅 BadArgsWithReason 带）。
-    let reason = match err {
-        ToolError::BadArgsWithReason { reason, .. } => Some(reason.to_string()),
-        _ => None,
-    };
+    // bd serena-rust-jjn4 / omp-SOP #1：机器可读判别原因（可选字段）。映射权威 =
+    // supervisor::ToolError::machine_reason——写类失败（WRITE_CONFLICT/STALE_READ/
+    // AMBIGUOUS_SYMBOL）与既有 BadArgsWithReason 判别统一透出。
+    let reason = err.machine_reason().map(str::to_string);
     // 符号不存在时的近名候选（复用 GH#1 的 SymbolCandidate 管道）——有候选时
     // 附一步可执行的消歧指引（挑候选里的名字重放）。
     if let ToolError::BadArgsWithReason {
@@ -970,5 +969,40 @@ mod tests {
             j3["hint"].as_str().unwrap().contains("candidates"),
             "hint 指引从 candidates 挑名重放: {j3}"
         );
+    }
+
+    /// omp-SOP #1：写类失败补机器可读判别原因（映射权威 supervisor::machine_reason）。
+    /// wire 码 / exit 桶 / retryable / hint / 结构化字段全不变，仅 reason 键新增。
+    #[test]
+    fn write_failures_carry_machine_reason() {
+        let conflict = supervisor::ToolError::WriteConflict {
+            path: "a.rs".into(),
+            reason: "hash mismatch".into(),
+        };
+        let w = wire_error_from_tool_error(&conflict);
+        assert_eq!(w.code, WireErrorCode::WriteConflict);
+        assert_eq!(wire_error_code_to_exit(w.code), 1, "exit 桶不变");
+        let j = serde_json::to_value(&w).unwrap();
+        assert_eq!(j["reason"], "write_conflict");
+
+        let stale = supervisor::ToolError::StaleRead {
+            path: "a.rs".into(),
+            expected: 1,
+            current: 2,
+            changed_since: "undo".into(),
+        };
+        let j = serde_json::to_value(wire_error_from_tool_error(&stale)).unwrap();
+        assert_eq!(j["reason"], "write_conflict");
+        // 精细归因三要素不受影响。
+        assert_eq!(j["expected_version"], serde_json::json!(1));
+        assert_eq!(j["current_version"], serde_json::json!(2));
+
+        let amb = supervisor::ToolError::AmbiguousSymbol {
+            candidates: vec![],
+            detail: "2 candidates".into(),
+        };
+        let j = serde_json::to_value(wire_error_from_tool_error(&amb)).unwrap();
+        assert_eq!(j["reason"], "ambiguous");
+        assert_eq!(j["code"], "AMBIGUOUS_SYMBOL");
     }
 }

@@ -2,6 +2,12 @@
 
 All notable changes to `serena-rust` are recorded here, ordered by phase. Anchored to upstream `oraios/serena@8fbaa08f` (advanced from `43ae0211` via `c4dc91a7`/`7a296833`；wave4 2026-12-31；progression in `ARCHITECTURE.md`). Commit hashes reflect `feature/solidlsp-phase0-1` at the time of this writing; run `git log --oneline | head -80` for the canonical list.
 
+## [Unreleased]
+
+| commit | summary | |
+|---|---|---|
+| (pending) | **omp SOP B+D 批 — search 计数修复 + 写类 `reason` / 空结果 `empty` / dry-run `hash`（bd serena-rust-9ytl）**: ①search 空结果 summary 报 `0 hits in {files_scanned} files`（旧 "0 hits in 0 files" 误读为没扫文件）；②写类失败响应补可选机器可读 `reason` 判别（`WriteConflict`/`StaleRead` → `write_conflict`、`AmbiguousSymbol` → `ambiguous`、写类目标文件缺失 → `not_found`；映射权威 `ToolError::machine_reason`，daemon/CLI 翻译层统一消费）；③search 纯零命中（完整扫描零命中）响应附 `empty:true`（false 省略）；④`--dry-run` 预览 `would_write[]` 每条附 `hash`（写前盘上内容，read-file 同口径 content_hash，可链 `--expected-hash`；新建文件省略）。全部字段 `skip_serializing_if` 缺席式 additive，wire 码/退出码/retryable 零变化 |
+
 ## [0.4.0] - 2027-01-01
 
 | commit | summary | key metric |
