@@ -40,13 +40,17 @@ fn launch_wrapper() -> LaunchInfo {
 }
 
 /// Unix 等价：sh 后台拉起 mock_ls（继承管道 fd）再 sleep ~2s 退出。
+/// CI 实锤（bd serena-rust-9sa7 发版批）：dash 对 async list 的 stdin 默认
+/// 沉到 /dev/null（POSIX 2.9.3 job-control-disabled 语义，`<&0` 也救不回——
+/// dash 在默认赋值前就丢了原 fd0）——先 `exec 3<&0` 把原 stdin 存进 fd3，
+/// 后台项显式 `<&3` 还原，mock_ls 才读得到 initialize。
 #[cfg(unix)]
 fn launch_wrapper() -> LaunchInfo {
     LaunchInfo {
         cmd: vec![
             "sh".into(),
             "-c".into(),
-            "\"$1\" & sleep 2".into(),
+            "exec 3<&0; \"$1\" <&3 & sleep 2".into(),
             "sh".into(),
             mock_ls_dir().join("mock_ls").into_os_string(),
         ],
