@@ -253,8 +253,8 @@ pub enum ToolError {
 impl ToolError {
     /// omp-SOP #1：失败的机器可读判别原因（wire `reason` 可选字段的权威映射，
     /// daemon/CLI 翻译层统一消费）。additive：表外变体返回 None → 字段缺席，
-    /// 旧 wire 零扰动。`no_change` 不在表内——no-change 行为未拍板
-    /// （bd serena-rust-z1ue），禁凭空发明状态。
+    /// 旧 wire 零扰动。`no_change` 不在表内——它是成功响应级 additive 字段
+    /// （dispatch 收尾统一注入，bd serena-rust-z1ue 已拍板），非失败判别原因。
     pub fn machine_reason(&self) -> Option<&'static str> {
         match self {
             ToolError::BadArgsWithReason { reason, .. } => Some(reason),
@@ -1802,8 +1802,10 @@ impl Supervisor {
         lang: Option<&str>,
         baseline: Option<&serde_json::Value>,
     ) -> (serde_json::Value, Option<u64>, Option<u64>) {
-        if undo::is_dry_run() {
-            // 干跑没写盘：无写后诊断可消费（现查到的是旧内容分析），信封层剥字段。
+        if undo::is_dry_run() || !undo::any_write_applied() {
+            // 干跑 / no-change（bd serena-rust-z1ue）：没写盘，无写后诊断可消费
+            // （现查到的是旧内容分析），信封 / 收尾层剥字段；缓存失效与
+            // recent-write 标记一并跳过 —— 盘面未变，写衍生缓存仍然新鲜。
             return (
                 serde_json::json!({ "items": [], "pending": true }),
                 None,
@@ -6363,6 +6365,15 @@ impl Supervisor {
         let _gate = write_gate::acquire("create-text-file").await?;
         // 门内双检：并发两个 create 只成功一个（TOCTOU 防线）。
         if abs.exists() {
+            // bd serena-rust-z1ue：目标已存在且内容逐字节相同 = no-change 写
+            // （applied:false + no_change:true 由 dispatch 收尾统一注入；不起 LS、
+            // 不入 undo、不推版本）。内容不同仍为参数错（既有语义）。
+            if tokio::fs::read_to_string(&abs)
+                .await
+                .is_ok_and(|existing| existing == content)
+            {
+                return Ok(serde_json::json!({ "created": false, "file": file }));
+            }
             return Err(ToolError::BadArgs {
                 detail: format!("file already exists: {file}"),
             });
@@ -7922,7 +7933,17 @@ fn dry_run_envelope(
     // 杠精 wuhi：dry_run:true 与 applied:true 同现自相矛盾（AI 扫字段
     // 误判已写入）——dry-run 语义 = applied:false + would_apply:true。
     obj.insert("applied".into(), serde_json::Value::Bool(false));
-    obj.insert("would_apply".into(), serde_json::Value::Bool(true));
+    // bd serena-rust-z1ue：将写内容与盘上现内容逐字节比对 —— 全部相同 = 同文干跑，
+    // would_apply:false + no_change:true（与写路径 recorded_write 落盘前比对同判据）。
+    // 预览空（如 rename 对未变文件工具内自行跳过）不判 no-change，维持原状。
+    let no_change = !preview.is_empty()
+        && preview
+            .iter()
+            .all(|(p, c)| std::fs::read_to_string(p).is_ok_and(|disk| *disk == *c));
+    obj.insert("would_apply".into(), serde_json::Value::Bool(!no_change));
+    if no_change {
+        obj.insert("no_change".into(), serde_json::Value::Bool(true));
+    }
     // 杠精 wuhi：content 全文预览在大文件上是 token 炸弹——默认 hunk 化
     // （unified diff，盘上现内容 vs 将写内容；新建文件走 /dev/null 头）。
     obj.insert(
@@ -9298,13 +9319,22 @@ impl SupervisorTrait for Supervisor {
             // bd serena-rust-1282：版本戳上下文（expected_version + 目标文件）随
             // 写类 dispatch 注入；recorded_write 门内据此做权威校验。
             let ctx = version_ledger::write_ctx_from_args(root, tool, &args)?;
-            version_ledger::WRITE_CTX
+            // bd serena-rust-z1ue：本事务落盘旗（no-change 收口判据）—— Cell(false)
+            // 开 scope，recorded_write 实写成功置位；dispatch 收尾 / post_diag 读取。
+            // 内嵌 scope 链整体 Box::pin：dispatch future 巨大（全工具 match 单体），
+            // 再叠一层 TaskLocalFuture 直接内嵌会把 poll 栈压过临界（A3b 票4 同款，
+            // 实测 STATUS_STACK_OVERFLOW）——状态机落堆，栈上只剩指针帧。
+            undo::WRITE_APPLIED
                 .scope(
-                    ctx,
-                    undo::TXN_STORE.scope(
-                        store,
-                        undo::TXN_UID.scope(txn_uid, self.dispatch_tool(tool, root, &args, lang)),
-                    ),
+                    std::cell::Cell::new(false),
+                    Box::pin(version_ledger::WRITE_CTX.scope(
+                        ctx,
+                        undo::TXN_STORE.scope(
+                            store,
+                            undo::TXN_UID
+                                .scope(txn_uid, self.dispatch_tool(tool, root, &args, lang)),
+                        ),
+                    )),
                 )
                 .await
         } else {
@@ -11000,6 +11030,21 @@ impl Supervisor {
             {
                 obj.insert("formatted".into(), serde_json::json!(n));
             }
+        }
+        // bd serena-rust-z1ue：no-change 写收尾 —— 本事务零落盘（同文写 / 目标内容
+        // 相同）→ applied:false + no_change:true（additive，其余键保持该工具既有
+        // 形状）+ 剥 post_write_diagnostics（同 dry-run 语义：没写盘，无写后诊断
+        // 可消费）。干跑不走此收尾 —— dry_run_envelope 按 would_write 与盘上内容
+        // 比对自行判定。format-on-write 在此之前执行：其真实落盘会置位落盘旗，
+        // 盘面真变时不误报 no-change。
+        if undo::WRITE_TOOLS.contains(&tool)
+            && !undo::is_dry_run()
+            && !undo::any_write_applied()
+            && let Some(obj) = value.as_object_mut()
+        {
+            obj.insert("applied".into(), serde_json::Value::Bool(false));
+            obj.insert("no_change".into(), serde_json::Value::Bool(true));
+            obj.remove("post_write_diagnostics");
         }
         // AI-token 特性 G（§10-G）：execute_tool 末尾统一后处理。_max_tokens 按预算
         // 截断信封 list（items/hits/top/entries + 顶层裸数组折 items 信封，1ve9）；
@@ -16475,6 +16520,31 @@ mod rename_semantic_reclassify_tests {
         assert!(obj["would_write"].is_array(), "{obj:?}");
         assert_eq!(obj["files_modified"], serde_json::json!(1), "原字段不动");
     }
+
+    #[test]
+    fn dry_run_envelope_no_change_when_bytes_identical() {
+        // bd serena-rust-z1ue：同文 dry-run → would_apply:false + no_change:true；
+        // 异文维持 would_apply:true（回归）。
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f = dir.path().join("same.txt");
+        std::fs::write(&f, "same\n").expect("write");
+        let mut obj = serde_json::json!({}).as_object().unwrap().clone();
+        dry_run_envelope(
+            &mut obj,
+            dir.path(),
+            vec![(f.display().to_string(), "same\n".to_string())],
+        );
+        assert_eq!(obj["would_apply"], serde_json::json!(false), "{obj:?}");
+        assert_eq!(obj["no_change"], serde_json::json!(true), "{obj:?}");
+        let mut diff = serde_json::json!({}).as_object().unwrap().clone();
+        dry_run_envelope(
+            &mut diff,
+            dir.path(),
+            vec![(f.display().to_string(), "other\n".to_string())],
+        );
+        assert_eq!(diff["would_apply"], serde_json::json!(true), "{diff:?}");
+        assert!(diff.get("no_change").is_none(), "{diff:?}");
+    }
 }
 
 #[cfg(test)]
@@ -17760,6 +17830,64 @@ mod sweep_a1_unit_tests {
             "新建文件 unified patch 形态: {patch}"
         );
         assert!(!dir.path().join("preview.txt").exists(), "干跑绝不落盘");
+    }
+
+    #[tokio::test]
+    async fn create_text_file_identical_content_is_no_change() {
+        // bd serena-rust-z1ue：create-text-file 目标已存在且内容相同 → no-change
+        // （created:false + applied:false + no_change:true，content_version 零推进、
+        // mtime 不动），不再误报 "file already exists"；内容不同仍为参数错。
+        let sup = Supervisor::direct().await.expect("supervisor");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_str().expect("utf8 root");
+        sup.execute_tool(
+            "create-text-file",
+            root,
+            serde_json::json!({ "file": "n.txt", "content": "x\n" }),
+            None,
+        )
+        .await
+        .expect("first create");
+        let target = dir.path().join("n.txt");
+        let mtime_before = std::fs::metadata(&target)
+            .expect("meta")
+            .modified()
+            .expect("mtime");
+        let v = sup
+            .execute_tool(
+                "create-text-file",
+                root,
+                serde_json::json!({ "file": "n.txt", "content": "x\n" }),
+                None,
+            )
+            .await
+            .expect("同文 create 必须 no-change 而非报错");
+        assert_eq!(v["created"], serde_json::json!(false), "{v}");
+        assert_eq!(v["applied"], serde_json::json!(false), "{v}");
+        assert_eq!(v["no_change"], serde_json::json!(true), "{v}");
+        assert_eq!(
+            v["content_version"],
+            serde_json::json!(1),
+            "同文写零推进: {v}"
+        );
+        let mtime_after = std::fs::metadata(&target)
+            .expect("meta")
+            .modified()
+            .expect("mtime");
+        assert_eq!(mtime_before, mtime_after, "no-change 不得重写文件");
+        let err = sup
+            .execute_tool(
+                "create-text-file",
+                root,
+                serde_json::json!({ "file": "n.txt", "content": "y\n" }),
+                None,
+            )
+            .await
+            .expect_err("内容不同仍为参数错");
+        assert!(
+            err.to_string().contains("already exists"),
+            "既有错误文案不动: {err}"
+        );
     }
 
     #[test]

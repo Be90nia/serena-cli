@@ -776,7 +776,8 @@ async fn batch3_deep_six_fixture_e2e() {
         .expect("warm2");
     assert_eq!(ready2["ready"], json!(true), "warm2 report: {ready2}");
 
-    // AC④ 好 test：写 fn + test → 绿；txn 只含写步（两文件，无 runner 产物）。
+    // AC④ 好 test：写 fn + test → 绿；txn 只含真实变更的写步（lib.rs 与播种内容
+    // 相同 = no-change 写不入账，bd serena-rust-z1ue；无 runner 产物）。
     let good = ct_write_with_tests(
         &sup,
         &root2,
@@ -800,14 +801,14 @@ async fn batch3_deep_six_fixture_e2e() {
         .map(|f| crate::recipe::rel_forward(&root2, &f.path))
         .collect();
     paths.sort();
-    assert_eq!(paths, ["lib.rs", "tests/add.rs"], "txn 只含写步: {paths:?}");
+    assert_eq!(paths, ["tests/add.rs"], "txn 只含真实变更写步: {paths:?}");
 
     // AC⑥ review_diff(None) = 最近事务（good 写事务）→ diff + 关联 test + 跑测。
     let review = ct_review_diff(&sup, &root2, None)
         .await
         .expect("review_diff none");
     assert_eq!(review["txn_id"], json!(t1), "{review}");
-    assert_eq!(review["files"].as_array().unwrap().len(), 2, "{review}");
+    assert_eq!(review["files"].as_array().unwrap().len(), 1, "{review}");
     assert!(
         review["test_skipped"].is_null() || review.get("test_skipped").is_none(),
         "{review}"
@@ -854,8 +855,8 @@ async fn batch3_deep_six_fixture_e2e() {
     paths2.sort();
     assert_eq!(
         paths2,
-        ["lib.rs", "tests/broken.rs"],
-        "坏 test txn 只含写步: {paths2:?}"
+        ["tests/broken.rs"],
+        "坏 test txn 只含真实变更写步（lib.rs 同文 no-change 不入账）: {paths2:?}"
     );
 
     // AC⑥ review_diff(Some(坏事务)) → diff + 失败清单聚合。

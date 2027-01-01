@@ -81,6 +81,7 @@ HTTP 保留：`404` 未知工具名、`503` daemon 关停中（CLI 自愈 ≤5s 
 - **工具响应分层双轨**：`format` 字段声明 `text` / `json` / `record`，解析客户端按 `format` 路由
 - **`pending` in diagnostics**：`diagnostics --wait-gen` 返回 `{items, pending}`，`pending` = 真值判断，详见 README §Reading `pending`
 - **`post_write_diagnostics` snapshot**：写工具响应附带诊断快照，详见 README 同节
+- **no-change 写语义（bd serena-rust-z1ue）**：写类工具算得的新内容与盘上现内容逐字节相同时**不落盘**——响应 `applied:false` + `no_change:true`（additive），`content_version` 零推进、undo 零新条目、无 `post_write_diagnostics`；`create-text-file` 目标已存在且内容相同 → `created:false` 同口径（内容不同仍参数错）；dry-run 同文 → `would_apply:false` + `no_change:true`
 - **CLI 输出可能带 `[warn]` 人读行**（python json.load 直接炸——先 `find('{')` 切再 parse）
 - **replace-lines 语义（GH#8 补文档）**：行号 **1-based 含端点**（`end < start` 或越 EOF = 参数错）；`content`（位置参 / `--with`）整体替换区间并**末尾强制补行终止符**——因此**空串 `--with ""` = 区间置成一个空行**（不是删行；删行走 `delete-lines`）；写入行尾跟随宿主主导行尾（CRLF 宿主不漂移 mixed）。写类四命令（replace-body / replace-text-in-symbol / insert-text-{before,after}-symbol）另支持 `--with-file <PATH>`：CLI 层读文件全文当内容传入，与 `--with`/位置参同给 = `BAD_ARGS`
 - **line-edit 按符号寻址落点（wave4 B5r1）**：`insert-text-{before,after}-symbol` / `replace-text-in-symbol` / `delete-text-in-symbol` 的符号定位（documentSymbol）先经 per-LS range quirk 修正（TS 顶层 const/let/var 起点回扩到声明关键字、终点越过尾分号；jedi 装饰器块；nixd binding 尾分号；fortls selectionRange 行首）——插入/替换落点在语句边界而非标识符中间；未覆盖语言零行为

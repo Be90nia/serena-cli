@@ -152,6 +152,12 @@ tokio::task_local! {
 
     /// dry-run 期间 collected 将写内容（随 DRY_RUN scope 同生共死）。
     static PREVIEW: std::cell::RefCell<Vec<(String, String)>>;
+
+    /// bd serena-rust-z1ue：本事务是否有任何 recorded_write 真正落盘。execute_tool
+    /// 写类分支以 Cell(false) 开 scope，实写成功置位；dispatch 收尾 / post_diag
+    /// 据此判 no-change（同文写：不落盘 / 不推版本 / 不入 undo）。scope 外（单测
+    /// 直调）读不到 = 视为已写，禁误判 no-change。
+    pub(crate) static WRITE_APPLIED: std::cell::Cell<bool>;
 }
 
 /// dry-run scope：不进 undo 事务（无 TxnGuard commit/abort），recorded_write 全部
@@ -181,6 +187,12 @@ pub(crate) async fn scope_dry_run<F: Future>(fut: F) -> (F::Output, Vec<(String,
 /// （readback 比对）在干跑下没有前提，调用方据此跳过。
 pub(crate) fn is_dry_run() -> bool {
     DRY_RUN.try_with(|v| *v).unwrap_or(false)
+}
+
+/// 本事务是否发生过真实落盘（bd serena-rust-z1ue）。scope 外恒 true —— 直调
+/// recorded_write 的路径（单测 / 工具级直调）没有 no-change 收尾语义。
+pub(crate) fn any_write_applied() -> bool {
+    WRITE_APPLIED.try_with(|c| c.get()).unwrap_or(true)
 }
 
 /// 分配本调用的事务 uid（execute_tool 开局调用）。
@@ -276,6 +288,8 @@ pub fn is_write_tool(tool: &str) -> bool {
 }
 
 /// 写点统一收口：快照旧内容 → **先持久化 txn 记录（WAL）** → 原子写目标文件。
+/// 目标已存在且逐字节相同 = no-change 写：直接返回（不落盘/不开账/不推版本，
+/// bd serena-rust-z1ue），响应形状由 dispatch 收尾统一注入 `no_change:true`。
 ///
 /// 崩溃序不变量（bd serena-rust-15jb）：manifest（记账提交点）先于目标文件落
 /// 盘 —— kill 打中写提交窗只会留下「有记录无改动」，undo 侧按 no-op 幂等收口；
@@ -304,19 +318,41 @@ pub(crate) async fn recorded_write(path: &Path, new_content: &str) -> std::io::R
             "content_version mismatch; wire reports STALE_READ (bd serena-rust-1282)",
         ));
     }
+    // 写盘前唯一读点：兼做 WAL 快照（uid≠0）与 no-change 比对（bd serena-rust-z1ue）
+    // —— 目标已存在且逐字节相同 = no-change 写：不落盘、不开账、不推版本（applied:
+    // false + no_change:true 由 dispatch 收尾统一注入）。读失败不拦写：NotFound =
+    // 新建；其余错误 uid≠0 沿旧错误面上抛、uid==0 交由原子写给原始错误面。
+    let before = match tokio::fs::read_to_string(path).await {
+        Ok(c) if c == new_content => {
+            tracing::debug!(
+                path = %redact_path(path),
+                "no-change write: identical bytes, skipped (bd serena-rust-z1ue)"
+            );
+            return Ok(());
+        }
+        Ok(c) => Some(c),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) if uid == 0 => {
+            // --direct（uid==0）无快照义务：读失败交由原子写给原始错误面，此处
+            // 仅留痕（禁静默吞）。
+            tracing::debug!(
+                path = %redact_path(path),
+                error = %e,
+                "pre-write read failed on direct path; delegating to atomic_write"
+            );
+            None
+        }
+        Err(e) => return Err(e),
+    };
     let wrote = if uid == 0 {
         crate::atomic_write(path, new_content).await
     } else {
         let store = TXN_STORE.try_with(|s| s.clone()).map_err(|_| {
             std::io::Error::other("undo txn store not in scope (missing TXN_STORE wiring)")
         })?;
-        // 快照必须在写盘前取（契约设计第 2 条：成功写盘前把旧状态快照入栈）。
-        let (before, created) = match tokio::fs::read_to_string(path).await {
-            Ok(c) => (Some(c), false),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, true),
-            Err(e) => return Err(e),
-        };
+        // 快照在上方读点已取（契约设计第 2 条：成功写盘前把旧状态快照入栈）。
         // WAL：先记账（txn 目录 + manifest 原子重写），再动目标文件。
+        let created = before.is_none();
         wal_append(&store, uid, path, before, created, new_content).await?;
         crate::atomic_write(path, new_content).await
     };
@@ -324,6 +360,8 @@ pub(crate) async fn recorded_write(path: &Path, new_content: &str) -> std::io::R
     // 于本函数）。dry-run 分支上方已 return，不会虚记。
     if wrote.is_ok() {
         crate::version_ledger::record_write(path);
+        // bd serena-rust-z1ue：本事务落盘旗置位（dispatch 收尾 no-change 判据）。
+        let _ = WRITE_APPLIED.try_with(|c| c.set(true));
     }
     wrote
 }

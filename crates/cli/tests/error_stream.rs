@@ -73,3 +73,32 @@ fn help_still_renders_natively_with_success() {
     assert!(stdout.contains("Usage"), "help renders to stdout");
     assert!(!stderr.contains("\"code\""));
 }
+/// C2 bd serena-rust-kk6s：rc=2 用法错恒附 stderr `[hint] fix arguments` 行
+/// （纯 stderr 建议；stdout 单行 JSON 契约由 assert_bare_json_on_stdout 复验）。
+#[test]
+fn bad_args_hint_on_stderr_for_clap_parse_error() {
+    let (stdout, stderr, code) = run(&["read-file"]);
+    assert_eq!(code, Some(2));
+    assert_bare_json_on_stdout(&stdout, &stderr);
+    assert!(
+        stderr.contains("[hint] fix arguments; do not retry unchanged args"),
+        "stderr carries fix-arguments hint, got: {stderr:?}"
+    );
+}
+
+/// C2 kk6s：未知子命令同走 clap parse 错 → 同 hint。
+#[test]
+fn bad_args_hint_on_stderr_for_unknown_subcommand() {
+    let (stdout, stderr, code) = run(&["badcmd"]);
+    assert_eq!(code, Some(2));
+    assert_bare_json_on_stdout(&stdout, &stderr);
+    assert!(stderr.contains("[hint] fix arguments"), "got: {stderr:?}");
+}
+
+/// C2 kk6s 非命中场景：help 是用户主动请求的输出，stderr 零 hint 行。
+#[test]
+fn help_stderr_carries_no_hint_line() {
+    let (_stdout, stderr, code) = run(&["--help"]);
+    assert_eq!(code, Some(0));
+    assert!(!stderr.contains("[hint]"), "got: {stderr:?}");
+}

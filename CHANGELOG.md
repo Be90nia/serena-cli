@@ -6,7 +6,9 @@ All notable changes to `serena-rust` are recorded here, ordered by phase. Anchor
 
 | commit | summary | |
 |---|---|---|
+| (pending) | **no-change 写语义 — 同文写不落盘 (bd serena-rust-z1ue)**: 写类工具在 `recorded_write` 落盘前对最终字节与盘上现内容比对——逐字节相同 = no-change：不落盘 / `content_version` 零推进 / undo 零新条目，响应 `applied:false` + `no_change:true`（additive，其余键保持该工具既有形状）+ 无 `post_write_diagnostics`（post_diag LS 往返与写衍生缓存失效一并跳过——盘面未变缓存仍新鲜）；`create-text-file` 目标已存在且内容相同 → `created:false` 同口径（内容不同仍 `BAD_ARGS`）；dry-run 同文 → `would_apply:false` + `no_change:true`（dry_run_envelope 按 would_write 与盘上内容比对判定）；STALE_READ 门先于 no-change 比对（读写血缘校验语义不变）；异文写行为逐字节兼容 |
 | (pending) | **omp SOP B+D 批 — search 计数修复 + 写类 `reason` / 空结果 `empty` / dry-run `hash`（bd serena-rust-9ytl）**: ①search 空结果 summary 报 `0 hits in {files_scanned} files`（旧 "0 hits in 0 files" 误读为没扫文件）；②写类失败响应补可选机器可读 `reason` 判别（`WriteConflict`/`StaleRead` → `write_conflict`、`AmbiguousSymbol` → `ambiguous`、写类目标文件缺失 → `not_found`；映射权威 `ToolError::machine_reason`，daemon/CLI 翻译层统一消费）；③search 纯零命中（完整扫描零命中）响应附 `empty:true`（false 省略）；④`--dry-run` 预览 `would_write[]` 每条附 `hash`（写前盘上内容，read-file 同口径 content_hash，可链 `--expected-hash`；新建文件省略）。全部字段 `skip_serializing_if` 缺席式 additive，wire 码/退出码/retryable 零变化 |
+| (pending) | **stderr `[hint]` 拦截三类高频误用（bd serena-rust-kk6s，omp SOP C2）**: CLI 渲染层对截断响应（read-file/search/find-file/repo-map）、空结果（search/find-file）、rc=2 用法错在 stderr 附一行人读建议（续读用 `--start end_line+1`/`--skip`；空结果先 `--no-ignore`/`--exclude`/wait-ready 排假空；参数错勿原样重试）——stdout JSON 逐字节不变、exit 不变（prehint 二进制八组对拍存档 `verify/2027-01-01-c2-hints/`） |
 
 ## [0.4.0] - 2027-01-01
 

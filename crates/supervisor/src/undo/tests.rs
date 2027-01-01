@@ -39,6 +39,38 @@ async fn txn_write(store: &Path, path: &Path, content: &str, uid: u64) {
         .expect("txn write");
 }
 
+/// bd serena-rust-z1ue：同文写（目标已存在且逐字节相同）= no-change —— 不落盘、
+/// 不开账（commit 收口 no-op）、版本账本零推进；异文写回归不变。
+#[tokio::test]
+async fn recorded_write_identical_bytes_is_nochange() {
+    let work = tmpdir("nochange_work");
+    let store = tmpdir("nochange_store");
+    let a = work.join("a.txt");
+    std::fs::write(&a, "old").unwrap();
+    let u = uid();
+    // 异文写：真实落盘 → 版本 1、undo 开账。
+    txn_write(&store, &a, "new", u).await;
+    assert_eq!(crate::version_ledger::current_version(&a), 1, "首写 bump");
+    commit_at(&store, u).await.unwrap();
+    let dirs_after_real = committed_dirs(&store);
+    assert_eq!(dirs_after_real.len(), 1, "异文写产生一个 txn");
+    // 同文写：no-change —— 版本不动、不开账、盘上内容不动。
+    let u2 = uid();
+    txn_write(&store, &a, "new", u2).await;
+    assert_eq!(
+        crate::version_ledger::current_version(&a),
+        1,
+        "同文写不得推进版本账本"
+    );
+    commit_at(&store, u2).await.unwrap();
+    assert_eq!(
+        committed_dirs(&store).len(),
+        dirs_after_real.len(),
+        "同文写不得产生 undo 条目"
+    );
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "new");
+}
+
 /// 栈内目录（txn-/undone-），按号排序。discarded 不在此列（已退栈）。
 fn committed_dirs(store: &Path) -> Vec<String> {
     let mut names: Vec<(u64, String)> = std::fs::read_dir(store)

@@ -1304,7 +1304,12 @@ async fn run_direct(cli: &Cli) -> ExitCode {
                 );
             }
             match print_json(&data) {
-                Ok(()) => ExitCode::SUCCESS,
+                Ok(()) => {
+                    if let Some(h) = response_stderr_hint(tool, &data) {
+                        eprintln!("[hint] {h}");
+                    }
+                    ExitCode::SUCCESS
+                }
                 Err(e) => {
                     eprintln!("{}", direct_error_line(&e, &invocation_id));
                     ExitCode::from(tool_error_exit(&e))
@@ -1314,6 +1319,9 @@ async fn run_direct(cli: &Cli) -> ExitCode {
         Err(e) => {
             let exit = tool_error_exit(&e);
             eprintln!("{}", direct_error_line(&e, &invocation_id));
+            if matches!(e, ToolError::BadArgs { .. }) {
+                eprintln!("[hint] {BAD_ARGS_HINT}");
+            }
             ExitCode::from(exit)
         }
     }
@@ -3474,6 +3482,36 @@ fn path_escapes_hint(err: &serde_json::Value) -> Option<&'static str> {
     )
 }
 
+/// bd serena-rust-kk6s（C2）：渲染层 stderr `[hint]`——纯 stderr 建议，stdout
+/// 逐字节不变、exit code 不变。判定仅凭响应 JSON 字段 + 当前子命令名，零跨调用
+/// 状态。三类高频误用：截断未续读 / 集合型空结果未排假空 / 参数错原样重试。
+const TRUNCATED_HINT: &str = "truncated response; continue with read-file --start <end_line+1> / search --skip <N>; do not conclude absence from truncated output";
+const EMPTY_RESULT_HINT: &str = "empty result is not proof of absence; recheck with --no-ignore / --exclude / wait-ready if semantic stage may be pending";
+const BAD_ARGS_HINT: &str = "fix arguments; do not retry unchanged args";
+
+/// 成功响应的 stderr hint 判定（forward 与 --direct 共用）。截断优先于空：
+/// search `--max-results 0` 两者同真时只报截断，单响应恒 ≤1 行。空结果只认
+/// search（`empty:true` 精确标记或裸 hits 空——后者兜旧 daemon 无 empty 字段）
+/// 与 find-file（裸 `[]`）；语义类工具的空归 index-warming hint（warning 联动），
+/// 不在本判定内。
+fn response_stderr_hint(tool: &str, data: &serde_json::Value) -> Option<&'static str> {
+    if data.get("truncated").and_then(|v| v.as_bool()) == Some(true) {
+        return Some(TRUNCATED_HINT);
+    }
+    let empty = match tool {
+        "search" => {
+            data.get("empty").and_then(|v| v.as_bool()) == Some(true)
+                || data
+                    .get("hits")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|a| a.is_empty())
+        }
+        "find-file" => data.as_array().is_some_and(|a| a.is_empty()),
+        _ => false,
+    };
+    empty.then_some(EMPTY_RESULT_HINT)
+}
+
 /// bd serena-rust-c6pb + p2zp：daemon 报 LS_NOT_INSTALLED 时客户端同层复算
 /// （probe_launch：T2 launch_info / ensure_launch，与 daemon 冷启动同一判定层）
 /// ——客户端可拉起而 daemon 说不 installed = daemon spawn 环境（PATH 快照 /
@@ -3720,6 +3758,10 @@ async fn forward(
                 0u8
             };
             print_json(data).map_err(|e| e.to_string())?;
+            // C2 kk6s：hint 紧跟响应输出（stdout 之后），stdout 本身零改动。
+            if let Some(h) = response_stderr_hint(tool, data) {
+                eprintln!("[hint] {h}");
+            }
             Ok(exit)
         }
         _ => {
@@ -3739,6 +3781,10 @@ async fn forward(
             println!("{err}");
             if let Some(hint) = unknown_tool_hint(&err).or_else(|| path_escapes_hint(&err)) {
                 eprintln!("[hint] {hint}");
+            } else if err.get("code").and_then(|c| c.as_str()) == Some("BAD_ARGS") {
+                // C2 kk6s：版本错位 / path 逃逸已有专项指引，其余 BAD_ARGS 给
+                // 通用「勿原样重试」建议（专项 hint 不双打，单错误 ≤1 行 hint）。
+                eprintln!("[hint] {BAD_ARGS_HINT}");
             }
             // Δ 43ae021：exit 码按 wire code 取（ARCH §6.3 / dto::wire_error_code_to_exit），
             // 不再一律 1 —— Internal→3、BadArgs→2，agent 据此免重试确定性失败。
@@ -7230,6 +7276,8 @@ fn bad_args_exit(detail: &str) -> ExitCode {
         "{}",
         serde_json::json!({"code": "BAD_ARGS", "message": detail, "retryable": false})
     );
+    // C2 kk6s：rc=2 用法错恒附 stderr 建议（clap parse 错与客户端校验同走本出口）。
+    eprintln!("[hint] {BAD_ARGS_HINT}");
     ExitCode::from(2)
 }
 
@@ -9551,5 +9599,93 @@ mod final_micro_fdwb_mvns_tests {
             assert_eq!(v["stage"], name);
             assert!(v.get("hint").is_some(), "stage={name}");
         }
+    }
+}
+/// bd serena-rust-kk6s（C2）：渲染层 stderr [hint] 三类判定的纯函数锁 + 文案锚。
+/// stdout 逐字节不变由 print_json 不动保证；进程外流方向契约在 tests/error_stream.rs。
+#[cfg(test)]
+mod fix_c2_hint_tests {
+    use super::*;
+
+    /// 文案锚：三类 hint 与契约逐字一致（e2e 与文档按此 grep）。
+    #[test]
+    fn hint_texts_match_contract_wording() {
+        assert_eq!(
+            TRUNCATED_HINT,
+            "truncated response; continue with read-file --start <end_line+1> / search --skip <N>; do not conclude absence from truncated output"
+        );
+        assert_eq!(
+            EMPTY_RESULT_HINT,
+            "empty result is not proof of absence; recheck with --no-ignore / --exclude / wait-ready if semantic stage may be pending"
+        );
+        assert_eq!(BAD_ARGS_HINT, "fix arguments; do not retry unchanged args");
+    }
+
+    /// 截断优先于空：search truncated:true（即便 hits 空、empty 缺席）只报截断。
+    #[test]
+    fn truncated_takes_precedence_over_empty_for_search() {
+        let v = serde_json::json!({ "hits": [], "truncated": true });
+        assert_eq!(response_stderr_hint("search", &v), Some(TRUNCATED_HINT));
+    }
+
+    /// search 完整扫描零命中：empty:true 与裸 hits 空（旧 daemon 无 empty 字段）两形态。
+    #[test]
+    fn search_complete_zero_hits_gets_empty_hint() {
+        let precise = serde_json::json!({ "hits": [], "truncated": false, "empty": true });
+        assert_eq!(
+            response_stderr_hint("search", &precise),
+            Some(EMPTY_RESULT_HINT)
+        );
+        let legacy = serde_json::json!({ "hits": [], "truncated": false });
+        assert_eq!(
+            response_stderr_hint("search", &legacy),
+            Some(EMPTY_RESULT_HINT)
+        );
+    }
+
+    /// read-file：max_tokens 截断 → 截断 hint；未截断 → 无 hint。
+    #[test]
+    fn read_file_truncation_drives_hint() {
+        let cut = serde_json::json!({ "content": "…", "truncated": true, "total_bytes": 100 });
+        assert_eq!(
+            response_stderr_hint("read-file", &cut),
+            Some(TRUNCATED_HINT)
+        );
+        let full = serde_json::json!({ "content": "abc", "truncated": false });
+        assert_eq!(response_stderr_hint("read-file", &full), None);
+    }
+
+    /// repo-map：top_n 截断（truncated:true + raw_count）→ 截断 hint。
+    #[test]
+    fn repo_map_truncation_gets_truncated_hint() {
+        let v = serde_json::json!({ "total_symbols": 53, "top": [], "truncated": true, "raw_count": 53 });
+        assert_eq!(response_stderr_hint("repo-map", &v), Some(TRUNCATED_HINT));
+    }
+
+    /// find-file：裸数组空 → 空 hint；非空 → 无。
+    #[test]
+    fn find_file_bare_array_empty_gets_empty_hint() {
+        assert_eq!(
+            response_stderr_hint("find-file", &serde_json::json!([])),
+            Some(EMPTY_RESULT_HINT)
+        );
+        assert_eq!(
+            response_stderr_hint("find-file", &serde_json::json!(["a.rs"])),
+            None
+        );
+    }
+
+    /// 判定只认 search/find-file 的空形态：其他工具裸空数组（list-dir 等语义空）
+    /// 不给 --no-ignore 类建议；hover 等对象形态恒 None。
+    #[test]
+    fn empty_hint_is_scoped_to_search_and_find_file() {
+        assert_eq!(
+            response_stderr_hint("list-dir", &serde_json::json!([])),
+            None
+        );
+        assert_eq!(
+            response_stderr_hint("hover", &serde_json::json!({ "contents": null })),
+            None
+        );
     }
 }
