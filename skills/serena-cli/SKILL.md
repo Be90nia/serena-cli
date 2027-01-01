@@ -1,11 +1,13 @@
 ---
 name: serena-cli
-description: 用 serena-cli 做符号级代码检索与编辑（LSP 后端，按名寻址，符号级读写实测省 token 71-99%；--compress 集合响应实测再省 ~8-13%）。当需要查符号/定义/引用/实现、读或改函数体、跨文件重命名、安全删除、找 bug 影响面、写代码前了解结构时使用；大文件（>500 行）读写前优先用它而非 read/grep。不适用：纯文本/配置/文档编辑（无 LS 的文件类型会拒写）、不需要理解代码语义的机械替换。
+description: 用 serena-cli 做符号级代码检索与编辑（LSP 后端，按名寻址）。当需要查符号/定义/引用/实现、读或改函数体、跨文件重命名、安全删除、找 bug 影响面、写代码前了解结构时使用。SKIP：纯文本/配置/文档/markdown 编辑（无 LS 的文件类型会拒写）；不需要理解代码语义的机械文本替换（用宿主 edit/行级工具）；只想列目录或按文件名找文件（用宿主 glob/list）；跑构建/测试套件等非语义操作（用宿主 bash 或项目命令）。
 ---
 
 # serena-cli 使用纪律
 
-二进制：`serena-cli`（已在 PATH 直接用；未装见 README「Install」——GitHub Release 下载或源码构建）。**command not found 不是"不支持"：先 `which`/`Get-Command serena-cli` 定位实际安装路径，绝对路径调用重试——绝对路径也失败才算环境不可用。**核心原则：**按名寻址，先结构后细节，禁整读文件**。实测对照（真实字符数）：读大文件里的一个函数 260 tok vs 传统 96,615 tok；改函数体 64 vs 223；跨文件 rename 21 vs 225。
+二进制：`serena-cli`（已在 PATH 直接用；未装见 README「Install」——GitHub Release 下载或源码构建）。**command not found 不是"不支持"：先 `which`/`Get-Command serena-cli` 定位实际安装路径，绝对路径调用重试——绝对路径也失败才算环境不可用。**核心原则：按名寻址，先结构后细节，禁整读文件；大文件（>500 行）读写前优先 serena-cli 而非宿主 read/grep。
+
+实测对照（真实字符数，同命令同数字可复测）：读大文件里的一个函数 260 tok vs 传统 96,615 tok；改函数体 64 vs 223；跨文件 rename 21 vs 225。**口径提醒**：这是输出 token 对照——固定开销（系统提示词/会话历史）不计入，实际账单节省低于该比例；测量账本散见 `local/audit-*`、`local/bench-*`。
 
 ## 黄金路径（覆盖 90% 场景）
 
@@ -19,28 +21,48 @@ description: 用 serena-cli 做符号级代码检索与编辑（LSP 后端，按
 7. serena-cli undo                               # 改坏了回滚（IDE 级事务 undo）
 ```
 
-## 关键纪律（违者返工）
+## Gotchas（症状 → 成因 → 处置；先对号入座再动手）
 
-- **行号一律 1-based 含端**——传 0 是用法错误。
-- **多命令任务先预热**：`serena-cli warm`（免冷启动 ~5s）；语义类（def/hover/refs）就绪需 30-60s，用 `wait-ready --stage semantic` 阻塞等，就绪前语义查询会返空+warning（不是坏了）；紧接要跑 def/refs 的用 `--stage def`（hover 就绪后 def 仍可能空窗，bd y3c1），超时/空结果自带降级指引。
-- **`--direct` = 纯冷进程，无 daemon**（bd serena-rust-9hy1）：跳过 lazy-spawn/缓存，只适合轻量读类（overview/read-file/status 等）；语义类工具（def/hover/refs/edit-context）`--direct` 首调必返空 + degraded warning（无预热索引）——语义查询一律走默认 daemon 模式，不要用 `--direct` 后误判"语义层坏了"。
-- **编辑带 `--expected-hash <hash>`**（来自最近 read-file/编辑返回），防并发覆盖。
-- **`--lang <lang>`** 显式指定语言当扩展名有歧义（如 .ts 项目里的 .js）。
+| 症状（你会看到什么） | 真实成因 | 处置 |
+|---|---|---|
+| 语义类工具（def/hover/refs/edit-context）返空 + warning | 未预热（语义就绪需 30-60s），或 `--direct` 纯冷进程无预热索引（bd serena-rust-9hy1；`--direct` 只适合 overview/read-file/status 等轻量读类） | 多命令任务先 `warm`（免冷启动 ~5s）+ `wait-ready --stage semantic` 阻塞等（超时/空结果自带降级指引）；语义查询去掉 `--direct` 走默认 daemon，别误判"语义层坏了" |
+| hover 就绪后 def/refs 仍返空 | def 语义解析层与 hover 类型层不同层，存在空窗（bd y3c1） | 紧接要跑 def/refs 的改用 `wait-ready --stage def` |
+| `call-hierarchy` 冷会话返空 | 深度语义依赖全量索引热身（分钟级） | 改用 `refs` 拼接；`repo-map` 主源 documentSymbol + 文本兜底，冷会话可用（bd serena-rust-fj17） |
+| hover 返回裸 null | 无 warning = LS 已就绪、该位置确无符号信息；带 warning = 未就绪/降级 | 先读 warning/hint 再下结论；带 warning 先 wait-ready |
+| 写命令对 .txt 等拒写 rc=2 `BAD_ARGS` | 无 LS 的文件类型（带扩展名报 `unsupported extension .<ext>: <file> (pass --lang <lang> to override)`，无扩展名报 `file not supported` + `--lang` 提示） | 纯文本用普通文件工具；确属代码可加 `--lang <lang>` 覆盖探测 |
+| `json.loads(stdout)` 炸在 `[warn]` | 把 stderr `2>&1` 合并进了 stdout——工具调用类命令 stdout 本是纯 JSON 单流，`[warn]`/`[hint]`/`[error]` 全走 stderr | 直接 `json.loads(stdout)` 即可；已合并两流时按**行首 `{`** 切（`ls-use`/`ls-list` 的 `warning: ... [servers.x] ...` 警告行不含 `{`，不会被误当 JSON） |
+| CRLF 文件拼接写回后行尾变了 | `line_endings` 为 `crlf/mixed` 时 content 已归一为 LF，而 hash 按原字节算 | 慎用拼接写回，走行级三件套或带 hash 的整写 |
+
+## 纪律（违者返工）
+
+**反盲扫（找东西之前）：**
+- **点名了就直接打**：任务给了文件/符号/命令名，第一步就是它（`overview <file>` / `find-symbol <name>` / 直接跑命令），不要先 `list-dir` / `find-file` 试一圈。
+- **路径从持有它的文件解析**：import / 配置 / 报错信息里的路径以那个文件为基准解析，不要用 cwd 拼、也不要凭文件名猜目录。
+- **禁扫 `/`、`~`、项目祖先目录**：找不到就报"未定位"并说明试过什么；`search --path <目录>` 指到具体子树（越出项目根 rc=2 拒绝，禁静默空结果），`find-file` 限深 5，别无限扩大搜索半径。
+
+**检索与阅读：**
+- **行号一律 1-based 含端**——传 0 是用法错误；`--max-tokens ≥ 1`（0 在参数层拒，rc=2——旧版会静默吐空集）。
+- **截断 ≠ 全文**：`truncated:true`（read-file 截 content / search·find-file 等集合响应超限）或 repo-map 的 `raw_count` 都意味着只看到一部分，禁据此断言"文件里没有 X"；续读照抄——read-file 用 `--start <end_line+1>`（`end_line` 已刷新到截断末行），search 用 `--skip <N>` 翻页，repo-map 要全量改走 `symbol-tree` 或逐文件 `overview`。
+- **read-file `--max-tokens <N>` 截 content 字段**（子命令私有，全局 `--max-tokens` 不冲突亦不生效）：content 超 `N*4-32` 字节按整行砍、半行直接丢，响应附 `truncated:true` + `total_bytes`（整文件字节，始终填）+ `total_tokens`（整文件估算，未给 `--max-tokens` 时为 `null`）；hash 仍按整文件算（行级三件套 `expected_hash` 契约不动）；`end_line < start_line`（含 `end_line:0`）= 首行就放不下、0 行被返回（输入参数仍须 ≥1，此输出形态属正常）；适用场景：先看大文件头几十行再决定要不要全文。
+- **检索类空结果先复核再下结论**：`search` / `find-file` / `list-dir` 返回空集时按序排除三种假空——①被 `.gitignore` 挡了（加 `--no-ignore` 复核，`.git/` 与构建产物仍排除；search 默认尊重 .gitignore，被忽略的测量/脚本不进结果）②被 search 的 `--exclude <GLOB>` 挡了（可多次）③语义类工具未就绪（warning 有降级提示就先 wait-ready）；三排除后仍空才是"确实没有"，空结果不写进结论除非复核过。
 - **`--symbol <NAME>`** 三命令通用符号名直查：find-referencing-code-snippets / symbol-body / edit-context（后两者的位置第二参保留兼容，二选一）。
+- **`--lang <lang>`** 显式指定语言当扩展名有歧义（如 .ts 项目里的 .js）。
+
+**等待与重试：**
+- **禁自建轮询**：等就绪只用 `wait-ready --stage <档> --wait-until-ready` 阻塞等，**不要**写 `while`/`sleep` 循环反复打 `status` / `wait-ready`（探针每次 15s 封顶，循环只会把超时叠成假故障）。
+- **`wait-ready` 超时别原样重试**：`{"ready":false,"reason":"probe_timeout"}`（exit 4）两种成因——①真未就绪（再等一轮）②**探针文件是孤儿**（不在 mod 树 / 不在 workspace）；连续 3 次超时按 ② 处理，换接线文件或查 mod 声明，别无限等。
+- **重试带同一 `--invocation-id`**：失败响应必带 `invocation_id`（全局旗 `--invocation-id <ID>` 可显式指定，缺省自动生成 UUID）；重试时**复用响应里那个 id**——账本 `invocations.jsonl` 按 id 记出现次数，`retry_count` 才会增长，重试风暴才在遥测里可观测；每次新生成 id = 账本里多一条互不相干的独立调用（retryable 错误的 `hint` 会写明该用哪个 id 重试）。
+
+**编辑（锚点来自读过的地方）：**
+- **锚点必须来自本会话实际读到的输出**——`--expected-hash <hash>`（来自最近 read-file/编辑返回）只防并发覆盖（盘上内容仍是读到的那版），**不防盲改**：行级三件套（replace-lines / insert-at-line / delete-lines）、`replace-body`、`fuzzy-edit` 的锚点禁凭记忆或上一次会话的行号写；锚点区间被 `truncated:true` 截断过，先按 `end_line+1` 续读再改。
+- **写前干跑**：写类命令加全局 `--dry-run` → 完整定位/校验但不落盘，返 `dry_run:true + applied:false + would_apply:true + would_write[{file,patch}]`（unified diff，无全文 token 炸弹）；`applied:true` 只在真写时出现。
+- 大改/不确定结果 → 改完跑 `undo` 验证能回滚再继续；`undo --list` 看栈。rename 改多文件 = 一个事务，undo 一次全回滚。
+
+**ls-use / daemon 管理：**
 - **ls-use 已知语言**（如 `ls-use python <bin>`）按二进制名智能匹配内置 server：唯一命中自动选（回显生效 id + 启动命令形态）；零/多命中拒改并列候选——想继承某内置条目请显式点名 server id（如 `ls-use jedi <bin>`）。注册条目重启 daemon 后**接管该语言会话启动**（T2 适配器让位，bd 9z0x）；doctor/ls-list 同步反映注册态。
 - **`install` / `ls-use` 可加 `--restart-daemon`**：命令成功后自动 `stop-all`（注册/安装即时生效）；默认不重启，只给 `[hint][DAEMON_RESTART]` 提醒手动收尾。
-- **JSON 解析**：工具调用类命令的 stdout = 纯 JSON 单流（`[warn]`/`[hint]`/`[error]` 全走 stderr，不混 stdout）——直接 `json.loads(stdout)` 即可。仅当把 stderr 合并进 stdout（`2>&1`、或工具把两流拼一起）时，首行才是 `[warn] ...` 人读行，此时才需先切出第一个 `{` 再解析。
-- **`ls-use`/`ls-list` 的 `[warn]` 混流**：external-servers.toml 有覆盖/扩展名影子时，这些命令的 stderr 含多条 `warning: ... [servers.x] ...` 行（`2>&1` 合并后混进 JSON 流）——JSON 只按**行首 `{`** 切出（`[servers.x]` 警告行不含 `{`），别让 `json.loads` 撞上首条 `[warn]`。
-- **重试带同一 `--invocation-id`**：失败响应带 `invocation_id`（全局旗 `--invocation-id <ID>` 可显式指定，缺省自动生成 UUID）。重试时**复用响应里那个 id**——账本 `invocations.jsonl` 按 id 记出现次数，`retry_count` 才会增长，重试风暴（同一操作被连打）才在遥测里可观测；每次新生成 id = 账本里多一条互不相干的独立调用。retryable 错误的 `hint` 会直接写明该用哪个 id 重试。
-- **写类命令对无 LS 的文件类型拒写**（如 .txt → BAD_ARGS，带扩展名时报 `unsupported extension .<ext>: <file> (pass --lang <lang> to override)`，无扩展名保持 `file not supported` + `--lang` 提示）——纯文本用普通文件工具。
-- 大改/不确定结果 → 改完跑 `undo` 验证能回滚再继续；`undo --list` 看栈。rename 改多文件 = 一个事务，undo 一次全回滚。
-- 深度语义 call-hierarchy 依赖全量索引热身（分钟级），冷会话可能返空——改用 `refs` 拼接。`repo-map` 主源 documentSymbol + 文本兜底，冷会话可用（bd serena-rust-fj17）。
-- **写前干跑**：写类命令加全局 `--dry-run` → 完整定位/校验但不落盘，返 `dry_run:true + applied:false + would_apply:true + would_write[{file,patch}]`（unified diff，无全文 token 炸弹）；`applied:true` 只在真写时出现。
-- **search 噪音控制**：默认尊重 .gitignore（被忽略的测量/脚本不进结果）；仍嫌吵用 `--exclude <GLOB>`（可多次）；要看全量加 `--no-ignore`（.git/ 与构建产物仍排除）。
-- **空结果先读 warning/hint 再下结论**：hover 裸 null 且无 warning = 该位置确无符号信息（LS 已就绪）；带 warning = 未就绪/降级，先 wait-ready。
-- **--max-tokens ≥ 1**：0 在参数层拒（rc=2）——旧版会静默吐空集。
-- **read-file 的 line_endings 字段**：`crlf/mixed` 时 content 已被归一为 LF 而 hash 按原字节——把读到的 content 拼接写回会转行尾，CRLF 文件慎用拼接写回（走行级三件套或带 hash 的整写）。
-- **read-file --max-tokens <N> 截 content 字段**（子命令私有，全局 `--max-tokens` 不冲突亦不生效）：content 超 `N*4-32` 字节按整行砍、刷新 `end_line` 到截断末行、响应附 `truncated:true` + `total_bytes`（整文件字节，始终填）+ `total_tokens`（整文件估算，`--max-tokens` 没给 = `null`）；hash 仍按整文件算（行级三件套 `expected_hash` 契约不动）；半行直接丢、不传半行回 client；`end_line < start_line`（含 `end_line:0`）= 首行就放不下、0 行被返回（输入参数仍必须 ≥1，输出端此形态属正常）；适用场景：先看一眼大文件头几十行再决定要不要全文。
+
+**零和预算**：新增条目必须指名它替换/合并了哪条既有条目，否则文件只会越长越臃肿；单条纪律 ≤3 行；文件硬上限 160 行，超限先合并旧条再加新条。
 
 ## 命令速查（67 个功能子命令；按类；`--help` 所列行含 help 元命令，不计入）
 
@@ -95,6 +117,11 @@ else { Parse-Json $out; switch -Wildcard ($err) { "[hint][DAEMON_STALE]*" { stop
 `diagnostics` / 写工具附带的 `post_write_diagnostics` 里 **`pending` 是新鲜度判定**（bd serena-rust-i52y）：`false` = LS 已确认本代，items 空=真无错；`true` = 等待窗口内 LS 未推新一代诊断，items 空**不代表无错**（快照可能陈旧）——用 `diagnostics <file> --wait-gen N` 显式复核后再当干净结论。
 
 **写门消费诊断（GH#9 落地）**：写类响应附 `diagnostics_errors_new`（本次写入**新引入**的 error 数）——>0 = 你刚造成编译错误，立即修复，别继续叠加改动；文件在写前已含 error 时写类拒写（`write rejected: ... already has N error diagnostic(s) before this write` 附清单）——先修既有错误或 `--dry-run` 预览，这不是误报。
+
+## 验证与声称
+
+- **验证范围取最小**：改一个文件就用 `diagnostics <file> --wait-gen 1`（单文件），不要顺手 `workspace-diagnostic` 全仓或跑全量测试——全量留给收尾门禁。
+- **先证据后断言**：只写你实际跑过的命令与实际输出；禁用"应该没问题 / 看起来好了 / 大概通过"；没跑的写"未验证 + 下一步该跑什么"。`pending:true` 时 items 空 ≠ 无错（快照可能陈旧，见错误契约）——复核后才能说干净。
 
 ## 环境自检与 LS 故障处置
 
