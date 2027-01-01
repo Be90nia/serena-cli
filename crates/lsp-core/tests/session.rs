@@ -151,16 +151,20 @@ async fn request_after_ready_completes_quickly() {
 /// 确保 Session::start 失败态（用 ping 这种不发任何 LSP 内容的进程）会回 CoreError，而非 panic。
 #[tokio::test]
 async fn session_start_failure_returns_core_error() {
-    // ping 语法分平台：Windows -n，unix -c（linux iputils 收到 -n 2 会 usage
-    // 报错退出，配合 30s 握手超时会击穿 12s 兜底窗——v0.2.0 CI linux 实锤）。
-    let count_flag = if cfg!(windows) { "-n" } else { "-c" };
-    let info = LaunchInfo {
-        cmd: vec![
+    // 长跑哑进程分平台（同 reaps_child；v0.2.0 CI linux 实锤 unix ping -n
+    // 语义差异 + v0.4.0 容器实测裸镜像无 ping——unix 统一 sleep 免依赖）。
+    let hold_cmd: Vec<OsString> = if cfg!(windows) {
+        vec![
             OsString::from("ping"),
-            OsString::from(count_flag),
+            OsString::from("-n"),
             OsString::from("2"),
             OsString::from("127.0.0.1"),
-        ],
+        ]
+    } else {
+        vec![OsString::from("sleep"), OsString::from("2")]
+    };
+    let info = LaunchInfo {
+        cmd: hold_cmd,
         cwd: std::env::temp_dir(),
         env: vec![],
         transport: TransportKind::Stdio,
@@ -197,13 +201,22 @@ async fn session_start_failure_returns_core_error() {
 /// 而非继续跑满自身寿命。
 #[tokio::test]
 async fn session_start_failure_reaps_child() {
-    let info = LaunchInfo {
-        cmd: vec![
+    // 长跑哑进程分平台（deps.rs:622 同款模式）：Windows ping -n 30；unix
+    // **sleep 30**（v0.4.0 CI 两轮实锤：unix ping `-n` 语义不同会把 30 当
+    // 主机名 usage 秒死——「spawn 后应存活」断言必炸；sleep 免 ping 依赖，
+    // 容器/极简镜像也能跑）。
+    let long_run_cmd: Vec<OsString> = if cfg!(windows) {
+        vec![
             OsString::from("ping"),
             OsString::from("-n"),
             OsString::from("30"),
             OsString::from("127.0.0.1"),
-        ],
+        ]
+    } else {
+        vec![OsString::from("sleep"), OsString::from("30")]
+    };
+    let info = LaunchInfo {
+        cmd: long_run_cmd,
         cwd: std::env::temp_dir(),
         env: vec![],
         transport: TransportKind::Stdio,
@@ -227,7 +240,7 @@ async fn session_start_failure_reaps_child() {
     }
 }
 
-/// unix 侧 STAT 以 Z 开头（SIGKILL 后无人 reap 的僵尸）视为已死。
+/// Windows 侧 tasklist 查 PID 在册（PID eq 过滤后输出含该 pid 即活）。
 #[cfg(windows)]
 fn pid_running(pid: u32) -> bool {
     let out = std::process::Command::new("tasklist")
@@ -237,6 +250,7 @@ fn pid_running(pid: u32) -> bool {
     String::from_utf8_lossy(&out.stdout).contains(&pid.to_string())
 }
 
+/// unix 侧 STAT 以 Z 开头（SIGKILL 后无人 reap 的僵尸）视为已死。
 #[cfg(unix)]
 fn pid_running(pid: u32) -> bool {
     let out = std::process::Command::new("ps")
