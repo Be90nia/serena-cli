@@ -14526,8 +14526,8 @@ mod symbol_cache_tests {
         } else {
             assert_eq!(
                 normalise_rel_path("A\\B.RS"),
-                "A/B.rs",
-                "Linux 大小写敏感不归一"
+                "A/B.RS",
+                "Linux 大小写敏感不归一（只归一分隔符，保原大小写）"
             );
             assert_ne!(
                 normalise_rel_path("A/B.RS"),
