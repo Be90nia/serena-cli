@@ -121,7 +121,7 @@ else { Parse-Json $out; switch -Wildcard ($err) { "[hint][DAEMON_STALE]*" { stop
 
 ## 环境事实
 
-- 首次命令 lazy-spawn 后台 daemon（~5s），之后毫秒级；闲置 10 分钟 LS 被收割、15 分钟 daemon 自退（`SERENA_IDLE_TIMEOUT_SECS=0` 可禁）。
+- 冷启动分层：daemon 冷 spawn ~0.64s（Windows+Defender 实测），LS 握手 P2 依语言 0.1~5.2s（java/csharp 重），热调用毫秒级；`stop-all` 会等端口释放再返回，restart 后无惩罚。长间歇 agent 工作流建议 `SERENA_IDLE_TIMEOUT_SECS=0` 钉住 daemon（LS 闲置 10min 仍收割管 RAM，`SERENA_LS_IDLE_EVICTION_SECS` 可调；杀软排除 serena-cli.exe 与 LS 目录可削 spawn 底价）。
 - 测试/冒烟的 fixture **必须放 workspace 外**（独立目录），workspace 内的散文件语义层会静默返空。
 - serena-cli 是 bin-only crate（单测全在 `src/main.rs`）：跑 `cargo test -p serena-cli --bin serena-cli`（workspace 根 `cargo test --bin serena-cli` 同效；`--lib` 无目标）。
 - 项目记忆：`.serena/memories/*.md` 直接用文件工具读写，不走 CLI。

@@ -38,6 +38,10 @@ const DRAIN_TAKEOVER_WAIT: Duration = Duration::from_secs(20);
 const RESIDUAL_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 /// 终止残留进程后等 listen socket 释放再复测的间隔。
 const REAP_RECHECK_DELAY: Duration = Duration::from_millis(300);
+/// stop-all 返回前等端口释放的预算（bd 9sa7）：draining 收尾 ~1s+，5s 覆盖慢收尾。
+const STOP_ALL_PORT_WAIT: Duration = Duration::from_secs(5);
+/// stop-all 端口释放轮询间隔。
+const STOP_ALL_PORT_POLL: Duration = Duration::from_millis(50);
 
 /// bd de4：负载波峰下 loopback connect 瞬断实测 5-10%（daemon accept 处理不过来）。
 /// 客户端 4 次指数退避（50/100/200/400ms）实测 12 线程并发 0% 错误（T2 验证；
@@ -815,7 +819,8 @@ enum Cmd {
         #[arg(long, default_value_t = 20)]
         max: usize,
     },
-    /// 停掉 daemon（draining + 删 lock）。
+    /// 停掉 daemon（draining + 删 lock）。返回前等端口释放（≤5s，消除
+    /// stop-all→立即重连的 bind 碰撞）；超时仅 stderr 告警，不报错。
     StopAll,
     /// 安装 servers.toml 配置驱动 LS（PATH 探测 → 下载 → sha256 校验 → 落地缓存）。
     /// 手写 T2 语言（rust/python/...）不在此列——按各 LS 官方方式安装。
@@ -5356,6 +5361,22 @@ async fn cmd_stop_all(lock_path: &Path) -> ExitCode {
     match res {
         Ok(r) if r.status().is_success() => {
             println!("{}", draining_message(entry.pid));
+            // bd 9sa7：draining 收尾期间 :port 仍被占——立即返回会让紧随的
+            // lazy-spawn bind 失败退避（实测净付 1.15s）。等端口释放再返回；
+            // 超时降级仅告警（老 daemon 死得慢不该让 stop-all 失败），rc 不变。
+            if !wait_port_released(
+                entry.port,
+                STOP_ALL_PORT_WAIT,
+                STOP_ALL_PORT_POLL,
+                port_has_listener,
+            )
+            .await
+            {
+                eprintln!(
+                    "warning: port {} still occupied after {STOP_ALL_PORT_WAIT:?}; daemon may still be draining — continuing",
+                    entry.port
+                );
+            }
             ExitCode::SUCCESS
         }
         Ok(r) => {
@@ -5430,6 +5451,26 @@ fn reap_residual_listener(port: u16) {
 fn port_has_listener(port: u16) -> bool {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     std::net::TcpStream::connect_timeout(&addr, RESIDUAL_PROBE_TIMEOUT).is_ok()
+}
+
+/// 等端口释放（bd 9sa7）：`probe` 返回 true = 端口仍被占。预算内释放 → true；
+/// 到上限仍占用 → false（调用方降级告警，rc 不变）。`probe` 可注入（单测三腿）。
+async fn wait_port_released(
+    port: u16,
+    budget: Duration,
+    interval: Duration,
+    mut probe: impl FnMut(u16) -> bool,
+) -> bool {
+    let deadline = Instant::now() + budget;
+    loop {
+        if !probe(port) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(interval).await;
+    }
 }
 
 /// 按端口反查 LISTENING 进程 PID；反查工具缺失/无命中 → None。
@@ -9252,6 +9293,83 @@ mod drain_takeover_tests {
         let r = wait_drain_outcome(&lock, port, Duration::from_millis(800)).await;
         assert!(r.is_err(), "peer 恒 draining 必须超时 Err 而非空转");
         assert!(r.unwrap_err().contains("still draining"));
+        let _ = std::fs::remove_file(&lock);
+    }
+
+    /// bd 9sa7 腿 1：端口释放 → helper 立即 true，远小于预算。
+    #[tokio::test]
+    async fn wait_port_released_returns_quickly_once_listener_gone() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let started = Instant::now();
+        assert!(
+            wait_port_released(
+                port,
+                Duration::from_secs(2),
+                Duration::from_millis(20),
+                port_has_listener
+            )
+            .await
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "释放后必须立即返回，took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// bd 9sa7 腿 2：预算内未释放 → false（调用方降级告警，rc 不变由接线保证）。
+    #[tokio::test]
+    async fn wait_port_released_times_out_while_listener_holds() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().unwrap().port();
+        let started = Instant::now();
+        assert!(
+            !wait_port_released(
+                port,
+                Duration::from_millis(300),
+                Duration::from_millis(20),
+                port_has_listener
+            )
+            .await
+        );
+        assert!(started.elapsed() >= Duration::from_millis(300));
+    }
+
+    /// bd 9sa7 腿 1 接线：shutdown 200 后 mock 放掉 listener → stop-all 快速
+    /// SUCCESS（等待释放生效，紧随 lazy-spawn 不再吃 bind 碰撞）。
+    #[tokio::test]
+    async fn stop_all_waits_port_release_and_stays_success() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut sock, _)) = l.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf);
+                let body = "{}";
+                let _ = sock.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+            // accept 一轮即放 listener —— 端口释放，等待循环立即见空。
+            drop(l);
+        });
+        let lock = fresh_lock("stopall-release");
+        write_final(&lock, &test_entry(port)).expect("write lock");
+        let started = Instant::now();
+        let rc = cmd_stop_all(&lock).await;
+        assert_eq!(rc, ExitCode::SUCCESS);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "shutdown 200 + 端口已释放必须远快于 5s 预算，took {:?}",
+            started.elapsed()
+        );
         let _ = std::fs::remove_file(&lock);
     }
 }

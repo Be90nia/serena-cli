@@ -263,6 +263,24 @@ Historical baseline (`feature/solidlsp-phase0-1` branch, 2026-09-16, Windows 11 
 
 `cargo test --workspace`: 58 test targets green (2026-10-12, `cargo metadata` count). `cargo clippy --workspace --all-targets -- -D warnings`: 0 errors (CI gate).
 
+### Cold start & daemon lifecycle (2027-01 measurement)
+
+| Scenario | Latency | Notes |
+|---|---|---|
+| exe init (`--help`) | ~15 ms | clap parse only, no daemon |
+| cold daemon spawn (first call of the day) | ~0.64 s | process spawn + tokio/axum init + bind + first HTTP answer (Windows 11, Defender on) |
+| warm call (daemon resident) | ~16 ms | pure HTTP round-trip |
+| after `stop-all` → immediate next call | ~0.65 s | stop-all waits for port release before returning; no restart penalty |
+
+Daemon lifecycle defaults: LS processes are evicted after 10 min idle, the daemon self-exits after 15 min global idle (next call pays the cold-spawn cost again). For agent workloads with long idle gaps, pin the daemon resident via environment:
+
+```powershell
+$env:SERENA_IDLE_TIMEOUT_SECS = "0"          # daemon never self-exits (LS eviction still reclaims RAM)
+$env:SERENA_LS_IDLE_EVICTION_SECS = "600"    # default; 0 keeps every LS resident
+```
+
+Windows Defender real-time scanning adds a per-spawn constant to cold starts; excluding `serena-cli.exe` and your LS install directory (e.g. `D:\ls-tools`) from real-time scan shaves most of the 0.64 s spawn floor.
+
 ## Architecture in 30 seconds
 
 7-crate Cargo workspace:
