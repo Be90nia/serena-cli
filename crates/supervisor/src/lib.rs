@@ -48,6 +48,7 @@ mod symbol_fallback;
 pub mod undo;
 pub mod version_ledger;
 pub mod warm;
+pub mod wire_pos;
 pub mod write_gate;
 
 use ls_adapters::symbol_quirks;
@@ -164,6 +165,11 @@ const INDEX_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// 约束冷启动的 LS 拉起/首分析——超时按「无可靠证据」处理（S3 闸跳过、S1 归因
 /// 禁用），绝不阻塞写路径本身。
 const BASELINE_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+/// 写路径常规诊断等待 tick（100ms/tick，5s 同 tool_diagnostics 既有窗）。
+const WRITE_DIAG_FULL_TICKS: usize = 50;
+/// 写路径短等待窗（bd 178e）：编译范围外 / 无 diagnosticProvider / 会话已证
+/// 无推送的文件只给 5×100ms 确认窗，不再烧满 5s 基线 + 5s 写后两段预算。
+const WRITE_DIAG_SHORT_TICKS: usize = 5;
 /// 冷会话「确认干净」快照的 settle 窗：LS 对新打开/换会话后的文件会先推 version
 /// 匹配的「早推空」再推真分析（本机 rust-analyzer 实锤 didOpen 1.9s confirmed-empty、
 /// ~6s 才见真实语法错误）——早推空会骗过 S3 闸（漏拒破损文件首写）与 S1 计数
@@ -344,10 +350,21 @@ pub(crate) fn symbol_not_found(
 /// 差异」这一最常见笔误形态。上限 10（与 `AMBIGUITY_CANDIDATES_SHOWN` 同档）。
 pub(crate) fn near_candidates(symbol: &str, hits: &[SymbolHit]) -> Vec<SymbolCandidate> {
     let want = symbol.to_lowercase();
+    // 身份去重（ADR-0015）：多来源聚合（跨缓存表）同符号只列一次。
+    let mut seen = HashSet::new();
     hits.iter()
         .filter(|h| {
             let n = h.name.to_lowercase();
             n != want && (n.contains(&want) || want.contains(&n))
+        })
+        .filter(|h| {
+            seen.insert((
+                h.name.clone(),
+                h.range.start.line,
+                h.range.start.character,
+                h.range.end.line,
+                h.range.end.character,
+            ))
         })
         .take(10)
         .map(|h| SymbolCandidate {
@@ -507,12 +524,14 @@ fn normalise_rel_path(p: &str) -> String {
     if cfg!(windows) { s.to_lowercase() } else { s }
 }
 
-/// O3 解析候选：(file 相对路径, 符号名, 符号全范围, kind)——kind 随候选透出，
-/// 歧义 warning 按 name(kind) file:line 列候选（bd serena-rust-ed3q 反馈6）。
-type SymbolCandidates = Vec<(String, String, lsp_types::Range, SymbolKindTag)>;
-
-/// O3 pick 中间形态：(符号名, 符号全范围, kind)——扫描侧再拼 file 维度成 SymbolCandidates。
-type SymbolNameRanges = Vec<(String, lsp_types::Range, SymbolKindTag)>;
+/// `--symbol` 读路径解析结果：(file, 0-based line, 0-based col, 披露 note, 候选)。
+type ResolvedPosition = (
+    String,
+    u32,
+    u32,
+    Option<String>,
+    Option<Vec<SymbolCandidate>>,
+);
 
 /// 歧义 warning 列出的候选上限（预算卫生；超出折叠 `+N more`）。
 const AMBIGUITY_CANDIDATES_SHOWN: usize = 10;
@@ -807,6 +826,15 @@ pub struct Supervisor {
     /// 从不发 version 的 LS（clangd）→ 保留 generation 判定（旧行为不回退）。
     /// 容量闸 `DIAG_CACHE_MAX_ENTRIES`（perf-P2-1），与 diag_cache 同款。
     version_seen: std::sync::Arc<Mutex<HashMap<(PathBuf, String), bool>>>,
+    /// 任意 publishDiagnostics（含空推送）的全局序号（bd 178e）：push-only LS
+    /// （无 version 纪律，如 tsserver/clangd）的写后确认用——空推送也证明
+    /// 「LS 已处理本次 didChange」，旧实现只认非空推送导致干净文件恒等满 5s。
+    diag_push_seq: Arc<AtomicU64>,
+    /// per-(root, uri_lower)：最近一次任意推送（含空）的序号；容量闸同 version_seen。
+    diag_last_push: std::sync::Arc<Mutex<HashMap<(PathBuf, String), u64>>>,
+    /// 写路径会话已证无推送的 (root, uri_lower) 集合（bd 178e）：写后全窗等待
+    /// 未确认且该 uri 从未进过 diag_cache 时登记，后续同文件写走短窗早退。
+    diag_no_push_proven: Mutex<HashSet<(PathBuf, String)>>,
     /// bd dmsm：连续空 pending 轮次记账 (root, uri) → (连续轮数, 首轮时刻)。
     /// LS 对该文件连续多轮 (≥3 轮且 ≥10s) 只给 `pending:true` + 空 items 时，
     /// 第 3 轮起降级为 `pending:false` + warning（"LS 不支持该语言的诊断"），
@@ -906,6 +934,10 @@ impl MemoKind {
 struct LsWarmup {
     started: std::time::Instant,
     semantic_ok: bool,
+    /// ADR-0016 #5（bd 0w42）：find-symbol 曾非空成功（workspace/symbol 层已证）。
+    /// semantic_ok（hover/type analysis）不蕴含它——find-symbol 空结果只有在本位
+    /// 为真时才可当权威空（`wait-ready --stage semantic` 不覆盖 workspace/symbol）。
+    symbol_ok: bool,
 }
 
 /// 暖机窗口长度：LS 启动后 10s 内符号索引仍在爬升（P2-4 root 信号 2s TTL 覆盖
@@ -980,14 +1012,14 @@ pub use lsp_types::Location;
 /// 与 `lsp_types::CompletionItem` 的差异：
 /// - 丢弃 `sortText` / `filterText` / `commitCharacters` / `command` / `data` /
 ///   `tags` / `label_details` / `text_edit`（LSP 内部排序/编辑协议细节，agent 用不到）。
-/// - `kind` 由 LSP 枚举映射成人类词（"function" / "variable" / "method" 等）。
+/// - `kind` 由 LSP 枚举映射为统一 LSP PascalCase 词表（"Function" / "Variable" / "Method" 等，bd xr4n）。
 /// - `documentation` 截断到 200 char（设计 §3）。
 /// - `insert` = `insertText`（缺则用 `label`，agent 直接用）。
 #[derive(Debug, Clone, Serialize)]
 pub struct CompletionItemLite {
     pub label: String,
-    /// "function" / "method" / "variable" / "keyword" / ... 全小写英文。
-    /// Unknown kind → "other"。
+    /// LSP 3.17 PascalCase 词表（"Function" / "Method" / "EnumMember" / ...）。
+    /// Unknown kind → "Other(0)"。
     pub kind: String,
     /// 签名行（如 `int printf(const char *fmt, ...)`）；可空。
     pub detail: Option<String>,
@@ -1176,6 +1208,9 @@ impl Supervisor {
             diag_generation: std::sync::Arc::new(AtomicU64::new(0)),
             pull_diag_supported: std::sync::Arc::new(Mutex::new(HashMap::new())),
             version_seen: std::sync::Arc::new(Mutex::new(HashMap::new())),
+            diag_push_seq: std::sync::Arc::new(AtomicU64::new(0)),
+            diag_last_push: std::sync::Arc::new(Mutex::new(HashMap::new())),
+            diag_no_push_proven: Mutex::new(HashSet::new()),
             diag_pending_streak: Mutex::new(HashMap::new()),
             recent_writes: Mutex::new(HashMap::new()),
             stale_warned: Mutex::new(std::collections::HashSet::new()),
@@ -1344,6 +1379,14 @@ impl Supervisor {
             .lock()
             .unwrap()
             .retain(|(root, _), _| key_root_identity(root) != evicted_root);
+        self.diag_last_push
+            .lock()
+            .unwrap()
+            .retain(|(root, _), _| key_root_identity(root) != evicted_root);
+        self.diag_no_push_proven
+            .lock()
+            .unwrap()
+            .retain(|(root, _)| key_root_identity(root) != evicted_root);
         match session {
             Some(s) => {
                 s.shutdown().await;
@@ -1717,9 +1760,18 @@ impl Supervisor {
         let cache = std::sync::Arc::clone(&self.diag_cache);
         let generation = std::sync::Arc::clone(&self.diag_generation);
         let version_seen = std::sync::Arc::clone(&self.version_seen);
+        let push_seq = std::sync::Arc::clone(&self.diag_push_seq);
+        let last_push = std::sync::Arc::clone(&self.diag_last_push);
         session.client().on_notification(
             "textDocument/publishDiagnostics",
-            make_diag_handler(cache_root, cache, generation, version_seen),
+            make_diag_handler(
+                cache_root,
+                cache,
+                generation,
+                version_seen,
+                push_seq,
+                last_push,
+            ),
         );
         // bd serena-rust-xzb：workspace 加载错误的可见通道除 window 消息外，RA 的
         // FetchWorkspaceError 只出现在 LS stderr（stderr 泵在 lsp-core，禁区不可改）
@@ -1777,9 +1829,18 @@ impl Supervisor {
             let cache = std::sync::Arc::clone(&self.diag_cache);
             let generation = std::sync::Arc::clone(&self.diag_generation);
             let version_seen = std::sync::Arc::clone(&self.version_seen);
+            let push_seq = std::sync::Arc::clone(&self.diag_push_seq);
+            let last_push = std::sync::Arc::clone(&self.diag_last_push);
             companion.client().on_notification(
                 "textDocument/publishDiagnostics",
-                make_diag_handler(cache_root, cache, generation, version_seen),
+                make_diag_handler(
+                    cache_root,
+                    cache,
+                    generation,
+                    version_seen,
+                    push_seq,
+                    last_push,
+                ),
             );
         }
 
@@ -1882,6 +1943,7 @@ impl Supervisor {
     ///
     /// ponytail: 不为失败建新错误路径 —— 任何 err 都降级 pending 快照 +
     /// `tracing::warn!`（禁静默），写结果永不被诊断消费失败反转。
+    #[cfg(test)]
     async fn post_diag_for_write_consumed(
         &self,
         root: &Path,
@@ -1889,22 +1951,50 @@ impl Supervisor {
         lang: Option<&str>,
         baseline: Option<&serde_json::Value>,
     ) -> (serde_json::Value, Option<u64>, Option<u64>) {
+        let rep = self
+            .post_write_diag_outcome(root, file, lang, baseline, DiagWaitBudget::Full)
+            .await;
+        (rep.snapshot, rep.errors_total, rep.errors_new)
+    }
+
+    /// 写后诊断消费（bd 178e 自适应预算版）：返回快照 + 计数 + 等待耗时/原因。
+    async fn post_write_diag_outcome(
+        &self,
+        root: &Path,
+        file: &str,
+        lang: Option<&str>,
+        baseline: Option<&serde_json::Value>,
+        budget: DiagWaitBudget,
+    ) -> PostDiagOutcome {
+        let t0 = std::time::Instant::now();
+        let pending = |reason: &'static str| PostDiagOutcome {
+            snapshot: serde_json::json!({ "items": [], "pending": true }),
+            errors_total: None,
+            errors_new: None,
+            wait_ms: t0.elapsed().as_millis() as u64,
+            reason,
+        };
         if undo::is_dry_run() || !undo::any_write_applied() {
             // 干跑 / no-change（bd serena-rust-z1ue）：没写盘，无写后诊断可消费
             // （现查到的是旧内容分析），信封 / 收尾层剥字段；缓存失效与
             // recent-write 标记一并跳过 —— 盘面未变，写衍生缓存仍然新鲜。
-            return (
-                serde_json::json!({ "items": [], "pending": true }),
-                None,
-                None,
-            );
+            let reason = if undo::is_dry_run() {
+                "dry_run"
+            } else {
+                "no_change"
+            };
+            return pending(reason);
         }
         // 写盘已发生（bd serena-rust-0em）：先失效写衍生缓存（root 信号 TTL + 该 root
         // 符号缓存），后续 find-symbol 强制重新 walk → 新 mtime → miss → 重查 LS。
         invalidate_write_derived_caches(root);
         self.invalidate_symbol_cache_for_root(root);
         self.mark_recent_write(root, file);
-        let after = match self.tool_diagnostics(root, file, lang, None).await {
+        let cfg = DiagWaitConfig::for_write(budget, false);
+        let (after, reason) = match self
+            .tool_diagnostics_with(root, file, lang, None, cfg)
+            .await
+        {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!(
@@ -1912,41 +2002,49 @@ impl Supervisor {
                     error = %e,
                     "post-write diag consumption failed; write kept, counts omitted (re-check via `diagnostics --wait-gen`)"
                 );
-                return (
-                    serde_json::json!({ "items": [], "pending": true }),
-                    None,
-                    None,
-                );
+                return pending(budget.short_reason().unwrap_or("push_window_timeout"));
             }
         };
-        // 冷会话防早推空（与写前基线同款）：刚写的文件若语义层未自证，「确认干净」
-        // 可能是早推空——settle 后重读，防假 0 骗过 AI。
-        let after = self
-            .settle_cold_clean_snapshot(root, file, lang, Some(after))
-            .await
-            .unwrap_or_else(|| serde_json::json!({ "items": [], "pending": true }));
+        // 冷会话防早推空（与写前基线同款）：短窗路径不睡 3s settle（bd 178e）。
+        let after = if budget.is_short() {
+            after
+        } else {
+            self.settle_cold_clean_snapshot(root, file, lang, Some(after))
+                .await
+                .unwrap_or_else(|| serde_json::json!({ "items": [], "pending": true }))
+        };
         let (total, new) = write_diag_counts(&after, baseline);
-        (after, total, new)
+        if !confirmed_diag_snapshot(&after) {
+            self.mark_diag_no_push_proven(root, file, lang);
+        }
+        PostDiagOutcome {
+            snapshot: after,
+            errors_total: total,
+            errors_new: new,
+            wait_ms: t0.elapsed().as_millis() as u64,
+            reason,
+        }
     }
 
-    /// 写前诊断基线快照（S1 来源归因 + S3 拒写闸共用）：`tool_diagnostics(None)`
-    /// 的 push 等待（version 精确比对；温会话缓存命中即时返回，冷会话在预算内
-    /// 等 didOpen 后的首个 push——破损文件的语法错误 push 在 parse 后即达，不必
-    /// 等全量索引）。失败/超时 → None：闸跳过、归因禁用——拿不到的证据禁用
-    /// 来做决策（契约红线：pending 快照不得据此拒写）。
-    async fn write_diag_baseline(
+    /// 写前诊断基线快照（S1 来源归因 + S3 拒写闸共用，bd 178e 自适应预算版）。
+    /// 失败/超时 → None：闸跳过、归因禁用——拿不到的证据禁用做决策（契约红线）。
+    async fn write_diag_baseline_bounded(
         &self,
         root: &Path,
         file: &str,
         lang: Option<&str>,
-    ) -> Option<serde_json::Value> {
+        budget: DiagWaitBudget,
+    ) -> (Option<serde_json::Value>, u64, &'static str) {
+        let t0 = std::time::Instant::now();
+        let cfg = DiagWaitConfig::for_write(budget, true);
+        let mut timed_out = false;
         let snap = match tokio::time::timeout(
             BASELINE_SNAPSHOT_TIMEOUT,
-            self.tool_diagnostics(root, file, lang, None),
+            self.tool_diagnostics_with(root, file, lang, None, cfg),
         )
         .await
         {
-            Ok(Ok(v)) => Some(v),
+            Ok(Ok((v, _))) => Some(v),
             Ok(Err(e)) => {
                 tracing::debug!(
                     file,
@@ -1956,6 +2054,7 @@ impl Supervisor {
                 None
             }
             Err(_) => {
+                timed_out = true;
                 tracing::debug!(
                     file,
                     "pre-write diag baseline timed out; gate skipped, attribution disabled"
@@ -1972,8 +2071,195 @@ impl Supervisor {
             self.confirmed_cache_snapshot(root, file, lang).await
         };
         // 冷会话防早推空：干净基线在语义层未自证时可能是早推空（真分析未落地）。
-        self.settle_cold_clean_snapshot(root, file, lang, baseline)
-            .await
+        let baseline = if budget.is_short() {
+            baseline
+        } else {
+            self.settle_cold_clean_snapshot(root, file, lang, baseline)
+                .await
+        };
+        let reason = if baseline.as_ref().is_some_and(confirmed_diag_snapshot) {
+            "confirmed"
+        } else if timed_out {
+            "baseline_timeout"
+        } else {
+            "push_window_timeout"
+        };
+        (baseline, t0.elapsed().as_millis() as u64, reason)
+    }
+
+    /// 写路径 scope 分类（含 diag_cache 里已有的 orphan 证据）。
+    fn write_scope_of(&self, root: &Path, file: &str) -> WriteScope {
+        classify_write_scope(root, file, self.cached_orphan_evidence(root, file))
+    }
+
+    /// diag_cache 现有条目里的 orphan 证据（rust-analyzer `unlinked-file` 等）。
+    fn cached_orphan_evidence(&self, root: &Path, file: &str) -> bool {
+        let Ok(uri) = path_to_uri(&root.join(file)) else {
+            return false;
+        };
+        let uri_k = diag_uri_key(uri.as_str());
+        let root_id = key_root_identity(root);
+        let cache = self.diag_cache.lock().unwrap();
+        cache.iter().any(|((r, u), (items, _))| {
+            *u == uri_k
+                && key_root_identity(r) == root_id
+                && items.iter().any(|d| {
+                    let text = d.to_string().to_ascii_lowercase();
+                    text.contains("unlinked-file")
+                        || text.contains("not included in any crates")
+                        || text.contains("not included anywhere in the module tree")
+                })
+        })
+    }
+
+    /// 写路径诊断预算决策（bd 178e）：范围外 / 会话已证无推送 → 短窗。
+    async fn write_diag_budget_for(
+        &self,
+        root: &Path,
+        file: &str,
+        lang: Option<&str>,
+        scope: WriteScope,
+    ) -> DiagWaitBudget {
+        let lang_r = match resolve_lang_for_file(file, lang) {
+            Ok(l) => l,
+            Err(_) => return write_diag_budget_decision(scope, false, false),
+        };
+        let key = Self::key(root, lang_r.as_str());
+        let pull = self
+            .pull_diag_supported
+            .lock()
+            .unwrap()
+            .get(&key)
+            .copied()
+            .unwrap_or(false);
+        let uri_k = path_to_uri(&root.join(file))
+            .ok()
+            .map(|u| diag_uri_key(u.as_str()));
+        let proven_now = match &uri_k {
+            Some(u) => {
+                let k = (key.root.clone(), u.clone());
+                let proven = self.diag_no_push_proven.lock().unwrap().contains(&k);
+                if !proven {
+                    false
+                } else {
+                    // 证据可回收：证明后若又有推送/缓存条目，撤销证明回到常规预算。
+                    let has_evidence = self.diag_cache.lock().unwrap().contains_key(&k)
+                        || self.diag_last_push.lock().unwrap().contains_key(&k);
+                    if has_evidence {
+                        self.diag_no_push_proven.lock().unwrap().remove(&k);
+                        false
+                    } else {
+                        true
+                    }
+                }
+            }
+            None => false,
+        };
+        write_diag_budget_decision(scope, pull, proven_now)
+    }
+
+    /// 写后全窗未确认且该 uri 从未出现推送 → 登记「会话已证无推送」（bd 178e）。
+    fn mark_diag_no_push_proven(&self, root: &Path, file: &str, lang: Option<&str>) {
+        let Ok(lang_r) = resolve_lang_for_file(file, lang) else {
+            return;
+        };
+        let Ok(uri) = path_to_uri(&root.join(file)) else {
+            return;
+        };
+        let key = Self::key(root, lang_r.as_str());
+        let uri_k = diag_uri_key(uri.as_str());
+        let has_entry = self
+            .diag_cache
+            .lock()
+            .unwrap()
+            .contains_key(&(key.root.clone(), uri_k.clone()));
+        if !has_entry {
+            let mut proven = self.diag_no_push_proven.lock().unwrap();
+            if proven.len() >= DIAG_CACHE_MAX_ENTRIES {
+                proven.clear();
+            }
+            proven.insert((key.root, uri_k));
+        }
+    }
+
+    /// 写门编排入口（bd 178e③/udcn/6fre）：scope → 预算 → 写前基线/闸。
+    async fn begin_write_diag(
+        &self,
+        root: &Path,
+        file: &str,
+        lang: Option<&str>,
+        gated: bool,
+    ) -> ToolResult<WriteDiagSession> {
+        let scope = self.write_scope_of(root, file);
+        let budget = self.write_diag_budget_for(root, file, lang, scope).await;
+        if scope.is_out_of_scope() {
+            // 基线只在有诊断可能时采集（bd 178e③）：编译范围外跳过基线等待，
+            // 闸未生效（无证据）由响应 diag_gate 字段披露。
+            return Ok(WriteDiagSession {
+                scope,
+                budget,
+                baseline: None,
+                baseline_wait_ms: 0,
+                baseline_reason: None,
+            });
+        }
+        let (baseline, wait_ms, reason) = self
+            .write_diag_baseline_bounded(root, file, lang, budget)
+            .await;
+        if gated
+            && let Some(b) = &baseline
+            && let Some(err) = pre_write_syntax_gate_reject(b, file)
+        {
+            return Err(err);
+        }
+        Ok(WriteDiagSession {
+            scope,
+            budget,
+            baseline,
+            baseline_wait_ms: wait_ms,
+            baseline_reason: Some(reason),
+        })
+    }
+
+    /// 写后收尾：消费诊断 + 汇总等待披露 + attach 字段（bd 178e/udcn/6fre）。
+    async fn finish_write_diag(
+        &self,
+        root: &Path,
+        file: &str,
+        lang: Option<&str>,
+        ws: &WriteDiagSession,
+    ) -> WriteDiagReport {
+        let post = self
+            .post_write_diag_outcome(root, file, lang, ws.baseline.as_ref(), ws.budget)
+            .await;
+        let wait_ms = ws.baseline_wait_ms + post.wait_ms;
+        let reason = if ws.budget.is_short() {
+            if matches!(post.reason, "confirmed" | "dry_run" | "no_change") {
+                post.reason
+            } else {
+                ws.budget.short_reason().unwrap_or("out_of_scope")
+            }
+        } else if ws.baseline_reason == Some("baseline_timeout")
+            && !matches!(post.reason, "dry_run" | "no_change")
+        {
+            "baseline_timeout"
+        } else {
+            post.reason
+        };
+        let diag_gate = if confirmed_diag_snapshot(&post.snapshot) {
+            DIAG_GATE_VERIFIED
+        } else {
+            DIAG_GATE_SKIPPED
+        };
+        WriteDiagReport {
+            snapshot: post.snapshot,
+            errors_total: post.errors_total,
+            errors_new: post.errors_new,
+            wait_ms,
+            wait_reason: reason,
+            diag_gate,
+            scope: ws.scope,
+        }
     }
 
     /// 冷会话「确认干净」快照的防早推空 settle：语义层未自证（本 root 从未拿到过
@@ -2050,26 +2336,6 @@ impl Supervisor {
         }))
     }
 
-    /// S3 拒写闸 + S1 基线，一次快照（符号结构写共用）：写前基线**确认**含
-    /// error 级诊断 → 拒写（破损文件的 documentSymbol range 不可信，replace-body
-    /// 会把破损点之后的符号一并吞掉）；否则返回基线供写后对比。行级三件套不设
-    /// 此闸（位置寻址 = 破损文件的修复路径）；rename-symbol 不设（edit 范围由
-    /// LS 权威计算，无客户端 range 算术）。
-    async fn pre_write_diag_gate(
-        &self,
-        root: &Path,
-        file: &str,
-        lang: Option<&str>,
-    ) -> ToolResult<Option<serde_json::Value>> {
-        let baseline = self.write_diag_baseline(root, file, lang).await;
-        if let Some(b) = &baseline
-            && let Some(err) = pre_write_syntax_gate_reject(b, file)
-        {
-            return Err(err);
-        }
-        Ok(baseline)
-    }
-
     /// `textDocument/diagnostic` 诊断（PLAN Phase 2.5）。
     ///
     /// 主路径选择：
@@ -2102,6 +2368,24 @@ impl Supervisor {
         lang_override: Option<&str>,
         wait_gen: Option<u64>,
     ) -> ToolResult<serde_json::Value> {
+        let cfg = DiagWaitConfig::normal(wait_gen);
+        Ok(self
+            .tool_diagnostics_with(root, file, lang_override, wait_gen, cfg)
+            .await?
+            .0)
+    }
+
+    /// [`tool_diagnostics`] 的参数化内核（bd 178e）：写路径用自适应 budget
+    /// （短窗/接受缓存），普通 diagnostics 调用保持既有配置。第二个返回值是
+    /// 本次等待的披露原因（confirmed / pull_fallback / push_window_timeout）。
+    async fn tool_diagnostics_with(
+        &self,
+        root: &Path,
+        file: &str,
+        lang_override: Option<&str>,
+        wait_gen: Option<u64>,
+        cfg: DiagWaitConfig,
+    ) -> ToolResult<(serde_json::Value, &'static str)> {
         let lang = resolve_lang_for_file(file, lang_override)?;
         let path = root.join(file);
         let uri = path_to_uri(&path)
@@ -2148,7 +2432,8 @@ impl Supervisor {
                 // 30s TOOL_TIMEOUT——冷启动窗口 LS 未就绪时 30s 拉满会顶穿 CLI
                 // 超时窗（csharp 30s×3=90s 三连 TIMEOUT，降级 JSON 到不了调用方）。
                 let pull_timeout = self.warmup_budget();
-                for _ in 0..40 {
+                let rounds = if cfg.allow_pull { 40 } else { 0 };
+                for _ in 0..rounds {
                     let pulled = session
                         .client()
                         .request::<serde_json::Value>(
@@ -2165,14 +2450,22 @@ impl Supervisor {
                             .any(|d| d.get("severity").and_then(|s| s.as_i64()) == Some(1));
                         if has_error {
                             self.reset_pending_streak(&key.root, &uri);
-                            return Ok(json!({ "items": compact_diags(&items), "pending": false }));
+                            return Ok((
+                                json!({ "items": compact_diags(&items), "pending": false }),
+                                "confirmed",
+                            ));
                         }
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             }
-            // bd dmsm：空 pending 出口统一记账，禁无限 pending。
-            return Ok(self.register_empty_pending_exit(&key.root, &uri));
+            // bd dmsm：空 pending 出口统一记账，禁无限 pending；短窗不记账。
+            let snap = if cfg.track_pending_streak {
+                self.register_empty_pending_exit(&key.root, &uri)
+            } else {
+                json!({ "items": [], "pending": true })
+            };
+            return Ok((snap, "push_window_timeout"));
         }
 
         // push 等待：**version 精确比对** —— RA didChange 后会先重推旧快照再推新
@@ -2189,9 +2482,9 @@ impl Supervisor {
         let before_gen = self.diag_generation.load(Ordering::Relaxed);
         let target = wait_gen.unwrap_or(before_gen + 1);
         let doc_cur = session.content_version_of(&path);
+        let before_push = self.diag_last_push_seq(&key.root, &uri);
         let mut confirmed_items: Option<Vec<serde_json::Value>> = None;
-        let wait_ticks = if wait_gen == Some(0) { 0 } else { 50 };
-        for _ in 0..wait_ticks {
+        for _ in 0..cfg.ticks {
             let hit = self
                 .diag_cache
                 .lock()
@@ -2199,19 +2492,19 @@ impl Supervisor {
                 .get(&(key.root.clone(), diag_uri_key(&uri)))
                 .cloned();
             if let Some((items, ver)) = hit {
-                let ok = match (ver, doc_cur) {
-                    (Some(v), Some(c)) => v >= c,
-                    (Some(_), None) => true,
-                    // 缺 version 的推送只在「该 uri 从未见 version」的 LS（clangd 等）
-                    // 上信任 generation 达标 —— 有 version 纪律的 LS（RA）其 watcher
-                    // 通道可能推缺 version 的旧内容分析，凭 generation 确认会把旧错误
-                    // 当新鲜（bd serena-rust-76d）。
-                    (None, _) => {
-                        !self.version_seen_uri(&key.root, &uri)
-                            && self.diag_generation.load(Ordering::Relaxed) >= target
-                    }
-                };
-                if ok {
+                let version_seen = self.version_seen_uri(&key.root, &uri);
+                let generation_reached =
+                    !version_seen && self.diag_generation.load(Ordering::Relaxed) >= target;
+                let fresh_push =
+                    !version_seen && self.diag_last_push_seq(&key.root, &uri) > before_push;
+                if diag_entry_confirms(
+                    ver,
+                    doc_cur,
+                    version_seen,
+                    generation_reached,
+                    fresh_push,
+                    cfg.accept_cached,
+                ) {
                     confirmed_items = Some(items);
                     break;
                 }
@@ -2222,7 +2515,10 @@ impl Supervisor {
             tracing::debug!(uri = %uri, "tool_diagnostics confirmed: {} items", items.len());
             // bd dmsm：确认结果清零连续空 pending 记账。
             self.reset_pending_streak(&key.root, &uri);
-            return Ok(json!({ "items": compact_diags(&items), "pending": false }));
+            return Ok((
+                json!({ "items": compact_diags(&items), "pending": false }),
+                "confirmed",
+            ));
         }
 
         // 窗口尽未达标：LS 没推送当前版本的新鲜诊断（可能分析中、可能 LS 慢）。
@@ -2246,8 +2542,10 @@ impl Supervisor {
         if stale_entry {
             items = Vec::new();
         }
+        let mut pulled = false;
         if items.is_empty()
             && supports_pull
+            && cfg.allow_pull
             // blindtest v5 P2-F：同 hybrid 路径——warmup 预算而非 30s；超时经
             // `let Ok` 落空 → register_empty_pending_exit 的 dmsm 式降级。
             && let Ok(value) = session
@@ -2261,18 +2559,27 @@ impl Supervisor {
             && let Some(pull) = Self::extract_pull_items(&value)
         {
             items = pull;
+            pulled = true;
         }
         if items.is_empty() {
             // bd dmsm：空 pending 出口统一记账——同文件连续 ≥3 轮且 ≥10s 仍空
-            // pending → 降级 pending:false + warning，禁无限 pending。
-            return Ok(self.register_empty_pending_exit(&key.root, &uri));
+            // pending → 降级 pending:false + warning，禁无限 pending；短窗不记账。
+            let snap = if cfg.track_pending_streak {
+                self.register_empty_pending_exit(&key.root, &uri)
+            } else {
+                json!({ "items": [], "pending": true })
+            };
+            return Ok((snap, "push_window_timeout"));
         }
         // items 非空（可能是陈旧快照）不是「LS 无诊断」信号：清零记账，行为不变。
         self.reset_pending_streak(&key.root, &uri);
         // blindtest v5 P3-I：found>0 不再自称 in-progress（json 实锤 found 与
         // pending:true 并存误导调用方）。陈旧快照风险由 v5 P2-F 预算收紧间接
         // 缩小；push 等待窗已按 version 精确比对。
-        Ok(json!({ "items": compact_diags(&items), "pending": false }))
+        Ok((
+            json!({ "items": compact_diags(&items), "pending": false }),
+            if pulled { "pull_fallback" } else { "confirmed" },
+        ))
     }
 
     /// bd dmsm：`tool_diagnostics` 的空 pending 出口统一记账。连续空 pending 轮数
@@ -2505,6 +2812,13 @@ fn write_diag_counts(
     (Some(total), new)
 }
 
+/// 写响应只挂 scope（rename-symbol / create-text-file 不参与诊断等待管线）。
+fn attach_scope_field(value: &mut serde_json::Value, scope: WriteScope) {
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("scope".into(), serde_json::json!(scope.as_str()));
+    }
+}
+
 /// S1 additive 计数字段挂载：确认成功才挂（缺席 = 未确认，既有 pending 双态
 /// 语义不动）。既有字段一律不碰。
 fn attach_diag_counts(value: &mut serde_json::Value, total: Option<u64>, new: Option<u64>) {
@@ -2540,9 +2854,575 @@ fn pre_write_syntax_gate_reject(baseline: &serde_json::Value, file: &str) -> Opt
             errs.len(),
             shown.join(" | ")
         ),
-        reason: "file_already_broken",
+        reason: WRITE_GATE_REJECT_REASON,
         candidates: None,
     })
+}
+
+/// 写门谓词单一事实源（bd serena-rust-udcn）：SKILL.md / contract / tools-schema
+/// 的写门描述必须与本常量同源（被单测对账）。实现语义 = 写前基线确认破损拒写；
+/// 写后新增错误只作为 diagnostics_errors_new 计数披露，从不拒写。
+pub const WRITE_GATE_PREDICATE: &str = "stage=pre_write_baseline; \
+reject_if=baseline_confirmed_with_error_diagnostics; reject_reason=file_already_broken; \
+allow_if=pending_or_degraded_or_no_evidence_or_out_of_scope; \
+post_write_new_errors=count_only_never_reject (diagnostics_errors_new)";
+
+/// 写门拒写 reason（wire 字段，与 [`WRITE_GATE_PREDICATE`] 同源）。
+pub const WRITE_GATE_REJECT_REASON: &str = "file_already_broken";
+
+/// 写响应 `diag_gate` 取值：写后诊断确认快照已取得（诊断门生效）。
+pub const DIAG_GATE_VERIFIED: &str = "verified";
+/// 写响应 `diag_gate` 取值：闸未生效（无证据：pending/超时/短窗/范围外）。
+pub const DIAG_GATE_SKIPPED: &str = "skipped_no_evidence";
+
+/// 写响应 `diag_wait_reason` 取值全集（bd 178e 枚举；单测对账）。
+pub const DIAG_WAIT_REASONS: &[&str] = &[
+    "confirmed",
+    "pull_fallback",
+    "baseline_timeout",
+    "push_window_timeout",
+    "out_of_scope",
+    "no_diagnostic_provider",
+    "no_push_evidence",
+    "dry_run",
+    "no_change",
+];
+
+/// 写路径 scope 分类（bd 6fre / PM 拍板 (b)）：写响应顶层 `scope` 字段的可机读
+/// 枚举。范围外写照写但显式披露 + 诊断门标记未生效。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteScope {
+    InCompileScope,
+    OutOfScopeGitignored,
+    OutOfScopeOrphan,
+    OutOfScopeArtifact,
+    Unknown,
+}
+
+impl WriteScope {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::InCompileScope => "in_compile_scope",
+            Self::OutOfScopeGitignored => "out_of_scope:gitignored",
+            Self::OutOfScopeOrphan => "out_of_scope:orphan",
+            Self::OutOfScopeArtifact => "out_of_scope:artifact",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub(crate) const fn is_out_of_scope(self) -> bool {
+        matches!(
+            self,
+            Self::OutOfScopeGitignored | Self::OutOfScopeOrphan | Self::OutOfScopeArtifact
+        )
+    }
+}
+
+/// 写路径诊断等待预算（bd 178e）：Full = 既有 5s push 窗 + pull 兜底；
+/// Short(reason) = 5×100ms 短窗、禁 pull、不睡冷会话 settle、不记 dmsm 轮次。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiagWaitBudget {
+    Full,
+    Short(&'static str),
+}
+
+impl DiagWaitBudget {
+    const fn is_short(self) -> bool {
+        matches!(self, Self::Short(_))
+    }
+
+    const fn short_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Short(r) => Some(r),
+            Self::Full => None,
+        }
+    }
+}
+
+/// 写路径诊断等待预算决策（纯函数，单测锁定）：范围外 / 会话已证无推送 → 短窗；
+/// 其余（含 pull 支持、首次接触的 push-only LS）保持常规确认语义。
+fn write_diag_budget_decision(
+    scope: WriteScope,
+    pull_supported: bool,
+    no_push_proven: bool,
+) -> DiagWaitBudget {
+    if scope.is_out_of_scope() {
+        return DiagWaitBudget::Short("out_of_scope");
+    }
+    // 无 diagnosticProvider（push-only LS，如 typescript-language-server）没有
+    // 确定性 pull 通道：干净改动的 didChange 可能永不触发推送，等满 5s 纯烧预算
+    // （bd 178e）。短窗内若真有推送（如错误诊断）仍照常确认；拿不到即 pending
+    // + diag_gate: skipped_no_evidence（scope 仍标 in_compile_scope）。
+    if !pull_supported {
+        return DiagWaitBudget::Short(if no_push_proven {
+            "no_push_evidence"
+        } else {
+            "no_diagnostic_provider"
+        });
+    }
+    DiagWaitBudget::Full
+}
+
+/// `tool_diagnostics_with` 的等待配置（普通调用 vs 写路径基线/写后）。
+#[derive(Clone, Copy)]
+struct DiagWaitConfig {
+    ticks: usize,
+    allow_pull: bool,
+    accept_cached: bool,
+    track_pending_streak: bool,
+}
+
+impl DiagWaitConfig {
+    fn normal(wait_gen: Option<u64>) -> Self {
+        Self {
+            ticks: if wait_gen == Some(0) {
+                0
+            } else {
+                WRITE_DIAG_FULL_TICKS
+            },
+            allow_pull: true,
+            accept_cached: false,
+            track_pending_streak: true,
+        }
+    }
+
+    fn for_write(budget: DiagWaitBudget, baseline: bool) -> Self {
+        match budget {
+            DiagWaitBudget::Full => Self {
+                ticks: WRITE_DIAG_FULL_TICKS,
+                allow_pull: true,
+                accept_cached: baseline,
+                track_pending_streak: true,
+            },
+            DiagWaitBudget::Short(_) => Self {
+                ticks: WRITE_DIAG_SHORT_TICKS,
+                allow_pull: false,
+                accept_cached: baseline,
+                track_pending_streak: false,
+            },
+        }
+    }
+}
+
+/// 诊断缓存条目确认判定（tool_diagnostics 等待循环单收敛点，bd 178e）。
+fn diag_entry_confirms(
+    ver: Option<i64>,
+    doc_cur: Option<i64>,
+    version_seen: bool,
+    generation_reached: bool,
+    fresh_push: bool,
+    accept_cached: bool,
+) -> bool {
+    match (ver, doc_cur) {
+        (Some(v), Some(c)) => v >= c,
+        (Some(_), None) => true,
+        // 缺 version 的推送只在「该 uri 从未见 version」的 LS（clangd/tsserver 等）
+        // 上信任：已有缓存（基线）/ 新鲜任意推送（含空，写后）/ generation 达标。
+        // 有 version 纪律的 LS（RA）watcher 通道可能推缺 version 的旧内容分析，
+        // 凭任何信号确认都会把旧错误当新鲜（bd serena-rust-76d）。
+        (None, _) => !version_seen && (accept_cached || generation_reached || fresh_push),
+    }
+}
+
+/// 写后诊断消费结果（内部传递）。
+struct PostDiagOutcome {
+    snapshot: serde_json::Value,
+    errors_total: Option<u64>,
+    errors_new: Option<u64>,
+    wait_ms: u64,
+    reason: &'static str,
+}
+
+/// 一次写路径的诊断编排上下文（`begin_write_diag` 产出）。
+struct WriteDiagSession {
+    scope: WriteScope,
+    budget: DiagWaitBudget,
+    baseline: Option<serde_json::Value>,
+    baseline_wait_ms: u64,
+    baseline_reason: Option<&'static str>,
+}
+
+/// 写响应诊断披露（`finish_write_diag` 产出；attach 到顶层 additive 字段）。
+struct WriteDiagReport {
+    snapshot: serde_json::Value,
+    errors_total: Option<u64>,
+    errors_new: Option<u64>,
+    wait_ms: u64,
+    wait_reason: &'static str,
+    diag_gate: &'static str,
+    scope: WriteScope,
+}
+
+impl WriteDiagReport {
+    fn attach(&self, value: &mut serde_json::Value) {
+        attach_diag_counts(value, self.errors_total, self.errors_new);
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("scope".into(), serde_json::json!(self.scope.as_str()));
+            obj.insert("diag_gate".into(), serde_json::json!(self.diag_gate));
+            obj.insert("diag_wait_ms".into(), serde_json::json!(self.wait_ms));
+            obj.insert(
+                "diag_wait_reason".into(),
+                serde_json::json!(self.wait_reason),
+            );
+        }
+    }
+}
+
+/// 写路径 scope 分类（bd 6fre）：artifact > gitignored > orphan > in_compile_scope；
+/// 路径无法归一到 root 下 → unknown。`orphan_evidence` = LS 已报告的 orphan 证据
+/// （如 rust-analyzer `unlinked-file`）。
+pub(crate) fn classify_write_scope(root: &Path, file: &str, orphan_evidence: bool) -> WriteScope {
+    let file_norm = file.replace('\\', "/");
+    let Some(rel) = normalize_rel_for_scope(root, &file_norm) else {
+        return WriteScope::Unknown;
+    };
+    if rel.as_os_str().is_empty() {
+        return WriteScope::Unknown;
+    }
+    if path_is_artifact(&rel) {
+        return WriteScope::OutOfScopeArtifact;
+    }
+    if path_is_gitignored(root, &rel) {
+        return WriteScope::OutOfScopeGitignored;
+    }
+    if orphan_evidence || file_is_orphan(root, &rel) {
+        return WriteScope::OutOfScopeOrphan;
+    }
+    WriteScope::InCompileScope
+}
+
+fn normalize_rel_for_scope(root: &Path, file: &str) -> Option<PathBuf> {
+    let p = Path::new(file);
+    let rel = if p.is_absolute() {
+        p.strip_prefix(root)
+            .ok()
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                let canonical_root = dunce::canonicalize(root).ok()?;
+                p.strip_prefix(&canonical_root).ok().map(Path::to_path_buf)
+            })?
+    } else {
+        p.to_path_buf()
+    };
+    let mut out = PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(c) => out.push(c),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn path_is_artifact(rel: &Path) -> bool {
+    rel.parent().is_some_and(|parent| {
+        parent.components().any(|c| {
+            c.as_os_str()
+                .to_str()
+                .is_some_and(crate::fs_tools::should_ignore)
+        })
+    })
+}
+
+fn path_is_gitignored(root: &Path, rel: &Path) -> bool {
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(root);
+    let _ = builder.case_insensitive(cfg!(windows));
+    let mut any = false;
+    let root_gi = root.join(".gitignore");
+    if root_gi.is_file() {
+        builder.add(&root_gi);
+        any = true;
+    }
+    let mut dir = rel.parent();
+    while let Some(d) = dir {
+        if !d.as_os_str().is_empty() {
+            let gi = root.join(d).join(".gitignore");
+            if gi.is_file() && add_nested_gitignore(&mut builder, &gi, d) {
+                any = true;
+            }
+        }
+        if d.as_os_str().is_empty() {
+            break;
+        }
+        dir = d.parent();
+    }
+    if !any {
+        return false;
+    }
+    let Ok(gi) = builder.build() else {
+        return false;
+    };
+    matches!(
+        gi.matched_path_or_any_parents(root.join(rel), false),
+        ignore::Match::Ignore(_)
+    )
+}
+
+/// 嵌套 `.gitignore` 的模式需按所在目录前缀化（builder 只按 root 相对匹配）。
+fn add_nested_gitignore(
+    builder: &mut ignore::gitignore::GitignoreBuilder,
+    path: &Path,
+    dir: &Path,
+) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let prefix = dir.to_string_lossy().replace('\\', "/");
+    let mut added = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (neg, body) = match line.strip_prefix('!') {
+            Some(b) => ("!", b),
+            None => ("", line),
+        };
+        let body = body.strip_prefix('/').unwrap_or(body);
+        let prefixed = if body.contains('/') {
+            format!("{neg}{prefix}/{body}")
+        } else {
+            format!("{neg}{prefix}/**/{body}")
+        };
+        let _ = builder.add_line(None, &prefixed);
+        added = true;
+    }
+    added
+}
+
+fn file_is_orphan(root: &Path, rel: &Path) -> bool {
+    match rel
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("rs") => rust_orphan(root, rel).unwrap_or(false),
+        Some("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs") => {
+            ts_orphan(root, rel).unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+/// Rust orphan 判定（保守：只有证明未被任何 `mod <name>` / `#[path]` 引用才判 orphan；
+/// 证据不足返回 None 按范围内处理，避免误短窗伤确认语义）。
+fn rust_orphan(root: &Path, rel: &Path) -> Option<bool> {
+    let mut crate_dir: Option<PathBuf> = None;
+    let mut cur = rel.parent();
+    while let Some(d) = cur {
+        if root.join(d).join("Cargo.toml").is_file() {
+            crate_dir = Some(d.to_path_buf());
+            break;
+        }
+        if d.as_os_str().is_empty() {
+            break;
+        }
+        cur = d.parent();
+    }
+    let crate_dir = crate_dir?;
+    let sub = rel.strip_prefix(&crate_dir).ok()?;
+    let s = sub.to_string_lossy().replace('\\', "/");
+    if matches!(s.as_str(), "src/lib.rs" | "src/main.rs" | "build.rs")
+        || s.starts_with("tests/")
+        || s.starts_with("examples/")
+        || s.starts_with("benches/")
+        || s.starts_with("src/bin/")
+    {
+        return Some(false);
+    }
+    let fname = sub.file_name()?.to_str()?;
+    let module_name = if fname == "mod.rs" {
+        sub.parent()?.file_name()?.to_str()?.to_owned()
+    } else {
+        sub.file_stem()?.to_str()?.to_owned()
+    };
+    if module_name.is_empty() {
+        return None;
+    }
+    let src_dir = root.join(&crate_dir).join("src");
+    let target = root.join(rel);
+    let need_mod = format!("mod {module_name}");
+    let need_rs = format!("\"{module_name}.rs\"");
+    let need_mod_rs = format!("\"{module_name}/mod.rs\"");
+    let mut stack = vec![src_dir];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                let name = ent.file_name();
+                if !crate::fs_tools::should_ignore(&name.to_string_lossy()) {
+                    stack.push(p);
+                }
+            } else if p.extension().and_then(|e| e.to_str()) == Some("rs") && p != target {
+                seen += 1;
+                if seen > 4096 {
+                    return None;
+                }
+                let Ok(text) = std::fs::read_to_string(&p) else {
+                    continue;
+                };
+                if text.contains(&need_mod)
+                    || text.contains(&need_rs)
+                    || text.contains(&need_mod_rs)
+                {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    Some(true)
+}
+
+/// TS/JS orphan 判定：最近 tsconfig/jsconfig 的 include/files/exclude 判定。
+/// 解析失败或 extends → None（不猜）。
+fn ts_orphan(root: &Path, rel: &Path) -> Option<bool> {
+    let mut cur = rel.parent();
+    while let Some(d) = cur {
+        for name in ["tsconfig.json", "jsconfig.json"] {
+            let cfg = root.join(d).join(name);
+            if cfg.is_file() {
+                let raw = std::fs::read_to_string(&cfg).ok()?;
+                let v = parse_jsonc(&raw)?;
+                if v.get("extends").is_some() {
+                    return None;
+                }
+                let file_in_cfg = rel
+                    .strip_prefix(d)
+                    .ok()?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let files = json_string_array(v.get("files"))?;
+                let include = json_string_array(v.get("include"))?;
+                let exclude = json_string_array(v.get("exclude"))?;
+                let explicitly_listed = files
+                    .iter()
+                    .any(|f| f.trim_start_matches("./").replace('\\', "/") == file_in_cfg);
+                let included = if explicitly_listed {
+                    true
+                } else if include.is_empty() {
+                    files.is_empty()
+                } else {
+                    include.iter().any(|p| ts_pattern_matches(p, &file_in_cfg))
+                };
+                let excluded = exclude.iter().any(|p| ts_pattern_matches(p, &file_in_cfg));
+                return Some(!included || excluded);
+            }
+        }
+        if d.as_os_str().is_empty() {
+            break;
+        }
+        cur = d.parent();
+    }
+    None
+}
+
+fn json_string_array(v: Option<&serde_json::Value>) -> Option<Vec<String>> {
+    match v {
+        None | Some(serde_json::Value::Null) => Some(Vec::new()),
+        Some(serde_json::Value::Array(a)) => {
+            a.iter().map(|x| x.as_str().map(str::to_owned)).collect()
+        }
+        Some(_) => None,
+    }
+}
+
+fn parse_jsonc(raw: &str) -> Option<serde_json::Value> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let mut in_str = false;
+    let mut escaped = false;
+    while let Some(c) = chars.next() {
+        if in_str {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_str = true;
+                out.push(c);
+            }
+            '/' => match chars.peek() {
+                Some('/') => {
+                    for n in chars.by_ref() {
+                        if n == '\n' {
+                            out.push('\n');
+                            break;
+                        }
+                    }
+                }
+                Some('*') => {
+                    chars.next();
+                    let mut prev = '\0';
+                    for n in chars.by_ref() {
+                        if prev == '*' && n == '/' {
+                            break;
+                        }
+                        prev = n;
+                    }
+                }
+                _ => out.push(c),
+            },
+            _ => out.push(c),
+        }
+    }
+    let re = regex::Regex::new(r",(\s*[}\]])").ok()?;
+    let cleaned = re.replace_all(&out, "$1");
+    serde_json::from_str(&cleaned).ok()
+}
+
+fn ts_pattern_matches(pattern: &str, rel: &str) -> bool {
+    let normalized = pattern.trim().trim_start_matches("./").replace('\\', "/");
+    if normalized.is_empty() {
+        return false;
+    }
+    let mut pat = normalized.trim_end_matches('/').to_string();
+    let last_seg = pat.rsplit('/').next().unwrap_or("");
+    if !pat.contains('*') && !pat.contains('?') && !last_seg.contains('.') {
+        pat.push_str("/**/*");
+    }
+    ts_glob_to_regex(&pat).is_some_and(|re| re.is_match(rel))
+}
+
+fn ts_glob_to_regex(pattern: &str) -> Option<regex::Regex> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut re = String::from("^");
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                if i + 1 < chars.len() && chars[i + 1] == '*' {
+                    re.push_str(".*");
+                    i += 1;
+                    if i + 1 < chars.len() && chars[i + 1] == '/' {
+                        i += 1;
+                    }
+                } else {
+                    re.push_str("[^/]*");
+                }
+            }
+            '?' => re.push_str("[^/]"),
+            c => re.push_str(&regex::escape(&c.to_string())),
+        }
+        i += 1;
+    }
+    re.push('$');
+    regex::RegexBuilder::new(&re)
+        .case_insensitive(cfg!(windows))
+        .build()
+        .ok()
 }
 
 /// ts/js 家族扩展名判定（↖ mirror: angular_language_server.py@abb0a0f0
@@ -3341,6 +4221,16 @@ impl Supervisor {
             .unwrap_or(false)
     }
 
+    /// 该 uri 最近一次任意 publishDiagnostics（含空推送）的序号（0 = 从未推送）。
+    fn diag_last_push_seq(&self, root: &Path, uri: &str) -> u64 {
+        self.diag_last_push
+            .lock()
+            .unwrap()
+            .get(&(root.to_path_buf(), diag_uri_key(uri)))
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// 该 root 是否记录过 workspace 加载失败（bd serena-rust-xzb）。
     /// session_for 的 window 消息 handler 写入；语义工具响应组装时读。
     fn workspace_error_for(&self, root: &Path) -> Option<String> {
@@ -3494,6 +4384,7 @@ impl Supervisor {
             LsWarmup {
                 started: std::time::Instant::now(),
                 semantic_ok: false,
+                symbol_ok: false,
             },
         );
     }
@@ -3509,6 +4400,30 @@ impl Supervisor {
         {
             w.semantic_ok = true;
         }
+    }
+
+    /// ADR-0016 #5（bd 0w42）：find-symbol 非空成功 → `workspace/symbol` 层就绪
+    /// 证明成立（此后空答复可当权威空）。注意不能用 overview 非空记账：实测
+    /// documentSymbol 成功 ≠ workspace/symbol 可用（TS T1：wait-ready semantic
+    /// 探 overview+hover 全过，首个 find-symbol 仍空）。
+    fn mark_symbol_ready(&self, root: &Path) {
+        if let Some(w) = self
+            .ls_warmup
+            .lock()
+            .unwrap()
+            .get_mut(&key_root_identity(root))
+        {
+            w.symbol_ok = true;
+        }
+    }
+
+    /// 符号索引层是否已证就绪（见 [`Self::mark_symbol_ready`]）。
+    fn symbol_ok(&self, root: &Path) -> bool {
+        self.ls_warmup
+            .lock()
+            .unwrap()
+            .get(&key_root_identity(root))
+            .is_some_and(|w| w.symbol_ok)
     }
 
     /// 暖机窗口判定：LS 已启动 && 10s 内 && 首语义成功未到 → partial 提示。
@@ -3642,13 +4557,18 @@ impl Supervisor {
         ws
     }
 
-    /// bd serena-rust-vzrx.7 + d66s：引用类空结果的降级标记判定（与监督工具链
-    /// 协议统一）。空结果必标：语义未证就绪 → SemanticPending（结果不可信，
-    /// warmup 双字段由 attach_degraded 落 wire）；语义已证就绪 → SemanticOnly
-    /// （结果可信但语义引用图不含孤儿文件，建议 search 文本层复核——d66s 盲测
-    /// 实锤）；非空结果永不标。
-    fn referencing_degraded(&self, root: &Path, empty: bool) -> Option<Degraded> {
-        if !empty {
+    /// bd serena-rust-vzrx.7 + d66s + ADR-0016 w7ma：引用类零引用降级标记判定。
+    /// 入参 = `refs_excluding_self_empty`（去重并剔除定义/查询点自身后为空，
+    /// 见 [`zero_ref_stats`]——定义行命中不算引用）：语义未证就绪 → SemanticPending
+    /// （结果不可信，warmup 双字段由 attach_degraded 落 wire）；语义已证就绪 →
+    /// SemanticOnly（结果可信但语义引用图不含孤儿文件，建议 search 文本层复核）；
+    /// 有定义外引用永不标。
+    fn referencing_degraded(
+        &self,
+        root: &Path,
+        refs_excluding_self_empty: bool,
+    ) -> Option<Degraded> {
+        if !refs_excluding_self_empty {
             return None;
         }
         if self.semantic_ok(root) {
@@ -4287,8 +5207,9 @@ impl Supervisor {
     /// 见 `combined_all_failed_error`）；部分成功 → hits 只含成功 lang，
     /// warnings 逐条描述失败 lang（execute_tool 落到结果顶层 `warning` 键）。
     ///
-    /// 批2-A 第三元素 = 降级标记：`Some(SemanticPending)`（预算内无 lang 答复，
-    /// 空结果不可信）/ `Some(Partial)`（部分 lang 未答，结果不完整）；None = 全量。
+    /// 第三元素 = 降级标记：`Some(SemanticPending)`（本次超时/错误致空，或空且
+    /// 符号索引层未证就绪——ADR-0016 #5 绑本次查询）/ `Some(Partial)`（部分
+    /// lang 未答，结果不完整）；None = 全量可信（空则在 symbol_ok 已证后）。
     ///
     /// 索引可能慢（>10s）：请求 timeout 走 `warmup_budget()`（批2-A 默认 15s，
     /// 可配置），不再是 120s 死等——超时即降级返回，AI 不把首答当挂死。
@@ -4320,6 +5241,9 @@ impl Supervisor {
             cached.truncate(limit);
             // 命中路径不过 session_for；带 warning 的结果本就不写缓存（见下），
             // 命中即全成功快照 → warnings/degraded 恒空。
+            if !cached.is_empty() {
+                self.mark_symbol_ready(root);
+            }
             return Ok((cached, Vec::new(), None)); // cache_hit
         }
 
@@ -4446,6 +5370,11 @@ impl Supervisor {
                 ),
             });
         }
+        // ADR-0016 #5（bd 0w42）：本次 workspace/symbol 真答复非空 = 该层就绪
+        // 正面证明（docsym 兜底合并发生在后，不算；overview 成功也不算）。
+        if !merged.is_empty() {
+            self.mark_symbol_ready(root);
+        }
         // 批1-C：workspace/symbol 出界过滤（先于对齐/缓存，保证缓存是净快照）。
         // 实锤：tsserver inferred project 对无 tsconfig workspace 沿父链解析
         // node_modules/@types，单字母查询 50 条 100% 落 home（盲测 v4.5）。
@@ -4468,14 +5397,13 @@ impl Supervisor {
         // （明确告知「未就绪/不可信」而非「无符号」，禁把 pending 伪装成权威空——
         // 冷启动窗口 LS 也可能以 Rpc 错误快速回绝而非挂到超时，同样不可信）；
         // 有部分结果 = partial。判定提取纯函数供单测。
-        // GH#4：无超时无错误但全 lang 空答复 + 语义从未成功（大仓 RA load 期
-        // workspace/symbol 快速回空而非挂起）同为假阴性窗口——与超时路径同判
-        // session_unwarmed（首个非空语义结果前空不可信，references_degraded 同款）。
-        let mut degraded = classify_find_symbol_degraded(timed_out, errored, !merged.is_empty())
-            .or_else(|| {
-                (merged.is_empty() && self.session_unwarmed(root))
-                    .then_some(Degraded::SemanticPending)
-            });
+        // GH#4 + ADR-0016 #5（bd 0w42）：降级信号绑本次查询不绑会话历史——
+        // 本次超时/错误由 classify 恒判 degraded（不管此前是否已判就绪）；空结果
+        // 按符号索引层就绪证（symbol_ok，wait-ready --stage symbol 探针即此层）
+        // 判：semantic/hover 就绪不覆盖 workspace/symbol，未证即空不可当权威空。
+        let symbol_ok = self.symbol_ok(root);
+        let mut degraded =
+            classify_find_symbol_degraded(timed_out, errored, !merged.is_empty(), symbol_ok);
         if timed_out > 0 {
             warnings.push(semantic_warming_warning());
         } else if errored > 0 {
@@ -4497,6 +5425,11 @@ impl Supervisor {
                     "workspace/symbol unavailable (index warming); results merged from the documentSymbol layer of {files} cached file(s) — partial, rerun after `wait-ready --stage semantic` for full results"
                 ));
             }
+        }
+        // 空结果但符号索引层未证就绪（无超时/错误可解释）→ 附自救 warning
+        // （ADR-0016 #4/#5：空不自解释 = 消费者当权威空）。
+        if merged.is_empty() && timed_out == 0 && errored == 0 && !symbol_ok {
+            warnings.push(symbol_layer_not_ready_message());
         }
         // P0-3：部分 lang 不支持 = 稳态缺失（非 warming），不计 degraded 但必须可见。
         if !unsupported.is_empty() {
@@ -5020,13 +5953,13 @@ impl Supervisor {
         })
     }
 
-    /// O3（bd serena-rust-bxd）：`--symbol` 直查的符号名解析。
+    /// O3（bd serena-rust-bxd）+ ADR-0015：`--symbol` 直查的符号名解析。
     ///
-    /// 解析顺序：documentSymbol 缓存（overview/symbol-body 等已铺平的 per-file
-    /// 表）精确名优先、其次前缀，确定性按 (file, line, col) 排序取首命中；缓存
-    /// 零命中时回退 workspace/symbol（= 两步法的第一步内部化，覆盖冷 daemon 时
-    /// documentSymbol 缓存为空的窗口）。命中多个 → 返回提示串（调用方附 warning
-    /// → CLI stderr 可见用了哪个）；零命中 → BadArgs rc=2。
+    /// 统一寻址层（disclose 档）：documentSymbol 缓存（跨表聚合先按候选身份
+    /// `(file, name, range.start, range.end)` 去重）精确名优先、其次前缀，确定性
+    /// 按 (file, line, col, name) 排序取首命中；多候选时返回说明串 + 同构
+    /// `SymbolCandidate` 列表（调用方附 warning/candidates → additive wire）。
+    /// 缓存零命中时回退 workspace/symbol（冷 daemon 窗口）。零命中 → BadArgs rc=2。
     ///
     /// 返回的 line/col 为 LSP 0-based，与位置参数路径（CLI 已 -1）同基线。
     async fn resolve_symbol_position(
@@ -5034,42 +5967,51 @@ impl Supervisor {
         root: &Path,
         name: &str,
         lang: Option<&str>,
-    ) -> ToolResult<(String, u32, u32, Option<String>)> {
-        // (name, range, kind) 候选三元组；精确名优先于前缀，同级确定性排序（file 维度在扫描侧拼）。
-        let pick = |hits: &[SymbolHit]| -> (SymbolNameRanges, SymbolNameRanges) {
-            let mut exact: SymbolNameRanges = Vec::new();
-            let mut prefix: SymbolNameRanges = Vec::new();
-            for h in hits {
-                if h.name == name {
-                    exact.push((h.name.clone(), h.range, h.kind.clone()));
-                } else if h.name.starts_with(name) {
-                    prefix.push((h.name.clone(), h.range, h.kind.clone()));
-                }
-            }
-            (exact, prefix)
+    ) -> ToolResult<ResolvedPosition> {
+        use symbol_fallback::{AddressEntry, DisclosurePolicy, Resolution};
+        let by_pos = |a: &AddressEntry, b: &AddressEntry| {
+            a.file
+                .cmp(&b.file)
+                .then(a.range.start.line.cmp(&b.range.start.line))
+                .then(a.range.start.character.cmp(&b.range.start.character))
+                .then(a.name.cmp(&b.name))
+                .then(a.range.end.line.cmp(&b.range.end.line))
+                .then(a.range.end.character.cmp(&b.range.end.character))
         };
-        let mut exact: SymbolCandidates = Vec::new();
-        let mut prefix: SymbolCandidates = Vec::new();
-
-        // 1) documentSymbol 缓存扫描。key.1 即构造时的 file 相对路径，直接可复用。
-        //    `ws?{query}` 条目是 find-symbol 的 workspace 级缓存，k.1 是伪文件名——
-        //    扫进去会把 query 名当文件选出（file="ws?divide" → refs 打到不存在的
-        //    路径上），必须排除。
-        let cached_files = self.docsym_cache_tables(root);
-        for (file, hits) in &cached_files {
-            let (e, p) = pick(hits);
-            exact.extend(e.into_iter().map(|(n, r, k)| (file.clone(), n, r, k)));
-            prefix.extend(p.into_iter().map(|(n, r, k)| (file.clone(), n, r, k)));
-        }
+        // 精确层优先、其次前缀；统一层内部按身份去重（g300：多 stamp/lang 缓存
+        // 表并存时候选计数不翻倍）。
+        let pick = |entries: &mut Vec<AddressEntry>| -> Resolution {
+            entries.sort_by(by_pos);
+            match symbol_fallback::resolve_exact_entries(
+                entries,
+                name,
+                DisclosurePolicy::Disclose,
+                None,
+            ) {
+                Resolution::NotFound => symbol_fallback::resolve_prefix_entries(
+                    entries,
+                    name,
+                    DisclosurePolicy::Disclose,
+                ),
+                other => other,
+            }
+        };
+        // 1) documentSymbol 缓存扫描（`ws?{query}` 伪文件键由 docsym_cache_tables 排除）。
+        let mut entries: Vec<AddressEntry> = self
+            .docsym_cache_tables(root)
+            .into_iter()
+            .flat_map(|(file, hits)| symbol_fallback::address_entries_from_hits(&file, &hits))
+            .collect();
+        let mut resolution = pick(&mut entries);
 
         // 2) 缓存零命中 → workspace/symbol 兜底（冷 daemon 窗口）。暖机窗口内
-        // wssym 首查常为「假空」（bd serena-rust-bxd 打回：1 分钟后同命令命中
-        // 数十处）——窗口仍 active 时追加 1 次 500ms 重试再判空。注意 warming
-        // 判定必须在 fallback 之后：首查经 session_for spawn LS 才开窗。
-        if exact.is_empty() && prefix.is_empty() {
+        // wssym 首查常为「假空」——窗口仍 active 时追加 1 次 500ms 重试再判空。
+        // 注意 warming 判定必须在 fallback 之后：首查经 session_for spawn LS 才开窗。
+        if matches!(resolution, Resolution::NotFound) {
             for attempt in 0..2 {
                 match self.tool_find_symbol(root, name, 50, lang).await {
                     Ok((hits, _, _)) => {
+                        let mut ws_entries: Vec<AddressEntry> = Vec::new();
                         for h in &hits {
                             let Some(path) = uri_to_path(&h.uri) else {
                                 continue;
@@ -5080,19 +6022,19 @@ impl Supervisor {
                                 .to_string_lossy()
                                 .replace('\\', "/")
                                 .to_string();
-                            if h.name == name {
-                                exact.push((rel, h.name.clone(), h.range, h.kind.clone()));
-                            } else if h.name.starts_with(name) {
-                                prefix.push((rel, h.name.clone(), h.range, h.kind.clone()));
-                            }
+                            ws_entries.extend(symbol_fallback::address_entries_from_hits(
+                                &rel,
+                                std::slice::from_ref(h),
+                            ));
                         }
+                        resolution = pick(&mut ws_entries);
                     }
                     // 暖机窗口内兜底查询自身失败（LS 未起/无可查 lang）不淹没
                     // hint；非窗口如实上抛。
                     Err(_) if !self.index_warming_warnings(root).is_empty() => {}
                     Err(e) => return Err(e),
                 }
-                if !exact.is_empty() || !prefix.is_empty() {
+                if !matches!(resolution, Resolution::NotFound) {
                     break;
                 }
                 if attempt == 0 && !self.index_warming_warnings(root).is_empty() {
@@ -5104,24 +6046,12 @@ impl Supervisor {
         }
         let warming = !self.index_warming_warnings(root).is_empty();
 
-        let by_pos = |a: &(String, String, lsp_types::Range, SymbolKindTag),
-                      b: &(String, String, lsp_types::Range, SymbolKindTag)| {
-            a.0.cmp(&b.0)
-                .then(a.2.start.line.cmp(&b.2.start.line))
-                .then(a.2.start.character.cmp(&b.2.start.character))
-        };
-        exact.sort_by(by_pos);
-        prefix.sort_by(by_pos);
-        // 歧义只在所选层级内计：有精确命中时前缀候选全部落选，不算「多命中」。
-        let (chosen, total) = if !exact.is_empty() {
-            (&exact, exact.len())
-        } else {
-            (&prefix, prefix.len())
-        };
-        let Some((file, sym_name, range, _kind)) = chosen.first().cloned() else {
+        let Resolution::Unique {
+            hit, disclosure, ..
+        } = resolution
+        else {
             // 打回修复（bd serena-rust-bxd）：暖机窗口内零命中 ≠ 符号不存在——
-            // wssym 可能仍未爬完，错误必须带 hint 防 AI 误判（对齐 find-symbol
-            // 的 partial warning，不能比它更误导）。
+            // wssym 可能仍未爬完，错误必须带 hint 防 AI 误判。
             let mut detail = format!(
                 "symbol `{name}` not found (documentSymbol cache and workspace index empty)"
             );
@@ -5132,6 +6062,9 @@ impl Supervisor {
             }
             return Err(ToolError::BadArgs { detail });
         };
+        let file = hit.file;
+        let sym_name = hit.name;
+        let range = hit.range;
         // bd serena-rust-gqyp：全范围起点 = 声明关键字处，refs 打上去恒空——精化到
         // 名字 token（refine_symbol_name_position）；文件读不到（合成缓存/竞态删除）
         // → 保守回退 range.start。
@@ -5140,24 +6073,21 @@ impl Supervisor {
             .ok()
             .map(|text| refine_symbol_name_position(&text, &sym_name, range))
             .unwrap_or(range.start);
-        // bd serena-rust-ed3q 反馈6：歧义 warning 逐候选列 name(kind) file:line——
-        // 裸 "N matches; using first" 无法一眼辨歧义（同名 class vs function）。
-        let note = (total > 1).then(|| {
-            let mut cands: Vec<String> = chosen
-                .iter()
-                .take(AMBIGUITY_CANDIDATES_SHOWN)
-                .map(|(f, n, r, k)| format!("{n}({}) {f}:{}", k.label(), r.start.line + 1))
-                .collect();
-            if chosen.len() > cands.len() {
-                cands.push(format!("+{} more", chosen.len() - cands.len()));
+        // bd serena-rust-ed3q 反馈6：歧义 warning 逐候选列 name(kind) file:line；
+        // ADR-0015 disclose 档同时产出同构 candidates（additive wire 字段）。
+        let (note, candidates) = match disclosure {
+            Some(d) => {
+                let note = format!(
+                    "resolved --symbol {name} -> {file}:{} ({} matches; using first, 1-based line; candidates: {})",
+                    pos.line + 1,
+                    d.total,
+                    d.summary_file_line()
+                );
+                (Some(note), Some(d.candidates()))
             }
-            format!(
-                "resolved --symbol {name} -> {file}:{} ({total} matches; using first, 1-based line; candidates: {})",
-                pos.line + 1,
-                cands.join("; ")
-            )
-        });
-        Ok((file, pos.line, pos.character, note))
+            None => (None, None),
+        };
+        Ok((file, pos.line, pos.character, note, candidates))
     }
 
     /// `replace_text_in_symbol`：在 symbol 体内替换 old→new（Task 25）。
@@ -5300,9 +6230,7 @@ impl Supervisor {
     ) -> ToolResult<symbol_fallback::SymbolBodyHit> {
         let path = root.join(file);
         // Phase 3.1 缓存：documentSymbol 往返命中 → 直接在缓存列表找 range 切片（盘上
-        // 文本仍现读）。not-found 与 miss 路径同语义。Δ: find_symbol_range 对 Flat 形态返
-        // None 而缓存列表含 Flat 平铺项 —— 仅理论差异（本仓库 adapter 均回 Nested，见
-        // flatten_symbols 注）。
+        // 文本仍现读）。缓存列表与 miss 路径同走统一寻址层（ADR-0015 disclose 档）。
         let cache_key = doc_symbol_cache_key(root, file, lang_override);
         if let Some(cached) = self.symbol_cache_get(&cache_key) {
             // bd 0pgr W1：编码跟 session 协商值走。hit 分支刻意不 session_for
@@ -5319,17 +6247,16 @@ impl Supervisor {
                 })
                 .map(|s| s.offset_encoding())
                 .unwrap_or(OffsetEncoding::Utf16);
-            let entries: Vec<symbol_fallback::Entry> = cached
-                .iter()
-                .map(|h| symbol_fallback::Entry {
-                    name: h.name.clone(),
-                    range: h.range,
-                })
-                .collect();
-            let resolved =
-                symbol_fallback::resolve(&entries, symbol, lang_res.as_deref().unwrap_or(""));
+            let entries = symbol_fallback::address_entries_from_hits(file, &cached);
+            let resolution = symbol_fallback::resolve_address(
+                &entries,
+                symbol,
+                lang_res.as_deref().unwrap_or(""),
+                symbol_fallback::DisclosurePolicy::Disclose,
+                None,
+            );
             let cands = near_candidates(symbol, &cached);
-            return symbol_body_hit_from(resolved, symbol, &path, file, enc, Some(cands)).await; // cache_hit
+            return symbol_body_hit_from(resolution, symbol, &path, file, enc, Some(cands)).await; // cache_hit
         }
         // P2-18h miss 路径对账：清同文件残留旧 stamp 条目（didChange 由下方
         // ensure_open 按 mtime/size 差异自动重放）。
@@ -5351,16 +6278,17 @@ impl Supervisor {
         // wave4 B5：quirk 修正先于 range 解析与缓存写入（fd473197 教训）。
         apply_symbol_range_quirks(&lang, &path, &mut resp);
 
-        // 递归找第一个 name == symbol 的 DocumentSymbol（Nested 形态）；精确失败
-        // → 回退链（vqdg）。
-        let resolved = match find_symbol_range(resp.as_ref(), symbol, &lang) {
-            Some(range) => symbol_fallback::Resolved::Exact { range },
-            None => symbol_fallback::resolve(
-                &symbol_fallback::collect_entries(resp.as_ref(), &lang, true),
-                symbol,
-                &lang,
-            ),
-        };
+        // ADR-0015 统一寻址层（disclose 档）：精确层 → 语言回退链；多候选取首个
+        // 继续 + warning/candidates 披露（取代 find_symbol_range 独立匹配循环）。
+        let entries =
+            symbol_fallback::address_entries_from_response(resp.as_ref(), &lang, true, file);
+        let resolution = symbol_fallback::resolve_address(
+            &entries,
+            symbol,
+            &lang,
+            symbol_fallback::DisclosurePolicy::Disclose,
+            None,
+        );
         let cands = near_candidates(symbol, &flatten_symbols(resp.clone(), &uri, &lang));
         // GH#4：docsym 空窗（LS 未 parse 完/文档未加载）的 not-found = 「符号不存在」
         // 与「索引未就绪」不可分——warmup 窗口内附 hint（resolve_symbol_position
@@ -5372,7 +6300,7 @@ impl Supervisor {
             Some(DocumentSymbolResponse::Flat(items)) => items.is_empty(),
         };
         let hit = symbol_body_hit_from(
-            resolved,
+            resolution,
             symbol,
             &path,
             file,
@@ -5461,14 +6389,16 @@ impl Supervisor {
         file: &str,
         symbol: &str,
         lang_override: Option<&str>,
-    ) -> ToolResult<(serde_json::Value, Option<String>)> {
+    ) -> ToolResult<(
+        serde_json::Value,
+        Option<String>,
+        Option<Vec<SymbolCandidate>>,
+    )> {
         let hit = self
             .tool_symbol_body_with_note(root, file, symbol, lang_override)
             .await?;
         let body = hit.body;
-        let (s0, e0) =
-            crate::edit_context::range_from_symbol_cache(self, root, file, symbol, lang_override)
-                .unwrap_or((0, 0));
+        let (s0, e0) = (hit.range.start.line, hit.range.end.line);
         let text = tokio::fs::read_to_string(root.join(file))
             .await
             .map_err(|e| ToolError::Core(CoreError::Io(e)))?;
@@ -5504,7 +6434,7 @@ impl Supervisor {
             o.insert("next_line".into(), json!(n));
         }
         o.insert("body".into(), json!(body));
-        Ok((serde_json::Value::Object(o), hit.note))
+        Ok((serde_json::Value::Object(o), hit.note, hit.candidates))
     }
 
     /// `replace-body`：按符号名替换函数/类体（C3 一致性链路，PLAN Task 15）。
@@ -6991,6 +7921,8 @@ fn make_diag_handler(
     cache: DiagCache,
     generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     version_seen: std::sync::Arc<Mutex<HashMap<(PathBuf, String), bool>>>,
+    push_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    last_push: std::sync::Arc<Mutex<HashMap<(PathBuf, String), u64>>>,
 ) -> impl Fn(lsp_core::framing::JsonRpc) + Send + Sync + 'static {
     move |msg| {
         let Some(uri) = msg
@@ -7025,20 +7957,30 @@ fn make_diag_handler(
             .as_ref()
             .and_then(|p| p.get("version"))
             .and_then(|v| v.as_i64());
+        let uri_key = diag_uri_key(uri);
+        // 任意推送（含空）记序号：push-only LS 的写后确认依赖它（bd 178e）。
+        let seq = push_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        {
+            let mut lp = last_push.lock().unwrap();
+            if lp.len() >= DIAG_CACHE_MAX_ENTRIES {
+                lp.clear();
+            }
+            lp.insert((cache_root.clone(), uri_key.clone()), seq);
+        }
         if ver.is_some() {
             let mut seen = version_seen.lock().unwrap();
             // perf-P2-1：容量闸（[`DIAG_CACHE_MAX_ENTRIES`]）。
             if seen.len() >= DIAG_CACHE_MAX_ENTRIES {
                 seen.clear();
             }
-            seen.insert((cache_root.clone(), diag_uri_key(uri)), true);
+            seen.insert((cache_root.clone(), uri_key.clone()), true);
         }
         let mut cache = cache.lock().unwrap();
         // perf-P2-1：容量闸（[`DIAG_CACHE_MAX_ENTRIES`]），理由与代价见常量文档。
         if cache.len() >= DIAG_CACHE_MAX_ENTRIES {
             cache.clear();
         }
-        let key = (cache_root.clone(), diag_uri_key(uri));
+        let key = (cache_root.clone(), uri_key);
         if items.is_empty() {
             cache.insert(key, (Vec::new(), ver));
         } else {
@@ -7922,7 +8864,8 @@ fn locations_envelope(locs: &[Location], compact: bool) -> serde_json::Value {
 }
 
 /// SymbolHit[] envelope：compact 时合并 name + 紧凑位置为 `["name", "file:line:col"]` 数组
-/// （保留 name 便于 grep；位置数组内嵌为字符串，体积为原 JSON 的 ~25%）。
+/// （保留 name 便于 grep；位置数组内嵌为字符串，体积为原 JSON 的 ~25%）；非 compact
+/// 形态统一为 `{"compact": false, "items": hits}`（与 `locations_envelope` 同构，bd xr4n）。
 fn symbol_hits_envelope(hits: &[SymbolHit], compact: bool) -> serde_json::Value {
     if compact {
         let items: Vec<[String; 2]> = hits
@@ -7935,8 +8878,10 @@ fn symbol_hits_envelope(hits: &[SymbolHit], compact: bool) -> serde_json::Value 
             "raw_count": hits.len(),
         })
     } else {
-        // 非 compact 形态用 serde 直接序列化回原结构，与既有 wire 一致。
-        serde_json::to_value(hits).unwrap_or(serde_json::Value::Null)
+        serde_json::json!({
+            "compact": false,
+            "items": hits,
+        })
     }
 }
 
@@ -8357,6 +9302,24 @@ pub fn attach_warning(value: &mut serde_json::Value, warnings: &[String]) {
     }
 }
 
+/// 读路径多候选披露（ADR-0015 additive 字段）：无候选 no-op（唯一命中 wire
+/// 零变化）。与 `attach_warning` 同款信封升级——裸标量/数组升级为对象后插入。
+pub fn attach_candidates(value: &mut serde_json::Value, candidates: Option<&Vec<SymbolCandidate>>) {
+    let Some(cands) = candidates.filter(|c| !c.is_empty()) else {
+        return;
+    };
+    let wire = serde_json::to_value(cands).expect("SymbolCandidate is plain JSON");
+    match value {
+        serde_json::Value::Object(obj) => {
+            obj.insert("candidates".to_string(), wire);
+        }
+        _ => {
+            let items = std::mem::take(value);
+            *value = serde_json::json!({ "items": items, "candidates": wire });
+        }
+    }
+}
+
 /// 批2-A：语义工具渐进首答的降级标记（wire additive 字段）。`semantic-pending`
 /// 明确告知「语义层未就绪」而非「权威空结果」（禁把 pending 伪装成真空）；
 /// `partial` 表示语义层部分结果。
@@ -8451,6 +9414,16 @@ pub(crate) fn semantic_warming_warning() -> String {
         .to_string()
 }
 
+/// ADR-0016 #4/#5（bd 0w42）：符号索引族（find-symbol/overview）空结果但该族
+/// 就绪未证（hover/semantic 就绪不覆盖它）——空不可当权威空；文案含
+/// `may not be ready` 以联动 CLI 的 index warming hint，并给出自救档位。
+fn symbol_layer_not_ready_message() -> String {
+    "find-symbol: empty result is not authoritative — the symbol index layer may not be ready yet \
+     (semantic/hover readiness does not cover the symbol index); run `wait-ready --stage symbol` \
+     and rerun"
+        .to_string()
+}
+
 /// find-symbol 并发 task 的请求错误三分类（P0-3 前混在 `Option<bool>` 的 timeout 位）。
 enum WsSymErr {
     /// 瞬态：warming 语义保留（空结果 = semantic-pending）。
@@ -8461,18 +9434,23 @@ enum WsSymErr {
     Other,
 }
 
-/// 批2-A：find-symbol 降级分类。任一 lang 超时或请求错误 → 全量性破坏：
-/// 有结果 = partial；空结果 = semantic-pending（空不可信，无论 LS 是挂满预算
-/// 还是快速回错）。全部 lang 正常答复 → None（全量，无标记）。
+/// 批2-A + ADR-0016 #5（bd 0w42）：find-symbol 降级分类（纯函数）。
+/// - 本次查询超时/请求错误（不管此前就绪与否，绑本次查询）：有结果 = Partial，
+///   空 = SemanticPending（空不可信，无论 LS 挂满预算还是快速回错）；
+/// - 本次正常答复但空 + 符号索引层未证就绪（`symbol_ok=false`，semantic/hover
+///   就绪不覆盖 workspace/symbol）→ SemanticPending（空不当权威空）；
+/// - 其余（含 symbol_ok 已证后的空答复）→ None（全量/权威空）。
+///
 /// P0-3：`-32601`（方法不支持，永久态）在调用方单独分类，**不进**本函数——
 /// 它既非瞬态也非「不可信空」，混入会让 wait-ready 永不收敛（sqls 实锤）。
 fn classify_find_symbol_degraded(
     timed_out: usize,
     errored: usize,
     has_hits: bool,
+    symbol_ok: bool,
 ) -> Option<Degraded> {
     if timed_out == 0 && errored == 0 {
-        return None;
+        return (!has_hits && !symbol_ok).then_some(Degraded::SemanticPending);
     }
     Some(if has_hits {
         Degraded::Partial
@@ -8489,14 +9467,30 @@ fn docsym_fallback_hits(
     query: &str,
 ) -> (Vec<SymbolHit>, usize) {
     let q = query.to_lowercase();
-    let mut hits: Vec<SymbolHit> = tables
-        .iter()
-        .flat_map(|(_, syms)| {
-            syms.iter()
-                .filter(|s| s.name.to_lowercase().contains(&q))
-                .cloned()
-        })
-        .collect();
+    // 身份去重（file, name, range.start, range.end）：多 stamp/lang 缓存表并存
+    // 时同源符号只计一次；contributing files 与去重后条目同源计数。
+    let mut seen = HashSet::new();
+    let mut files: HashSet<&str> = HashSet::new();
+    let mut hits: Vec<SymbolHit> = Vec::new();
+    for (file, syms) in tables {
+        for s in syms {
+            if !s.name.to_lowercase().contains(&q) {
+                continue;
+            }
+            let key = (
+                file.as_str(),
+                s.name.as_str(),
+                s.range.start.line,
+                s.range.start.character,
+                s.range.end.line,
+                s.range.end.character,
+            );
+            if seen.insert(key) {
+                files.insert(file.as_str());
+                hits.push(s.clone());
+            }
+        }
+    }
     // (file, 行, 列) 确定性排序——file 来自表键（相对路径）；uri 归一后同文件。
     hits.sort_by(|a, b| {
         a.uri
@@ -8504,11 +9498,7 @@ fn docsym_fallback_hits(
             .then(a.range.start.line.cmp(&b.range.start.line))
             .then(a.range.start.character.cmp(&b.range.start.character))
     });
-    let files = tables
-        .iter()
-        .filter(|(_, syms)| syms.iter().any(|s| s.name.to_lowercase().contains(&q)))
-        .count();
-    (hits, files)
+    (hits, files.len())
 }
 
 /// LS 报告的 window 消息是否为 workspace 加载失败（bd serena-rust-xzb）。
@@ -8762,6 +9752,8 @@ fn hover_is_empty(value: &serde_json::Value) -> bool {
 }
 
 /// RefSymbolHit[] envelope：compact 时合并 `symbol` + `refs[]` 嵌套紧凑（按容器聚类）。
+/// 注：`RefSymbolHit` 的内部字段 `line`/`col` 为 LSP 0-based（与 `find-referencing-symbols`
+/// `--json` 路径的 `ser_line_1based` 序列化区分）；compact 与 `--json` 均输出 1-based。
 fn ref_symbol_hits_envelope(hits: &[ref_tools::RefSymbolHit], compact: bool) -> serde_json::Value {
     if compact {
         let items: Vec<serde_json::Value> = hits
@@ -8807,6 +9799,101 @@ fn ref_snippet_hits_envelope(
         })
     } else {
         serde_json::to_value(hits).unwrap_or(serde_json::Value::Null)
+    }
+}
+
+/// ADR-0016 #6（bd w7ma）：引用类工具「零引用」参照物单源。
+/// `raw_hits_empty` = 本次响应条目为空；`refs_excluding_self_empty` = 去重并
+/// 剔除查询/定义点自身（同文件同行，与 ref_tools `drop_self_reference` 同判据）
+/// 后为空。degraded 只按后者判（`degraded` 承诺的语义零引用 = 除定义外无引用，
+/// 不是「响应一条都没有」）；`refs_excluding_self_count` 为去重后计数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ZeroRefStats {
+    raw_hits_empty: bool,
+    refs_excluding_self_empty: bool,
+    refs_excluding_self_count: usize,
+}
+
+/// 引用点/查询文件路径归一：小写 + 反斜杠转正斜杠 + 去 `./` 前缀
+/// （Windows 盘符大小写双重身份教训；uri_to_path 产正斜杠，用户入参可能反斜杠）。
+fn norm_ref_file(path: &str) -> String {
+    path.replace('\\', "/")
+        .trim_start_matches("./")
+        .to_lowercase()
+}
+
+/// 查询文件入参（可能相对/绝对/反斜杠）→ 与引用点同口径的仓库相对归一形态。
+fn normalize_query_file(root: &Path, file: &str) -> String {
+    let p = Path::new(file);
+    let rel = if p.is_absolute() {
+        let canon = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        p.strip_prefix(&canon)
+            .or_else(|_| p.strip_prefix(root))
+            .unwrap_or(p)
+    } else {
+        p
+    };
+    norm_ref_file(&rel.to_string_lossy())
+}
+
+/// 按 [`ZeroRefStats`] 契约计算统计（纯函数供单测）。`hits` = 工具返回的引用点
+/// (file, line, col)，LSP 0-based；`query_file_norm` 由 [`normalize_query_file`] 归一。
+fn zero_ref_stats(
+    hits: &[(&str, u32, u32)],
+    query_file_norm: &str,
+    query_line: u32,
+) -> ZeroRefStats {
+    let raw_hits_empty = hits.is_empty();
+    let mut seen: HashSet<(String, u32, u32)> = HashSet::new();
+    let mut count = 0usize;
+    for &(file, line, col) in hits {
+        let file_norm = norm_ref_file(file);
+        if !seen.insert((file_norm.clone(), line, col)) {
+            continue;
+        }
+        if file_norm == query_file_norm && line == query_line {
+            continue; // 定义/查询点自身
+        }
+        count += 1;
+    }
+    ZeroRefStats {
+        raw_hits_empty,
+        refs_excluding_self_empty: count == 0,
+        refs_excluding_self_count: count,
+    }
+}
+
+/// 把 [`ZeroRefStats`] 落到响应顶层（additive）。compact envelope 是对象直插；
+/// 非 compact 裸数组升级为 `{compact:false, items, ...}`（与 attach_warning 同款
+/// 升级形态，字段不再因 `--json` 形态丢失）。
+fn attach_zero_ref_stats(value: &mut serde_json::Value, stats: ZeroRefStats) {
+    let fields = [
+        ("raw_hits_empty", json!(stats.raw_hits_empty)),
+        (
+            "refs_excluding_self_empty",
+            json!(stats.refs_excluding_self_empty),
+        ),
+        (
+            "refs_excluding_self_count",
+            json!(stats.refs_excluding_self_count),
+        ),
+    ];
+    match value {
+        serde_json::Value::Object(obj) => {
+            for (k, v) in fields {
+                obj.insert(k.to_string(), v);
+            }
+        }
+        _ => {
+            let items = std::mem::take(value);
+            let mut obj = serde_json::Map::new();
+            obj.insert("compact".into(), json!(false));
+            obj.insert("items".into(), items);
+            for (k, v) in fields {
+                obj.insert(k.to_string(), v);
+            }
+            *value = serde_json::Value::Object(obj);
+        }
     }
 }
 
@@ -8875,8 +9962,8 @@ fn hit_key(h: &serde_json::Value) -> String {
     format!("{}|{}:{}", file, line, col)
 }
 
-/// 单条 `file:line:col` 紧凑字符串 —— RefSymbolHit/RefSnippetHit 没有 Location，直接拿
-/// raw 字段拼。它们原生就是 0-based，与 LSP 一致；1-based 转换同 compact_loc。
+/// 单条 `file:line:col` 紧凑字符串 —— RefSymbolHit/RefSnippetHit 内部字段保持 LSP 0-based，
+/// 出站与 compact_loc 同口径转为 1-based。
 ///
 /// ponytail: 不走 `uri_to_path` —— ref_tools 已把路径归一化（fix_index 阶段）。
 fn compact_file_line_col(file: &str, line: u32, col: u32) -> String {
@@ -8890,20 +9977,12 @@ fn kind_from_lsp(k: &lsp_types::SymbolKind) -> SymbolKindTag {
     SymbolKindTag::from_lsp(n as u8)
 }
 
-/// bd kq6e：overview 头部一行概要 —— 总数 + kind 直方图。
+/// bd kq6e + bd xr4n：overview 头部一行概要 —— 总数 + LSP PascalCase kind 直方图
+/// （与出站符号 kind 单一词表同源，不再混用小写 `other(23)`）。
 fn overview_summary(hits: &[SymbolHit]) -> String {
     let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for h in hits {
-        let k = match &h.kind {
-            SymbolKindTag::File => "file".into(),
-            SymbolKindTag::Module => "module".into(),
-            SymbolKindTag::Class => "class".into(),
-            SymbolKindTag::Method => "method".into(),
-            SymbolKindTag::Function => "function".into(),
-            SymbolKindTag::Field => "field".into(),
-            SymbolKindTag::Variable => "variable".into(),
-            SymbolKindTag::Other(n) => format!("other({n})"),
-        };
+        let k = h.kind.label();
         *counts.entry(k).or_default() += 1;
     }
     let hist = counts
@@ -9039,15 +10118,7 @@ fn resolve_lang_for_file(file: &str, lang_override: Option<&str>) -> ToolResult<
             // 真未知类型，是「注册了但无 adapter 路由」，给 ls-use 指引而非裸
             // unsupported（保留原语义给真未知扩展名）。
             detail: match Path::new(file).extension().and_then(|e| e.to_str()) {
-                Some(ext) => match ls_registry::registered_lang_for_extension(ext) {
-                    Some(lang) => format!(
-                        "registered but no adapter for {lang} (.{ext}); use ls-use to \
-                         register an external server: {file}"
-                    ),
-                    None => format!(
-                        "unsupported extension .{ext}: {file} (pass --lang <lang> to override)"
-                    ),
-                },
+                Some(ext) => ls_registry::unsupported_extension_detail(ext, file),
                 None => format!(
                     "file not supported: {file} (no extension/filename language match; \
                      pass --lang <lang> to override)"
@@ -9152,37 +10223,11 @@ fn truncate_envelope_list(value: &mut serde_json::Value, budget_bytes: usize) ->
     true
 }
 
-/// bd 2rxp：工具响应出站 uri 归一——递归遍历响应树，把 `uri`/`targetUri` 字符串
-/// 字段统一为 `file:///C:/...` 形态（盘符大写 + 驱动器冒号解码）。归一点在
-/// `execute_tool` 出口（公共序列化处），禁逐工具手补；`file:` 之外的 uri 形态原样。
-fn normalize_output_uris(value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::Object(map) => {
-            for (k, v) in map.iter_mut() {
-                if (k == "uri" || k == "targetUri") && v.is_string() {
-                    if let Some(s) = v.as_str() {
-                        let normalized = normalize_file_uri(s);
-                        if normalized != s {
-                            *v = serde_json::Value::String(normalized);
-                        }
-                    }
-                } else {
-                    normalize_output_uris(v);
-                }
-            }
-        }
-        serde_json::Value::Array(arr) => {
-            for v in arr.iter_mut() {
-                normalize_output_uris(v);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// 单个 uri 归一：`file:///` 后首个段形如 `c%3A` / `c:`（Windows 盘符）→
 /// 大写盘符 + 字面冒号。其余内容（路径段编码、query）不动。
-fn normalize_file_uri(uri: &str) -> String {
+/// 仅供内部入站（hierarchy `--item` 重建 LS `uri`）使用；出站文件标识已由
+/// `wire_pos::normalize_output_for_root` 统一归一为相对项目根路径主键 `file`（bd xr4n）。
+pub(crate) fn normalize_file_uri(uri: &str) -> String {
     let Some(rest) = uri.strip_prefix("file:///") else {
         return uri.to_string();
     };
@@ -9842,24 +10887,18 @@ impl Supervisor {
                 // 三路：请求层超时/错误（tool 层判定）＞暖机窗口（clangd 类 LS 对
                 // workspace/symbol 未就绪时**成功回空**而非挂起——空+窗口内 =
                 // semantic-pending 非权威空；非空+窗口内 = partial，O4 波动语义）。
-                // GH#4：wssym 非空成功 = 符号索引功能可用，关暖机窗（后续真空查询
-                // 不再被误标 pending——references_degraded 同判据语义）。
+                // GH#4：wssym 非空成功 = 符号索引功能可用，关暖机窗（symbol_ok
+                // 由 tool_find_symbol 在真 wssym 命中处记账，docsym 兜底不算）。
                 if !raw.is_empty() {
                     self.mark_semantic_ready(root);
                 }
                 // 降级臂同步填 `$/progress` 快照（warmup.progress null 位，GH#4）。
+                // 空结果的降级判据在 tool_find_symbol（绑本次查询 + symbol_ok），
+                // 暖机窗只给非空部分结果补 O4 的 partial 提示，不覆盖空结果判定。
                 if let Some(d) = degraded {
                     self.attach_degraded_with_progress(&mut value, root, d);
-                } else if warming_active {
-                    self.attach_degraded_with_progress(
-                        &mut value,
-                        root,
-                        if raw.is_empty() {
-                            Degraded::SemanticPending
-                        } else {
-                            Degraded::Partial
-                        },
-                    );
+                } else if warming_active && !raw.is_empty() {
+                    self.attach_degraded_with_progress(&mut value, root, Degraded::Partial);
                 }
                 let root_key = format!("{}|{}|{}", root.display(), query, limit);
                 Ok(self
@@ -10009,13 +11048,17 @@ impl Supervisor {
                         .map_err(|e| ToolError::Serialize(e.into()))
                     }
                     "incoming" => {
-                        let item_value =
+                        let mut item_value =
                             args.get("item")
                                 .cloned()
                                 .ok_or_else(|| ToolError::BadArgs {
                                     detail: "missing 'item' (CallHierarchyItem from prepare)"
                                         .into(),
                                 })?;
+                        wire_pos::normalize_hierarchy_item_inbound_with_root(
+                            &mut item_value,
+                            Some(root),
+                        );
                         serde_json::to_value(
                             self.tool_call_hierarchy_incoming(root, item_value, lang)
                                 .await?,
@@ -10023,13 +11066,17 @@ impl Supervisor {
                         .map_err(|e| ToolError::Serialize(e.into()))
                     }
                     "outgoing" => {
-                        let item_value =
+                        let mut item_value =
                             args.get("item")
                                 .cloned()
                                 .ok_or_else(|| ToolError::BadArgs {
                                     detail: "missing 'item' (CallHierarchyItem from prepare)"
                                         .into(),
                                 })?;
+                        wire_pos::normalize_hierarchy_item_inbound_with_root(
+                            &mut item_value,
+                            Some(root),
+                        );
                         serde_json::to_value(
                             self.tool_call_hierarchy_outgoing(root, item_value, lang)
                                 .await?,
@@ -10058,13 +11105,17 @@ impl Supervisor {
                         .map_err(|e| ToolError::Serialize(e.into()))
                     }
                     "supertypes" => {
-                        let item_value =
+                        let mut item_value =
                             args.get("item")
                                 .cloned()
                                 .ok_or_else(|| ToolError::BadArgs {
                                     detail: "missing 'item' (TypeHierarchyItem from prepare)"
                                         .into(),
                                 })?;
+                        wire_pos::normalize_hierarchy_item_inbound_with_root(
+                            &mut item_value,
+                            Some(root),
+                        );
                         serde_json::to_value(
                             self.tool_type_hierarchy_supertypes(root, item_value, lang)
                                 .await?,
@@ -10072,13 +11123,17 @@ impl Supervisor {
                         .map_err(|e| ToolError::Serialize(e.into()))
                     }
                     "subtypes" => {
-                        let item_value =
+                        let mut item_value =
                             args.get("item")
                                 .cloned()
                                 .ok_or_else(|| ToolError::BadArgs {
                                     detail: "missing 'item' (TypeHierarchyItem from prepare)"
                                         .into(),
                                 })?;
+                        wire_pos::normalize_hierarchy_item_inbound_with_root(
+                            &mut item_value,
+                            Some(root),
+                        );
                         serde_json::to_value(
                             self.tool_type_hierarchy_subtypes(root, item_value, lang)
                                 .await?,
@@ -10404,11 +11459,13 @@ impl Supervisor {
                 // bd b72k：`meta:true` 升级聚合形态（doc/signature/location/上一行下一行），
                 // 默认裸 body 字符串 wire 不变。
                 if args.get("meta").and_then(|v| v.as_bool()).unwrap_or(false) {
-                    let (mut report, note) = self
+                    let (mut report, note, candidates) = self
                         .tool_symbol_body_meta(root, &file, &symbol, lang)
                         .await?;
-                    // vqdg：回退命中说明 attach 到响应 warning（禁静默猜）。
+                    // vqdg：回退命中说明 attach 到响应 warning（禁静默猜）；
+                    // ADR-0015 disclose 档多候选附同构 candidates（additive）。
                     attach_warning(&mut report, &note.into_iter().collect::<Vec<_>>());
+                    attach_candidates(&mut report, candidates.as_ref());
                     Ok(report)
                 } else {
                     let hit = self
@@ -10417,6 +11474,7 @@ impl Supervisor {
                     let mut value = serde_json::to_value(hit.body)
                         .map_err(|e| ToolError::Serialize(e.into()))?;
                     attach_warning(&mut value, &hit.note.into_iter().collect::<Vec<_>>());
+                    attach_candidates(&mut value, hit.candidates.as_ref());
                     Ok(value)
                 }
             }
@@ -10432,12 +11490,12 @@ impl Supervisor {
                     })?
                     .to_owned();
                 let file_arg = args.get("file").and_then(|v| v.as_str()).unwrap_or("");
-                let (file, resolve_notes) = if file_arg.is_empty() {
-                    let (f, _line, _col, note) =
+                let (file, resolve_notes, resolve_candidates) = if file_arg.is_empty() {
+                    let (f, _line, _col, note, candidates) =
                         self.resolve_symbol_position(root, &symbol, lang).await?;
-                    (f, note.into_iter().collect::<Vec<_>>())
+                    (f, note.into_iter().collect::<Vec<_>>(), candidates)
                 } else {
-                    (file_arg.to_string(), Vec::new())
+                    (file_arg.to_string(), Vec::new(), None)
                 };
                 let (report, mut warnings) =
                     crate::edit_context::collect(self, root, &file, &symbol, lang).await?;
@@ -10446,6 +11504,8 @@ impl Supervisor {
                     serde_json::to_value(report).map_err(|e| ToolError::Serialize(e.into()))?;
                 // bd serena-rust-e0hi/8vo9：callers 空 + 语义未证就绪 → 降级警示字段。
                 attach_warning(&mut value, &warnings);
+                // ADR-0015 disclose 档多候选同构候选（additive）。
+                attach_candidates(&mut value, resolve_candidates.as_ref());
                 Ok(value)
             }
             "repo-map" => {
@@ -10474,20 +11534,19 @@ impl Supervisor {
                 let pos_hint = optional_pos_hint(args)?;
                 // S3 拒写闸（bd serena-rust-5n5z③）+ S1 基线：文件已破损（确认
                 // 快照含 error）→ 拒写，防按破损 documentSymbol range 吞符号。
-                let baseline = self.pre_write_diag_gate(root, &file, lang).await?;
+                let ws = self.begin_write_diag(root, &file, lang, true).await?;
                 let note = self
                     .tool_replace_body(root, &file, &symbol, &new_body, lang, pos_hint)
                     .await?;
-                let (diag, errs_total, errs_new) = self
-                    .post_diag_for_write_consumed(root, &file, lang, baseline.as_ref())
-                    .await;
+                let rep = self.finish_write_diag(root, &file, lang, &ws).await;
+                let diag = rep.snapshot.clone();
                 let mut value = serde_json::json!({
                     "applied": true,
                     "file": file,
                     "symbol": symbol,
                     "post_write_diagnostics": diag,
                 });
-                attach_diag_counts(&mut value, errs_total, errs_new);
+                rep.attach(&mut value);
                 // vqdg：回退命中说明 attach 到响应 warning（禁静默猜）。
                 attach_warning(&mut value, &note.into_iter().collect::<Vec<_>>());
                 Ok(value)
@@ -10504,7 +11563,7 @@ impl Supervisor {
                     .get("residual_scan_timeout_ms")
                     .and_then(|v| v.as_u64())
                     .map(std::time::Duration::from_millis);
-                serde_json::to_value(
+                let mut value = serde_json::to_value(
                     self.tool_rename_symbol(
                         root,
                         &file,
@@ -10517,7 +11576,9 @@ impl Supervisor {
                     )
                     .await?,
                 )
-                .map_err(|e| ToolError::Serialize(e.into()))
+                .map_err(|e| ToolError::Serialize(e.into()))?;
+                attach_scope_field(&mut value, self.write_scope_of(root, &file));
+                Ok(value)
             }
             "read-file" => {
                 let file = required_file(args)?;
@@ -10648,7 +11709,14 @@ impl Supervisor {
                 let (hits, raw_snip) = self
                     .tool_referencing_symbols(root, &file, line, col, lang)
                     .await?;
-                let empty = hits.is_empty();
+                // ADR-0016 #6：零引用按 refs_excluding_self_empty 判（hits 已由
+                // ref_tools drop_self_reference 剔除定义点）；统计落 wire 供消费者复核。
+                let hit_locs: Vec<(&str, u32, u32)> = hits
+                    .iter()
+                    .map(|h| (h.file.as_str(), h.line, h.col))
+                    .collect();
+                let stats = zero_ref_stats(&hit_locs, &normalize_query_file(root, &file), line);
+                let empty = stats.refs_excluding_self_empty;
                 let grouped = args
                     .get("grouped")
                     .and_then(|v| v.as_bool())
@@ -10679,23 +11747,24 @@ impl Supervisor {
                     Vec::new()
                 };
                 attach_warning(&mut value, &ws);
-                // bd serena-rust-vzrx.7 + d66s：空结果必标 degraded——语义未就绪
+                // bd serena-rust-vzrx.7 + d66s：零引用必标 degraded——语义未就绪
                 // → semantic-pending（warmup 双字段）；语义已证 → semantic-only
                 // （孤儿文件不在语义引用图，零引用 ≠ 文本零出现，建议 search 复核）。
                 if let Some(d) = self.referencing_degraded(root, empty) {
                     attach_degraded(&mut value, d);
                 }
+                attach_zero_ref_stats(&mut value, stats);
                 Ok(value)
             }
             "find-referencing-code-snippets" => {
                 // O3：`symbol` 直查 —— 符号名解析为 (file, line, col)（LSP 0-based），
                 // 与位置参数路径同基线；命中多个时附 warning 提示用了哪个。
-                let (file, line, col, resolution_note) =
+                let (file, line, col, resolution_note, resolution_candidates) =
                     match args.get("symbol").and_then(|v| v.as_str()) {
                         Some(name) => self.resolve_symbol_position(root, name, lang).await?,
                         None => {
                             let (f, l, c) = required_position(args)?;
-                            (f, l, c, None)
+                            (f, l, c, None, None)
                         }
                     };
                 let context_lines = args
@@ -10714,7 +11783,14 @@ impl Supervisor {
                         lang,
                     )
                     .await?;
-                let empty = hits.is_empty();
+                // ADR-0016 #6：cqns 命中集含定义点自身（bd gqyp rework；不剔除条目）——
+                // 零引用按 refs_excluding_self_empty 判（仅定义行命中 = 零引用）。
+                let hit_locs: Vec<(&str, u32, u32)> = hits
+                    .iter()
+                    .map(|h| (h.file.as_str(), h.line, h.col))
+                    .collect();
+                let stats = zero_ref_stats(&hit_locs, &normalize_query_file(root, &file), line);
+                let empty = stats.refs_excluding_self_empty;
                 let mut value = ref_snippet_hits_envelope(&hits, compact);
                 // bd 8ft：命中顶到 max_results 上限 → `truncated:true`（wire 新字段，
                 // 仅截断发生时出现）。
@@ -10742,12 +11818,15 @@ impl Supervisor {
                     ws.push(note);
                 }
                 attach_warning(&mut value, &ws);
-                // bd serena-rust-vzrx.7 + d66s：空结果必标 degraded——语义未就绪
+                // ADR-0015 disclose 档多候选同构候选（additive）。
+                attach_candidates(&mut value, resolution_candidates.as_ref());
+                // bd serena-rust-vzrx.7 + d66s：零引用必标 degraded——语义未就绪
                 // → semantic-pending（warmup 双字段）；语义已证 → semantic-only
                 // （孤儿文件不在语义引用图，零引用 ≠ 文本零出现，建议 search 复核）。
                 if let Some(d) = self.referencing_degraded(root, empty) {
                     attach_degraded(&mut value, d);
                 }
+                attach_zero_ref_stats(&mut value, stats);
                 Ok(value)
             }
             "replace-text-in-symbol" => {
@@ -10775,7 +11854,7 @@ impl Supervisor {
                     .to_owned();
                 // S3 拒写闸（bd serena-rust-5n5z③）+ S1 基线：符号体 needle 检索
                 // 依赖破损后不可信的符号 range，文件已破损 → 拒写。
-                let baseline = self.pre_write_diag_gate(root, &file, lang).await?;
+                let ws = self.begin_write_diag(root, &file, lang, true).await?;
                 let note = self
                     .tool_edit_replace_text(
                         root,
@@ -10787,16 +11866,15 @@ impl Supervisor {
                         optional_pos_hint(args)?,
                     )
                     .await?;
-                let (diag, errs_total, errs_new) = self
-                    .post_diag_for_write_consumed(root, &file, lang, baseline.as_ref())
-                    .await;
+                let rep = self.finish_write_diag(root, &file, lang, &ws).await;
+                let diag = rep.snapshot.clone();
                 let mut value = serde_json::json!({
                     "applied": true,
                     "file": file,
                     "symbol": symbol,
                     "post_write_diagnostics": diag,
                 });
-                attach_diag_counts(&mut value, errs_total, errs_new);
+                rep.attach(&mut value);
                 attach_warning(&mut value, &note.into_iter().collect::<Vec<_>>());
                 Ok(value)
             }
@@ -10809,7 +11887,7 @@ impl Supervisor {
                     .unwrap_or(true);
                 // S3 拒写闸（bd serena-rust-5n5z③）+ S1 基线：锚符号 range 在破损
                 // 文件上不可信，文件已破损 → 拒写。
-                let baseline = self.pre_write_diag_gate(root, &file, lang).await?;
+                let ws = self.begin_write_diag(root, &file, lang, true).await?;
                 let ((end_line, end_col), note) = self
                     .tool_edit_insert_after_symbol(
                         root,
@@ -10821,15 +11899,14 @@ impl Supervisor {
                         optional_pos_hint(args)?,
                     )
                     .await?;
-                let (diag, errs_total, errs_new) = self
-                    .post_diag_for_write_consumed(root, &file, lang, baseline.as_ref())
-                    .await;
+                let rep = self.finish_write_diag(root, &file, lang, &ws).await;
+                let diag = rep.snapshot.clone();
                 let mut value = serde_json::json!({
                     "end_line": end_line,
                     "end_col": end_col,
                     "post_write_diagnostics": diag,
                 });
-                attach_diag_counts(&mut value, errs_total, errs_new);
+                rep.attach(&mut value);
                 attach_warning(&mut value, &note.into_iter().collect::<Vec<_>>());
                 Ok(value)
             }
@@ -10842,7 +11919,7 @@ impl Supervisor {
                     .unwrap_or(true);
                 // S3 拒写闸（bd serena-rust-5n5z③）+ S1 基线：锚符号 range 在破损
                 // 文件上不可信，文件已破损 → 拒写。
-                let baseline = self.pre_write_diag_gate(root, &file, lang).await?;
+                let ws = self.begin_write_diag(root, &file, lang, true).await?;
                 let ((end_line, end_col), note) = self
                     .tool_edit_insert_before_symbol(
                         root,
@@ -10854,15 +11931,14 @@ impl Supervisor {
                         optional_pos_hint(args)?,
                     )
                     .await?;
-                let (diag, errs_total, errs_new) = self
-                    .post_diag_for_write_consumed(root, &file, lang, baseline.as_ref())
-                    .await;
+                let rep = self.finish_write_diag(root, &file, lang, &ws).await;
+                let diag = rep.snapshot.clone();
                 let mut value = serde_json::json!({
                     "end_line": end_line,
                     "end_col": end_col,
                     "post_write_diagnostics": diag,
                 });
-                attach_diag_counts(&mut value, errs_total, errs_new);
+                rep.attach(&mut value);
                 attach_warning(&mut value, &note.into_iter().collect::<Vec<_>>());
                 Ok(value)
             }
@@ -10889,7 +11965,7 @@ impl Supervisor {
                     })? as u32;
                 // S3 拒写闸（bd serena-rust-5n5z③）+ S1 基线：符号体切片在破损
                 // 文件上不可信，文件已破损 → 拒写。
-                let baseline = self.pre_write_diag_gate(root, &file, lang).await?;
+                let ws = self.begin_write_diag(root, &file, lang, true).await?;
                 let note = self
                     .tool_edit_delete_text(
                         root,
@@ -10901,16 +11977,15 @@ impl Supervisor {
                         optional_pos_hint(args)?,
                     )
                     .await?;
-                let (diag, errs_total, errs_new) = self
-                    .post_diag_for_write_consumed(root, &file, lang, baseline.as_ref())
-                    .await;
+                let rep = self.finish_write_diag(root, &file, lang, &ws).await;
+                let diag = rep.snapshot.clone();
                 let mut value = serde_json::json!({
                     "applied": true,
                     "file": file,
                     "symbol": symbol,
                     "post_write_diagnostics": diag,
                 });
-                attach_diag_counts(&mut value, errs_total, errs_new);
+                rep.attach(&mut value);
                 attach_warning(&mut value, &note.into_iter().collect::<Vec<_>>());
                 Ok(value)
             }
@@ -10918,7 +11993,7 @@ impl Supervisor {
                 let (file, symbol) = required_symbol_body_args(args)?;
                 // S3 拒写闸（bd serena-rust-5n5z③）+ S1 基线：documentSymbol 定位
                 // 在破损文件上不可信，文件已破损 → 拒删。
-                let baseline = self.pre_write_diag_gate(root, &file, lang).await?;
+                let ws = self.begin_write_diag(root, &file, lang, true).await?;
                 let mut value = serde_json::to_value(
                     self.tool_safe_delete_symbol(root, &file, &symbol, lang)
                         .await?,
@@ -10926,13 +12001,12 @@ impl Supervisor {
                 .map_err(|e| ToolError::Serialize(e.into()))?;
                 // F2: 写完后挂诊断。`SafeDeleteReport` 不含 `file` 字段，
                 // 直接读 args 拿到 file（required_symbol_body_args 已保证存在）。
-                let (diag, errs_total, errs_new) = self
-                    .post_diag_for_write_consumed(root, &file, lang, baseline.as_ref())
-                    .await;
+                let rep = self.finish_write_diag(root, &file, lang, &ws).await;
+                let diag = rep.snapshot.clone();
                 if let Some(obj) = value.as_object_mut() {
                     obj.insert("post_write_diagnostics".into(), serde_json::json!(diag));
                 }
-                attach_diag_counts(&mut value, errs_total, errs_new);
+                rep.attach(&mut value);
                 Ok(value)
             }
             "insert-at-line" => {
@@ -10953,7 +12027,7 @@ impl Supervisor {
                 // v5.3 P2-1：rust 无 Cargo 场景行级写同受 warmup 预算（见
                 // rust_line_write_budget），超预算结构化降级而非静默超时。
                 // S1 基线：行级编辑是破损文件的修复路径，不设 S3 闸（bd 5n5z③）。
-                let baseline = self.write_diag_baseline(root, &file, lang).await;
+                let ws = self.begin_write_diag(root, &file, lang, false).await?;
                 // 预算门只包工具本体；诊断消费在门外——预算超时的降级信封原样
                 // 透传，写已发生的路径绝不被诊断等待改判 applied:false。
                 let mut value = self
@@ -10977,13 +12051,12 @@ impl Supervisor {
                 if value.get("degraded").is_some() {
                     return Ok(value);
                 }
-                let (diag, errs_total, errs_new) = self
-                    .post_diag_for_write_consumed(root, &file, lang, baseline.as_ref())
-                    .await;
+                let rep = self.finish_write_diag(root, &file, lang, &ws).await;
+                let diag = rep.snapshot.clone();
                 if let Some(obj) = value.as_object_mut() {
                     obj.insert("post_write_diagnostics".into(), diag);
                 }
-                attach_diag_counts(&mut value, errs_total, errs_new);
+                rep.attach(&mut value);
                 Ok(value)
             }
             "replace-lines" => {
@@ -10996,7 +12069,7 @@ impl Supervisor {
                     })?
                     .to_owned();
                 // S1 基线：行级编辑是破损文件的修复路径，不设 S3 闸（bd 5n5z③）。
-                let baseline = self.write_diag_baseline(root, &file, lang).await;
+                let ws = self.begin_write_diag(root, &file, lang, false).await?;
                 // 预算门只包工具本体；诊断消费在门外——预算超时的降级信封原样
                 // 透传，写已发生的路径绝不被诊断等待改判 applied:false。
                 let mut value = self
@@ -11020,19 +12093,18 @@ impl Supervisor {
                 if value.get("degraded").is_some() {
                     return Ok(value);
                 }
-                let (diag, errs_total, errs_new) = self
-                    .post_diag_for_write_consumed(root, &file, lang, baseline.as_ref())
-                    .await;
+                let rep = self.finish_write_diag(root, &file, lang, &ws).await;
+                let diag = rep.snapshot.clone();
                 if let Some(obj) = value.as_object_mut() {
                     obj.insert("post_write_diagnostics".into(), diag);
                 }
-                attach_diag_counts(&mut value, errs_total, errs_new);
+                rep.attach(&mut value);
                 Ok(value)
             }
             "delete-lines" => {
                 let (file, start_line, end_line) = required_line_range(args)?;
                 // S1 基线：行级编辑是破损文件的修复路径，不设 S3 闸（bd 5n5z③）。
-                let baseline = self.write_diag_baseline(root, &file, lang).await;
+                let ws = self.begin_write_diag(root, &file, lang, false).await?;
                 // 预算门只包工具本体；诊断消费在门外——预算超时的降级信封原样
                 // 透传，写已发生的路径绝不被诊断等待改判 applied:false。
                 let mut value = self
@@ -11055,13 +12127,12 @@ impl Supervisor {
                 if value.get("degraded").is_some() {
                     return Ok(value);
                 }
-                let (diag, errs_total, errs_new) = self
-                    .post_diag_for_write_consumed(root, &file, lang, baseline.as_ref())
-                    .await;
+                let rep = self.finish_write_diag(root, &file, lang, &ws).await;
+                let diag = rep.snapshot.clone();
                 if let Some(obj) = value.as_object_mut() {
                     obj.insert("post_write_diagnostics".into(), diag);
                 }
-                attach_diag_counts(&mut value, errs_total, errs_new);
+                rep.attach(&mut value);
                 Ok(value)
             }
             // 内容寻址编辑（omp edit 语义吸收，bd serena-rust-294o）：不依赖符号
@@ -11092,7 +12163,7 @@ impl Supervisor {
                     .unwrap_or(false);
                 // S1 基线 + 预算门只包工具本体；诊断消费在门外（与 replace-lines 同形
                 // ——预算超时的降级信封原样透传，写已发生的路径绝不被诊断等待改判）。
-                let baseline = self.write_diag_baseline(root, &file, lang).await;
+                let ws = self.begin_write_diag(root, &file, lang, false).await?;
                 let mut value = self
                     .rust_line_write_budget("fuzzy-edit", root, lang, &file, async {
                         let replacements = self
@@ -11117,13 +12188,12 @@ impl Supervisor {
                 if value.get("degraded").is_some() {
                     return Ok(value);
                 }
-                let (diag, errs_total, errs_new) = self
-                    .post_diag_for_write_consumed(root, &file, lang, baseline.as_ref())
-                    .await;
+                let rep = self.finish_write_diag(root, &file, lang, &ws).await;
+                let diag = rep.snapshot.clone();
                 if let Some(obj) = value.as_object_mut() {
                     obj.insert("post_write_diagnostics".into(), diag);
                 }
-                attach_diag_counts(&mut value, errs_total, errs_new);
+                rep.attach(&mut value);
                 Ok(value)
             }
             // ==== IDE undo/redo（事务版快照栈）====
@@ -11210,7 +12280,10 @@ impl Supervisor {
                 let report = self
                     .tool_create_text_file(root, file, content, lang)
                     .await?;
-                serde_json::to_value(report).map_err(|e| ToolError::Serialize(e.into()))
+                let mut value =
+                    serde_json::to_value(report).map_err(|e| ToolError::Serialize(e.into()))?;
+                attach_scope_field(&mut value, self.write_scope_of(root, file));
+                Ok(value)
             }
             other => Err(ToolError::BadArgs {
                 detail: format!("unknown tool: {other}"),
@@ -11276,10 +12349,10 @@ impl Supervisor {
         {
             apply_compress(&mut value);
         }
-        // bd 2rxp：出站 uri 统一形态（file:///C:/ 大写盘符、%3A 解码）——同一文件
-        // 跨工具两种 uri 字符串（overview file:///C:/ vs refs file:///c%3A/）会让
-        // 按 uri 分组/去重的 AI 消费者算重。入站方向（LS 推送小写盘符）不动。
-        normalize_output_uris(&mut value);
+        // ADR-0016 #7 + bd serena-rust-3exc + bd serena-rust-xr4n：统一出站成型层 ——
+        // 位置基准 1-based + SymbolKind 单一词表（LSP PascalCase）+ 文件标识主键 =
+        // 相对项目根路径（正斜杠 `/`）；内部 LSP 0-based / 数值 kind / file:// URI 不出站。
+        wire_pos::normalize_output_for_root(tool, &mut value, Some(root));
         Ok(value)
     }
 }
@@ -11397,36 +12470,6 @@ fn union_locations(primary: Vec<Location>, secondary: Vec<Location>) -> Vec<Loca
     out
 }
 
-/// 递归在 Nested documentSymbol 里找第一个 name == `symbol` 的 range。
-/// Flat 形态（SymbolInformation）不含子符号，这里只处理 Nested —— clangd/mock_ls 都是 Nested。
-/// `None`（LS 对未就绪/未加载文档返 `null`）视为未找到。
-///
-/// 匹配键 = per-LS 归一后的 LS 名（↖ mirror 上游归一命名空间寻址——erlang
-/// "create_user#2"、lua "M.foo"→"foo"；`lang` 见 `flatten_symbols` 注）。
-fn find_symbol_range(
-    resp: Option<&DocumentSymbolResponse>,
-    symbol: &str,
-    lang: &str,
-) -> Option<lsp_types::Range> {
-    fn walk(items: &[DocumentSymbol], symbol: &str, lang: &str) -> Option<lsp_types::Range> {
-        for it in items {
-            if symbol_quirks::normalize_symbol_name(lang, &it.name, it.kind) == symbol {
-                return Some(it.range);
-            }
-            if let Some(children) = it.children.as_ref()
-                && let Some(r) = walk(children, symbol, lang)
-            {
-                return Some(r);
-            }
-        }
-        None
-    }
-    match resp? {
-        DocumentSymbolResponse::Nested(items) => walk(items, symbol, lang),
-        DocumentSymbolResponse::Flat(_) => None,
-    }
-}
-
 /// 读盘 + 按 LSP range 切符号体（tool_symbol_body 缓存命中/miss 两路共用）。
 /// `enc` 来自 session 协商（bd 0pgr W1：硬编码 Utf16 令中文行在 utf-8 协商下错位）。
 async fn read_and_slice(
@@ -11454,41 +12497,48 @@ async fn read_and_slice(
     })
 }
 
-/// vqdg：`Resolved` → body 切片 + 回退说明。歧义 = BAD_ARGS 列候选（禁静默猜）；
+/// ADR-0015 统一寻址结果 → body 切片 + 回退/披露说明。唯一精确命中三附加字段
+/// 均 None（wire 零变化）；disclose 多候选取首个继续 + warning + candidates；
 /// 未命中 = 原 not found 文案（精确名路径错误逐字节不变）。
 async fn symbol_body_hit_from(
-    resolved: symbol_fallback::Resolved,
+    resolution: symbol_fallback::Resolution,
     symbol: &str,
     path: &Path,
     file: &str,
     enc: OffsetEncoding,
-    candidates: Option<Vec<SymbolCandidate>>,
+    near: Option<Vec<SymbolCandidate>>,
 ) -> ToolResult<symbol_fallback::SymbolBodyHit> {
-    match resolved {
-        symbol_fallback::Resolved::Exact { range, .. } => Ok(symbol_fallback::SymbolBodyHit {
-            body: read_and_slice(path, file, range, enc).await?,
-            ls_name: None,
-            note: None,
-        }),
-        symbol_fallback::Resolved::Fallback {
-            range,
-            ls_name,
-            note,
-            ..
-        } => Ok(symbol_fallback::SymbolBodyHit {
-            body: read_and_slice(path, file, range, enc).await?,
-            ls_name: Some(ls_name),
-            note: Some(note),
-        }),
-        symbol_fallback::Resolved::Ambiguous { candidates } => Err(ToolError::BadArgs {
-            detail: format!(
-                "symbol `{symbol}` is ambiguous in {file}: {}; refine the symbol name",
-                candidates.join("; ")
-            ),
-        }),
-        symbol_fallback::Resolved::NotFound => Err(symbol_not_found(
+    match resolution {
+        symbol_fallback::Resolution::Unique {
+            hit,
+            warning,
+            disclosure,
+        } => {
+            let range = hit.range;
+            let ls_name = (hit.name != symbol).then(|| hit.name.clone());
+            let mut notes: Vec<String> = warning.into_iter().collect();
+            let candidates = disclosure.map(|d| {
+                notes.push(format!(
+                    "symbol `{symbol}` matched {} candidate(s); using first at {}:{} (1-based); candidates: {}",
+                    d.total,
+                    d.hits[0].range.start.line + 1,
+                    d.hits[0].range.start.character + 1,
+                    d.summary_file_line()
+                ));
+                d.candidates()
+            });
+            Ok(symbol_fallback::SymbolBodyHit {
+                body: read_and_slice(path, file, range, enc).await?,
+                range,
+                ls_name,
+                note: (!notes.is_empty()).then(|| notes.join("; ")),
+                candidates,
+            })
+        }
+        symbol_fallback::Resolution::Ambiguous { detail, .. } => Err(ToolError::BadArgs { detail }),
+        symbol_fallback::Resolution::NotFound => Err(symbol_not_found(
             format!("symbol `{symbol}` not found in {file}"),
-            candidates,
+            near,
         )),
     }
 }
@@ -11496,7 +12546,7 @@ async fn symbol_body_hit_from(
 /// 找符号的 `(range, selectionRange)`：range = 删除范围，selectionRange = 标识符
 /// 位置（references 锚点）。Flat 形态无 selectionRange，用 location.range 起点近似
 /// （SymbolInformation 的 location 即标识符所在位置）。
-/// 匹配键同 `find_symbol_range`（归一命名空间）。
+/// 匹配键同 `address_entries_from_response`（归一命名空间）。
 /// `None`（LS 对未就绪/未加载文档返 `null`）视为未找到。
 fn find_symbol_node(
     resp: Option<&DocumentSymbolResponse>,
@@ -11606,7 +12656,7 @@ fn parse_completion_item(raw: serde_json::Value) -> CompletionItemLite {
         .get("kind")
         .and_then(|v| v.as_i64())
         .map(map_completion_kind)
-        .unwrap_or_else(|| "other".to_owned());
+        .unwrap_or_else(|| "Other(0)".to_owned());
     let detail = raw
         .get("detail")
         .and_then(|v| v.as_str())
@@ -11664,42 +12714,15 @@ fn truncate_doc(s: String) -> String {
     }
 }
 
-/// LSP `CompletionItemKind` 整数 → 人类词。Unknown → "other"。
+/// LSP `CompletionItemKind` 整数 → 单一 LSP PascalCase 词表（bd xr4n）。
+/// Unknown → `"Other(0)"`。
 /// LSP spec kind 值见 `lsp_types::CompletionItemKind::*`（1..=25）。
 fn map_completion_kind(kind_num: i64) -> String {
-    use lsp_types::CompletionItemKind as K;
-    let k = match kind_num {
-        1 => K::TEXT,
-        2 => K::METHOD,
-        3 => K::FUNCTION,
-        4 => K::CONSTRUCTOR,
-        5 => K::FIELD,
-        6 => K::VARIABLE,
-        7 => K::CLASS,
-        8 => K::INTERFACE,
-        9 => K::MODULE,
-        10 => K::PROPERTY,
-        11 => K::UNIT,
-        12 => K::VALUE,
-        13 => K::ENUM,
-        14 => K::KEYWORD,
-        15 => K::SNIPPET,
-        16 => K::COLOR,
-        17 => K::FILE,
-        18 => K::REFERENCE,
-        19 => K::FOLDER,
-        20 => K::ENUM_MEMBER,
-        21 => K::CONSTANT,
-        22 => K::STRUCT,
-        23 => K::EVENT,
-        24 => K::OPERATOR,
-        25 => K::TYPE_PARAMETER,
-        _ => return "other".to_owned(),
-    };
-    // lsp_enum! 给出的常量名 "Text" / "Method" / ... 转小写。
-    // 形如 "EnumMember" → "enum_member"；"TypeParameter" → "type_parameter"。
-    // 用 Debug 拿名字最稳（spec 表与常量名一一对应）。
-    format!("{:?}", k).to_ascii_lowercase()
+    if (1..=25).contains(&kind_num) {
+        wire_pos::COMPLETION_KIND_VOCABULARY[(kind_num - 1) as usize].to_owned()
+    } else {
+        "Other(0)".to_owned()
+    }
 }
 /// bd edpi：原子写 io 错误分类。NotFound（os error 2/3：文件/路径不存在，典型 =
 /// 父目录缺失）不是写冲突——冲突语义是「盘上内容与预期不符，重读重试」，按
@@ -11996,7 +13019,7 @@ mod completion_tests {
         });
         let lite = parse_completion_item(raw);
         assert_eq!(lite.label, "printf");
-        assert_eq!(lite.kind, "function");
+        assert_eq!(lite.kind, "Function");
         assert_eq!(
             lite.detail.as_deref(),
             Some("int printf(const char *, ...)")
@@ -12014,14 +13037,16 @@ mod completion_tests {
         assert_eq!(lite.insert.as_deref(), Some("foo"));
     }
 
-    /// kind map：Function → "function"；Unknown → "other"。
+    /// kind map：LSP 线号 → PascalCase 单一词表；Unknown → "Other(0)"（bd xr4n）。
     #[test]
     fn kind_map_lowercases_lsp_enum_names() {
-        assert_eq!(map_completion_kind(3), "function");
-        assert_eq!(map_completion_kind(2), "method");
-        assert_eq!(map_completion_kind(6), "variable");
-        assert_eq!(map_completion_kind(14), "keyword");
-        assert_eq!(map_completion_kind(99), "other");
+        assert_eq!(map_completion_kind(3), "Function");
+        assert_eq!(map_completion_kind(2), "Method");
+        assert_eq!(map_completion_kind(6), "Variable");
+        assert_eq!(map_completion_kind(14), "Keyword");
+        assert_eq!(map_completion_kind(20), "EnumMember");
+        assert_eq!(map_completion_kind(25), "TypeParameter");
+        assert_eq!(map_completion_kind(99), "Other(0)");
     }
 
     /// doc 截断：> 200 char 截断 + "…"；≤ 200 char 原文。
@@ -12800,6 +13825,246 @@ mod pull_diagnostics_tests {
             );
             assert!(v2.get("diagnostics_errors_new").is_none());
         }
+
+        #[test]
+        fn write_gate_predicate_single_source_matches_function() {
+            use crate::{
+                DIAG_GATE_SKIPPED, DIAG_GATE_VERIFIED, DIAG_WAIT_REASONS, WRITE_GATE_PREDICATE,
+                WRITE_GATE_REJECT_REASON,
+            };
+            assert!(WRITE_GATE_PREDICATE.contains("pre_write_baseline"));
+            assert!(
+                WRITE_GATE_PREDICATE.contains("reject_reason=file_already_broken"),
+                "{WRITE_GATE_PREDICATE}"
+            );
+            assert!(
+                WRITE_GATE_PREDICATE.contains("post_write_new_errors=count_only_never_reject"),
+                "{WRITE_GATE_PREDICATE}"
+            );
+            let broken = snap(serde_json::json!(["[error] L1:1 E0001: boom"]), false);
+            let err = pre_write_syntax_gate_reject(&broken, "src/a.rs").expect("拒写");
+            let ToolError::BadArgsWithReason { reason, .. } = err else {
+                panic!("应为 BadArgsWithReason");
+            };
+            assert_eq!(reason, WRITE_GATE_REJECT_REASON, "函数与常量同源");
+            assert_eq!(DIAG_GATE_VERIFIED, "verified");
+            assert_eq!(DIAG_GATE_SKIPPED, "skipped_no_evidence");
+            for want in [
+                "confirmed",
+                "pull_fallback",
+                "baseline_timeout",
+                "push_window_timeout",
+            ] {
+                assert!(DIAG_WAIT_REASONS.contains(&want), "缺枚举值 {want}");
+            }
+        }
+
+        #[test]
+        fn write_diag_budget_short_iff_out_of_scope_or_proven_no_push() {
+            use crate::{DiagWaitBudget, WriteScope, write_diag_budget_decision};
+            assert_eq!(WriteScope::InCompileScope.as_str(), "in_compile_scope");
+            assert_eq!(
+                WriteScope::OutOfScopeGitignored.as_str(),
+                "out_of_scope:gitignored"
+            );
+            assert_eq!(WriteScope::OutOfScopeOrphan.as_str(), "out_of_scope:orphan");
+            assert_eq!(
+                WriteScope::OutOfScopeArtifact.as_str(),
+                "out_of_scope:artifact"
+            );
+            assert_eq!(WriteScope::Unknown.as_str(), "unknown");
+            for s in [
+                WriteScope::OutOfScopeGitignored,
+                WriteScope::OutOfScopeOrphan,
+                WriteScope::OutOfScopeArtifact,
+            ] {
+                assert_eq!(
+                    write_diag_budget_decision(s, true, false),
+                    DiagWaitBudget::Short("out_of_scope"),
+                    "范围外恒短窗"
+                );
+            }
+            assert_eq!(
+                write_diag_budget_decision(WriteScope::InCompileScope, false, false),
+                DiagWaitBudget::Short("no_diagnostic_provider"),
+                "无 diagnosticProvider → 短窗（bd 178e）"
+            );
+            assert_eq!(
+                write_diag_budget_decision(WriteScope::InCompileScope, false, true),
+                DiagWaitBudget::Short("no_push_evidence")
+            );
+            assert_eq!(
+                write_diag_budget_decision(WriteScope::InCompileScope, true, false),
+                DiagWaitBudget::Full,
+                "pull 支持保持既有确认语义"
+            );
+            assert_eq!(
+                write_diag_budget_decision(WriteScope::InCompileScope, true, true),
+                DiagWaitBudget::Full,
+                "pull 支持优先于无推送证明"
+            );
+            assert_eq!(
+                write_diag_budget_decision(WriteScope::Unknown, false, false),
+                DiagWaitBudget::Short("no_diagnostic_provider"),
+                "unknown scope 不阻断无 pull 短窗"
+            );
+        }
+
+        #[test]
+        fn diag_entry_confirms_empty_fresh_push_only_for_push_only_ls() {
+            use crate::diag_entry_confirms;
+            assert!(diag_entry_confirms(
+                Some(3),
+                Some(3),
+                true,
+                false,
+                false,
+                false
+            ));
+            assert!(!diag_entry_confirms(
+                Some(2),
+                Some(3),
+                true,
+                false,
+                false,
+                false
+            ));
+            // push-only LS（ver=None 且从未见 version）：新鲜空推送可确认（写后），
+            // 基线 accept_cached 可确认；写后仅旧缓存不可确认。
+            assert!(diag_entry_confirms(
+                None,
+                Some(1),
+                false,
+                false,
+                true,
+                false
+            ));
+            assert!(diag_entry_confirms(
+                None,
+                Some(1),
+                false,
+                false,
+                false,
+                true
+            ));
+            assert!(!diag_entry_confirms(
+                None,
+                Some(1),
+                false,
+                false,
+                false,
+                false
+            ));
+            // 有 version 纪律的 LS（RA）缺 version 推送永不可确认。
+            assert!(!diag_entry_confirms(None, Some(1), true, true, true, true));
+        }
+
+        #[test]
+        fn write_diag_report_attach_surfaces_scope_gate_and_wait() {
+            use crate::{DIAG_GATE_SKIPPED, DIAG_GATE_VERIFIED, WriteDiagReport, WriteScope};
+            let mut v = serde_json::json!({"applied": true, "file": "src/a.rs"});
+            WriteDiagReport {
+                snapshot: serde_json::json!({"items": [], "pending": true}),
+                errors_total: None,
+                errors_new: None,
+                wait_ms: 312,
+                wait_reason: "out_of_scope",
+                diag_gate: DIAG_GATE_SKIPPED,
+                scope: WriteScope::OutOfScopeGitignored,
+            }
+            .attach(&mut v);
+            assert_eq!(v["scope"], serde_json::json!("out_of_scope:gitignored"));
+            assert_eq!(v["diag_gate"], serde_json::json!(DIAG_GATE_SKIPPED));
+            assert_eq!(v["diag_wait_ms"], serde_json::json!(312));
+            assert_eq!(v["diag_wait_reason"], serde_json::json!("out_of_scope"));
+            let mut v2 = serde_json::json!({"applied": true});
+            WriteDiagReport {
+                snapshot: serde_json::json!({"items": ["[error] L1:1 E0001: x"], "pending": false}),
+                errors_total: Some(1),
+                errors_new: Some(1),
+                wait_ms: 120,
+                wait_reason: "confirmed",
+                diag_gate: DIAG_GATE_VERIFIED,
+                scope: WriteScope::InCompileScope,
+            }
+            .attach(&mut v2);
+            assert_eq!(v2["diagnostics_errors"], serde_json::json!(1));
+            assert_eq!(v2["diagnostics_errors_new"], serde_json::json!(1));
+            assert_eq!(v2["scope"], serde_json::json!("in_compile_scope"));
+            assert_eq!(v2["diag_gate"], serde_json::json!("verified"));
+        }
+
+        #[test]
+        fn classify_write_scope_separates_in_scope_from_artifact_gitignored_orphan_unknown() {
+            use crate::{WriteScope, classify_write_scope};
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::write(root.join(".gitignore"), "scratch/\ntarget/\n").unwrap();
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::create_dir_all(root.join("scratch")).unwrap();
+            std::fs::create_dir_all(root.join("target/debug")).unwrap();
+            std::fs::write(root.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+            std::fs::write(root.join("src/lib.rs"), "pub mod a;\n").unwrap();
+            std::fs::write(root.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+            std::fs::write(root.join("src/orphan.rs"), "pub fn o() {}\n").unwrap();
+            std::fs::write(root.join("scratch/x.rs"), "pub fn x() {}\n").unwrap();
+            std::fs::write(root.join("target/debug/out.rs"), "pub fn out() {}\n").unwrap();
+            assert_eq!(
+                classify_write_scope(root, "src/a.rs", false),
+                WriteScope::InCompileScope
+            );
+            assert_eq!(
+                classify_write_scope(root, "src/orphan.rs", false),
+                WriteScope::OutOfScopeOrphan
+            );
+            assert_eq!(
+                classify_write_scope(root, "scratch/x.rs", false),
+                WriteScope::OutOfScopeGitignored
+            );
+            assert_eq!(
+                classify_write_scope(root, "target/debug/out.rs", false),
+                WriteScope::OutOfScopeArtifact
+            );
+            assert_eq!(
+                classify_write_scope(root, "../outside.rs", false),
+                WriteScope::Unknown
+            );
+            assert_eq!(
+                classify_write_scope(root, "src/a.rs", true),
+                WriteScope::OutOfScopeOrphan,
+                "LS orphan 证据优先于路径静态判定"
+            );
+        }
+
+        #[test]
+        fn classify_write_scope_tsconfig_exclude_is_orphan() {
+            use crate::{WriteScope, classify_write_scope};
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::write(root.join(".gitignore"), "scratch/\n").unwrap();
+            std::fs::write(
+                root.join("tsconfig.json"),
+                "{\n  // comment\n  \"include\": [\"src\"],\n  \"exclude\": [\"src/orphan.ts\"],\n}\n",
+            )
+            .unwrap();
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::create_dir_all(root.join("scratch")).unwrap();
+            std::fs::write(root.join("src/a.ts"), "export const a = 1;\n").unwrap();
+            std::fs::write(root.join("src/orphan.ts"), "export const o = 1;\n").unwrap();
+            std::fs::write(root.join("scratch/notes.ts"), "export const n = 1;\n").unwrap();
+            assert_eq!(
+                classify_write_scope(root, "src/a.ts", false),
+                WriteScope::InCompileScope
+            );
+            assert_eq!(
+                classify_write_scope(root, "src/orphan.ts", false),
+                WriteScope::OutOfScopeOrphan
+            );
+            assert_eq!(
+                classify_write_scope(root, "scratch/notes.ts", false),
+                WriteScope::OutOfScopeGitignored
+            );
+        }
     }
 
     /// bd dmsm 纯函数锁：连续空 pending 的降级阈值（≥3 轮且 ≥10s）与报文形态。
@@ -13560,6 +14825,110 @@ mod symbol_cache_tests {
         assert_eq!(sup.referencing_degraded(root, false), None);
     }
 
+    /// ADR-0016 #6（bd w7ma）：零引用参照物单源——raw_hits_empty 与
+    /// refs_excluding_self_empty 分离；定义行自身命中不算引用；去重后计数。
+    #[test]
+    fn zero_ref_stats_distinguishes_raw_from_refs_excluding_self() {
+        // 仅定义行命中（cqns 含定义点，bd gqyp rework）：raw 非空、去重后 0。
+        let only_def = zero_ref_stats(&[("src/a.ts", 10, 5)], "src/a.ts", 10);
+        assert!(!only_def.raw_hits_empty, "raw 有一条定义行命中");
+        assert!(
+            only_def.refs_excluding_self_empty,
+            "definition-only = zero refs"
+        );
+        assert_eq!(only_def.refs_excluding_self_count, 0);
+
+        // 真引用（含同文件异行 / 异文件同号 / 重复点去重 / 同文件同行异列仍算定义行）。
+        let mixed = zero_ref_stats(
+            &[
+                ("src/a.ts", 10, 5),
+                ("src/a.ts", 10, 9),
+                ("src/a.ts", 20, 3),
+                ("src/a.ts", 20, 3),
+                ("src/b.ts", 10, 1),
+            ],
+            "src/a.ts",
+            10,
+        );
+        assert!(!mixed.raw_hits_empty);
+        assert!(!mixed.refs_excluding_self_empty);
+        assert_eq!(mixed.refs_excluding_self_count, 2, "去重后两条真引用");
+
+        // 路径归一：反斜杠/大小写/`./` 形式的定义点同样被排除。
+        let win = zero_ref_stats(
+            &[("src\\A.ts", 3, 0), ("./SRC/a.ts", 4, 0)],
+            &normalize_query_file(Path::new("Z:/p"), "src/a.ts"),
+            3,
+        );
+        assert_eq!(win.refs_excluding_self_count, 1, "定义行被排除，异行保留");
+
+        // 空响应：两个参照物都 true。
+        let empty = zero_ref_stats(&[], "src/a.ts", 10);
+        assert!(empty.raw_hits_empty && empty.refs_excluding_self_empty);
+        assert_eq!(empty.refs_excluding_self_count, 0);
+    }
+
+    /// ADR-0016 #6（bd w7ma）：仅定义行命中的 cqns 场景 —— degraded 按
+    /// refs_excluding_self_empty 判 → semantic-only + search 复核 warning，
+    /// wire 附 raw_hits_empty/refs_excluding_self_empty/refs_excluding_self_count。
+    #[tokio::test]
+    async fn cqns_definition_only_hit_carries_semantic_only_and_counts() {
+        let sup = Supervisor::direct().await.unwrap();
+        let root = Path::new("Z:/no/such/w7ma-cqns");
+        sup.mark_ls_started(root);
+        sup.mark_semantic_ready(root); // 语义已证就绪（wait-ready semantic 后）
+
+        let hits = vec![ref_tools::RefSnippetHit {
+            file: "src/a.ts".into(),
+            line: 10,
+            col: 5,
+            text: "export function applyTax(x: number) {}".into(),
+            snippet: String::new(),
+        }];
+        let hit_locs: Vec<(&str, u32, u32)> = hits
+            .iter()
+            .map(|h| (h.file.as_str(), h.line, h.col))
+            .collect();
+        let stats = zero_ref_stats(&hit_locs, &normalize_query_file(root, "src/a.ts"), 10);
+        assert!(stats.refs_excluding_self_empty);
+        let mut value = ref_snippet_hits_envelope(&hits, true);
+        let ws = sup.referencing_empty_warnings(root);
+        attach_warning(&mut value, &ws);
+        if let Some(d) = sup.referencing_degraded(root, stats.refs_excluding_self_empty) {
+            attach_degraded(&mut value, d);
+        }
+        attach_zero_ref_stats(&mut value, stats);
+
+        assert_eq!(value["raw_count"], serde_json::json!(1), "定义行条目仍在");
+        assert_eq!(value["raw_hits_empty"], serde_json::json!(false));
+        assert_eq!(value["refs_excluding_self_empty"], serde_json::json!(true));
+        assert_eq!(value["refs_excluding_self_count"], serde_json::json!(0));
+        assert_eq!(value["degraded"], serde_json::json!("semantic-only"));
+        let w = value["warning"].as_str().unwrap();
+        assert!(
+            w.contains("zero semantic references") && w.contains("`search"),
+            "{w}"
+        );
+    }
+
+    /// ADR-0016 #6：非 compact 裸数组升级为 {compact:false, items, ...统计}
+    /// （字段不因 --json 形态丢失；items 原样保留）。
+    #[test]
+    fn attach_zero_ref_stats_upgrades_bare_array() {
+        let mut v = serde_json::json!([{"file": "a.ts", "line": 1}]);
+        attach_zero_ref_stats(
+            &mut v,
+            ZeroRefStats {
+                raw_hits_empty: false,
+                refs_excluding_self_empty: false,
+                refs_excluding_self_count: 1,
+            },
+        );
+        assert_eq!(v["compact"], serde_json::json!(false));
+        assert_eq!(v["items"].as_array().unwrap().len(), 1);
+        assert_eq!(v["refs_excluding_self_count"], serde_json::json!(1));
+    }
+
     /// bd serena-rust-e0hi + vzrx.7：空 refs 的 compact envelope + 降级警示 +
     /// degraded/warmup 双字段 = AI 可分的 wire 形态（raw_count:0 不再裸奔）。
     #[test]
@@ -13605,6 +14974,7 @@ mod symbol_cache_tests {
             LsWarmup {
                 started: std::time::Instant::now() - LS_WARMUP_WINDOW - Duration::from_secs(1),
                 semantic_ok: false,
+                symbol_ok: false,
             },
         );
         assert!(sup.index_warming_warnings(stale_root).is_empty());
@@ -13669,19 +15039,20 @@ mod symbol_cache_tests {
             doc_symbol_cache_key(root, "b.rs", None),
             vec![mk("ensure_open", "file:///x/b.rs", 4, 2)],
         );
-        let (file, line, col, note) = sup
+        let (file, line, col, note, candidates) = sup
             .resolve_symbol_position(root, "ensure_open", None)
             .await
             .unwrap();
         assert_eq!((file.as_str(), line, col), ("b.rs", 4, 2));
         assert!(note.is_none(), "单命中不提示");
+        assert!(candidates.is_none(), "唯一命中无 candidates（wire 零变化）");
 
         // 多命中：同名精确 ×2（前缀 ×1 落选不计）→ 取 (file, line, col) 序首者 + note 报总数。
         sup.symbol_cache_put(
             doc_symbol_cache_key(root, "c.rs", None),
             vec![mk("ensure_open", "file:///x/c.rs", 1, 0)],
         );
-        let (file, _l, _c, note) = sup
+        let (file, _l, _c, note, candidates) = sup
             .resolve_symbol_position(root, "ensure_open", None)
             .await
             .unwrap();
@@ -13689,6 +15060,8 @@ mod symbol_cache_tests {
         let note = note.unwrap();
         assert!(note.contains("2 matches"), "note 应报所选层级总数: {note}");
         assert!(note.contains("b.rs:5"), "note 含 1-based 位置: {note}");
+        let candidates = candidates.expect("多命中 disclose 必带 candidates");
+        assert_eq!(candidates.len(), 2, "候选去重后与 total 同源");
 
         // 零命中：缓存无匹配 + fake root 的 wssym 兜底必败 → BadArgs rc=2。
         let err = sup
@@ -13755,7 +15128,7 @@ mod symbol_cache_tests {
                 container: Some("C".into()),
             }],
         );
-        let (file, line, col, note) = sup
+        let (file, line, col, note, _cands) = sup
             .resolve_symbol_position(root, "divide", None)
             .await
             .unwrap();
@@ -13792,7 +15165,7 @@ mod symbol_cache_tests {
         // "x/a.py" 排前当选 → Ok("ws?divide")；过滤后只能经 fallback 从 URI 派生
         // 真路径 → Windows（无盘符）相对 x/a.py、Unix 绝对 /x/a.py。
         let expected = if cfg!(windows) { "x/a.py" } else { "/x/a.py" };
-        let (file, line, col, _note) = sup
+        let (file, line, col, _note, _cands) = sup
             .resolve_symbol_position(root, "divide", None)
             .await
             .unwrap();
@@ -13855,7 +15228,7 @@ mod symbol_cache_tests {
             doc_symbol_cache_key(root, "b.py", None),
             vec![hit("User", SymbolKindTag::Function)],
         );
-        let (_, _, _, note) = sup
+        let (_, _, _, note, candidates) = sup
             .resolve_symbol_position(root, "User", None)
             .await
             .unwrap();
@@ -13863,6 +15236,117 @@ mod symbol_cache_tests {
         assert!(note.contains("2 matches; using first"), "{note}");
         assert!(note.contains("User(Class) a.py:1"), "{note}");
         assert!(note.contains("User(Function) b.py:1"), "{note}");
+        let candidates = candidates.expect("ADR-0015 disclose 同构 candidates");
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].name, "User");
+        assert_eq!(candidates[0].start_line, 1, "候选坐标 1-based");
+    }
+
+    /// bd serena-rust-g300：docsym 缓存按 (root, file, stamp, lang) 多键并存时，
+    /// `--symbol` 候选聚合按身份 `(file, name, range.start, range.end)` 去重——
+    /// 同源重复不计入 total/candidates（note 候选数 = 去重后符号数）。
+    #[tokio::test]
+    async fn resolve_symbol_position_dedupes_multi_stamp_and_lang_tables() {
+        let sup = Supervisor::direct().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a.rs"), "pub fn total() {}\n").unwrap();
+        std::fs::write(root.join("b.rs"), "pub fn total() {}\n").unwrap();
+        let hit = |name: &str, uri: &str, line: u32| SymbolHit {
+            name: name.into(),
+            kind: SymbolKindTag::Function,
+            uri: uri.into(),
+            range: lsp_types::Range {
+                start: Position::new(line, 0),
+                end: Position::new(line, 18),
+            },
+            selection_range: None,
+            container: None,
+        };
+        let a_hit = hit("total", "file:///a.rs", 0);
+        // 同文件三个缓存表并存：旧 stamp（None lang）+ 新 stamp（None）+ 显式 --lang rust。
+        sup.symbol_cache_put(
+            (
+                root.to_path_buf(),
+                "a.rs".to_string(),
+                Some((SystemTime::UNIX_EPOCH, 1)),
+                None,
+            ),
+            vec![a_hit.clone()],
+        );
+        sup.symbol_cache_put(doc_symbol_cache_key(root, "a.rs", None), vec![a_hit]);
+        sup.symbol_cache_put(
+            doc_symbol_cache_key(root, "a.rs", Some("rust")),
+            vec![hit("total", "file:///a.rs", 0)],
+        );
+        // 只有跨表重复项：去重后唯一 → 无 note / 无 candidates（零变化）。
+        let (file, _l, _c, note, candidates) = sup
+            .resolve_symbol_position(root, "total", None)
+            .await
+            .unwrap();
+        assert_eq!(file, "a.rs");
+        assert!(note.is_none(), "去重后唯一命中不得出歧义 note: {note:?}");
+        assert!(candidates.is_none());
+
+        // 追加第二个真实符号 → 去重后 2 个候选（不是 4 个），total 与 candidates 同源。
+        sup.symbol_cache_put(
+            doc_symbol_cache_key(root, "b.rs", None),
+            vec![hit("total", "file:///b.rs", 0)],
+        );
+        let (_file, _l, _c, note, candidates) = sup
+            .resolve_symbol_position(root, "total", None)
+            .await
+            .unwrap();
+        let note = note.expect("双符号歧义 note");
+        assert!(note.contains("2 matches; using first"), "{note}");
+        let candidates = candidates.expect("candidates");
+        assert_eq!(
+            candidates.len(),
+            2,
+            "跨表重复去重后计数一致: {candidates:?}"
+        );
+    }
+
+    /// bd serena-rust-qfid：symbol-body 读路径多候选 = disclose（取首个继续 +
+    /// warning + 同构 candidates），不再静默择一。
+    #[tokio::test]
+    async fn symbol_body_discloses_multiple_candidates() {
+        let sup = Supervisor::direct().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("a.rs"),
+            "pub fn total() -> i32 {\n    1\n}\n\npub fn total() -> i32 {\n    2\n}\n",
+        )
+        .unwrap();
+        let hit = |line: u32| SymbolHit {
+            name: "total".into(),
+            kind: SymbolKindTag::Function,
+            uri: "file:///a.rs".into(),
+            range: lsp_types::Range {
+                start: Position::new(line, 0),
+                end: Position::new(line + 2, 1),
+            },
+            selection_range: None,
+            container: None,
+        };
+        sup.symbol_cache_put(
+            doc_symbol_cache_key(root, "a.rs", None),
+            vec![hit(0), hit(4)],
+        );
+        let got = sup
+            .tool_symbol_body_with_note(root, "a.rs", "total", None)
+            .await
+            .unwrap();
+        assert!(got.body.contains('1'), "取首个候选: {:?}", got.body);
+        let note = got.note.expect("多候选必带 warning 说明");
+        assert!(note.contains("2 candidate(s)"), "{note}");
+        assert!(note.contains("using first"), "{note}");
+        let cands = got.candidates.expect("多候选必带同构 candidates");
+        assert_eq!(cands.len(), 2);
+        assert_eq!(cands[0].start_line, 1, "1-based");
+        assert_eq!(cands[1].start_line, 5, "1-based");
+        assert_eq!(cands[0].name, "total");
     }
 
     /// bd serena-rust-gqyp：名字精化的换算约定——整词匹配、UTF-16 col、找不到回退。
@@ -15496,27 +16980,35 @@ mod timeout_resolution_tests {
     }
 
     #[test]
-    fn classify_find_symbol_degraded_covers_timeout_and_error_paths() {
-        assert_eq!(classify_find_symbol_degraded(0, 0, false), None);
-        assert_eq!(classify_find_symbol_degraded(0, 0, true), None);
-        // 超时：空 = pending，有结果 = partial。
+    fn classify_find_symbol_degraded_covers_timeout_error_and_readiness_paths() {
+        // 本次正常答复：空只在符号索引层已证就绪（symbol_ok）时是权威空。
+        assert_eq!(classify_find_symbol_degraded(0, 0, false, true), None);
+        assert_eq!(classify_find_symbol_degraded(0, 0, true, false), None);
         assert_eq!(
-            classify_find_symbol_degraded(1, 0, false),
-            Some(Degraded::SemanticPending)
+            classify_find_symbol_degraded(0, 0, false, false),
+            Some(Degraded::SemanticPending),
+            "空 + symbol_ok 未证（如 semantic 档就绪后立刻查）= degraded"
         );
-        assert_eq!(
-            classify_find_symbol_degraded(1, 0, true),
-            Some(Degraded::Partial)
-        );
-        // 请求错误（冷启动窗口 LS 快速回错而非挂满预算）：空结果同样不可信。
-        assert_eq!(
-            classify_find_symbol_degraded(0, 2, false),
-            Some(Degraded::SemanticPending)
-        );
-        assert_eq!(
-            classify_find_symbol_degraded(0, 2, true),
-            Some(Degraded::Partial)
-        );
+        // 超时/请求错误（冷启动窗口 LS 快速回错而非挂满预算）：不管 symbol_ok
+        // 历史是否已证（绑本次查询），空 = pending，有结果 = partial。
+        for symbol_ok in [false, true] {
+            assert_eq!(
+                classify_find_symbol_degraded(1, 0, false, symbol_ok),
+                Some(Degraded::SemanticPending)
+            );
+            assert_eq!(
+                classify_find_symbol_degraded(1, 0, true, symbol_ok),
+                Some(Degraded::Partial)
+            );
+            assert_eq!(
+                classify_find_symbol_degraded(0, 2, false, symbol_ok),
+                Some(Degraded::SemanticPending)
+            );
+            assert_eq!(
+                classify_find_symbol_degraded(0, 2, true, symbol_ok),
+                Some(Degraded::Partial)
+            );
+        }
     }
 
     #[test]
@@ -15865,7 +17357,7 @@ mod compact_locations_tests {
             truncated: Some("1 of 23".into()),
             items: vec![CompletionItemLite {
                 label: "add".into(),
-                kind: "function".into(),
+                kind: "Function".into(),
                 detail: Some("fn add(a: i32, b: i32) -> i32".into()),
                 insert: Some("add".into()),
                 doc: Some("adds two numbers".into()),
@@ -15879,7 +17371,7 @@ mod compact_locations_tests {
         assert_eq!(v["truncated"], serde_json::json!("1 of 23"));
         let item = &v["items"][0];
         assert_eq!(item["label"], serde_json::json!("add"));
-        assert_eq!(item["kind"], serde_json::json!("function"));
+        assert_eq!(item["kind"], serde_json::json!("Function"));
         assert_eq!(
             item["detail"],
             serde_json::json!("fn add(a: i32, b: i32) -> i32")
@@ -15904,7 +17396,7 @@ mod compact_locations_tests {
             truncated: None,
             items: vec![CompletionItemLite {
                 label: "HashMap".into(),
-                kind: "class".into(),
+                kind: "Class".into(),
                 detail: None,
                 insert: Some("std::collections::HashMap".into()),
                 doc: Some("docs".into()),
@@ -15957,17 +17449,29 @@ mod compact_locations_tests {
         assert!(pair[1].as_str().unwrap().ends_with("x.rs:1:1"));
     }
 
-    /// `_compact=false` 在 execute_tool 入口被透传到 envelope —— 至少一处走完整 +
-    /// `items[0]` 是 LSP Location（确保现有 wire 兼容）。
+    /// `_compact=false` 在 execute_tool 出站经 `wire_pos::normalize_output_for_root`
+    /// 统一成型：内部 `uri` 转为相对路径主键 `file`，位置 1-based（bd 3exc + bd xr4n）。
     #[test]
     fn locations_envelope_compact_false_preserves_wire_shape_for_ai_compat() {
         let locs = vec![loc("file:///D:/a.rs", 2, 3)];
-        let v = locations_envelope(&locs, false);
-        // 必须保留 `items[0].uri` + `items[0].range.start` 两个字段（与既有 wire 同步）
+        let mut v = locations_envelope(&locs, false);
+        // 内部 envelope 尚未出站，保留 LSP 原始 0-based 供成型层转换。
         assert!(v["items"][0]["uri"].is_string());
         assert_eq!(
             v["items"][0]["range"]["start"]["line"],
             serde_json::json!(2)
+        );
+        // dispatch_tool 出站成型后：file 相对路径主键（不再泄漏 uri）+ 1-based。
+        wire_pos::normalize_output_for_root("refs", &mut v, Some(std::path::Path::new("D:/")));
+        assert!(v["items"][0].get("uri").is_none(), "出站不得泄漏 uri: {v}");
+        assert_eq!(v["items"][0]["file"], serde_json::json!("a.rs"));
+        assert_eq!(
+            v["items"][0]["range"]["start"]["line"],
+            serde_json::json!(3)
+        );
+        assert_eq!(
+            v["items"][0]["range"]["start"]["character"],
+            serde_json::json!(4)
         );
     }
 }
@@ -16036,7 +17540,7 @@ mod search_symbol_tests {
 
     /// mock_ls 直连注入 lang="rust" 实例池位；返回 (sup, tempdir)。
     /// 缺 mock_ls 二进制 → None（skip，不计失败）—— 同 reclaim_idle_buffers_tests 约定。
-    async fn mock_sup_with_symbols() -> Option<(Supervisor, tempfile::TempDir)> {
+    pub(super) async fn mock_sup_with_symbols() -> Option<(Supervisor, tempfile::TempDir)> {
         let exe = find_mock_ls_for_search_tests()?;
         let child = Child::spawn(LaunchInfo {
             cmd: vec![OsString::from(exe)],
@@ -17168,8 +18672,13 @@ mod path_traversal_tests {
             panic!("应为 BAD_ARGS");
         };
         assert!(
-            detail.contains("unsupported extension .zzunsup99") && detail.contains("--lang"),
+            detail.contains("no language server covers .zzunsup99")
+                && detail.contains("ordinary file tools"),
             "{detail}"
+        );
+        assert!(
+            !detail.contains("--lang"),
+            "无 LS 覆盖不得建议 --lang: {detail}"
         );
         // 无扩展名文件保持原语义（file not supported），不误报扩展名。
         let err = resolve_lang_for_file("zznosuchname99", None).unwrap_err();
@@ -17976,9 +19485,9 @@ mod sweep_a1_unit_tests {
         o.kind = SymbolKindTag::Other(23);
         let s = overview_summary(&[f.clone(), f, m, o]);
         assert!(s.starts_with("4 symbol(s): "), "{s}");
-        assert!(s.contains("function×2"), "{s}");
-        assert!(s.contains("method×1"), "{s}");
-        assert!(s.contains("other(23)×1"), "{s}");
+        assert!(s.contains("Function×2"), "{s}");
+        assert!(s.contains("Method×1"), "{s}");
+        assert!(s.contains("Struct×1"), "{s}");
     }
 
     // ==== w2b5 ====
@@ -18662,24 +20171,20 @@ mod blindv4_unit_tests {
 
     #[test]
     fn output_uri_walker_touches_only_uri_fields() {
-        let mut v = serde_json::json!({
-            "items": [
-                {"uri": "file:///c%3A/Users/x/a.py", "line": 1},
-                {"targetUri": "file:///d:/y/b.py"},
-            ],
-            "uri": "file:///e:/top.py",
-            "note": "file:///c%3A/not_a_uri_field.py",
-            "nested": {"deep": [{"uri": "file:///f%3A/z.py"}]},
-        });
-        normalize_output_uris(&mut v);
-        assert_eq!(v["items"][0]["uri"], "file:///C:/Users/x/a.py", "{v}");
-        assert_eq!(v["items"][1]["targetUri"], "file:///D:/y/b.py", "{v}");
-        assert_eq!(v["uri"], "file:///E:/top.py", "{v}");
-        assert_eq!(
-            v["note"], "file:///c%3A/not_a_uri_field.py",
-            "非 uri 字段不动"
-        );
-        assert_eq!(v["nested"]["deep"][0]["uri"], "file:///F:/z.py", "{v}");
+        // bd xr4n：出站不再保留 uri/targetUri，统一在成型层转为相对项目根路径主键 file。
+        let root = std::path::Path::new("C:/Users/x");
+        let mut v = serde_json::json!([
+            {
+                "name": "f",
+                "kind": "Function",
+                "uri": "file:///c%3A/Users/x/a.py",
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 3 } }
+            }
+        ]);
+        wire_pos::normalize_output_for_root("overview", &mut v, Some(root));
+        assert!(v[0].get("uri").is_none(), "出站不得泄漏 uri: {v}");
+        assert_eq!(v[0]["file"], "a.py");
+        assert_eq!(v[0]["kind"], "Function");
     }
 }
 
@@ -18925,11 +20430,16 @@ mod diag_cache_bound_tests {
         let version_seen: std::sync::Arc<Mutex<HashMap<(PathBuf, String), bool>>> =
             std::sync::Arc::new(Mutex::new(HashMap::new()));
         let generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let push_seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let last_push: std::sync::Arc<Mutex<HashMap<(PathBuf, String), u64>>> =
+            std::sync::Arc::new(Mutex::new(HashMap::new()));
         let handler = make_diag_handler(
             root,
             std::sync::Arc::clone(&cache),
             std::sync::Arc::clone(&generation),
             std::sync::Arc::clone(&version_seen),
+            std::sync::Arc::clone(&push_seq),
+            std::sync::Arc::clone(&last_push),
         );
 
         let total = DIAG_CACHE_MAX_ENTRIES * 2 + 17;
@@ -18942,6 +20452,11 @@ mod diag_cache_bound_tests {
 
         let cache_len = cache.lock().unwrap().len();
         let seen_len = version_seen.lock().unwrap().len();
+        let last_push_len = last_push.lock().unwrap().len();
+        assert!(
+            last_push_len <= DIAG_CACHE_MAX_ENTRIES,
+            "last_push 无界：{last_push_len} 条 > {DIAG_CACHE_MAX_ENTRIES}"
+        );
         assert!(
             cache_len <= DIAG_CACHE_MAX_ENTRIES,
             "diag_cache 无界（perf-P2-1）：{cache_len} 条 > {DIAG_CACHE_MAX_ENTRIES}"
@@ -19086,6 +20601,76 @@ mod fix_p0_routing_classify_tests {
             .lock()
             .unwrap()
             .insert(key, std::time::Instant::now());
+    }
+
+    /// ADR-0016 #4/#5（bd 0w42）：wait-ready --stage semantic 就绪（hover 成功 →
+    /// semantic_ok）后 find-symbol 空仍带 degraded（symbol_ok 未证）。mock LS 对
+    /// workspace/symbol 回 null 会被判请求错误；清洁空答复的 symbol_ok 门由纯函数
+    /// 分类器锁定（`classify_find_symbol_degraded_covers_...`），真机 fixture 另验。
+    #[tokio::test]
+    async fn find_symbol_empty_after_semantic_ready_stays_degraded() {
+        let sup = Supervisor::direct().await.expect("Supervisor::direct");
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"w7ma_ready\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let session = mock_session(&[]).await;
+        inject(&sup, root, "mock", session);
+        // 语义档就绪证明（hover 成功）成立、符号索引层未证。
+        sup.mark_ls_started(root);
+        sup.mark_semantic_ready(root);
+        assert!(sup.semantic_ok(root) && !sup.symbol_ok(root));
+
+        let args = json!({"query": "zzz_no_such", "_compact": true});
+        let v = sup
+            .dispatch_tool("find-symbol", root, &args, Some("mock"))
+            .await
+            .expect("empty find-symbol is a success");
+        assert_eq!(v["degraded"], json!("semantic-pending"), "wire: {v}");
+        assert_eq!(v["warmup"]["stage"], json!("indexing"), "warmup: {v}");
+        assert!(
+            v.get("warning").and_then(|w| w.as_str()).is_some(),
+            "空结果必须带 warning: {v}"
+        );
+        // 自救文案自解释「符号索引档未就绪 → --stage symbol」。
+        let msg = symbol_layer_not_ready_message();
+        assert!(
+            msg.contains("wait-ready --stage symbol") && msg.contains("may not be ready"),
+            "自救 warning 文案: {msg}"
+        );
+    }
+
+    /// ADR-0016 #5（bd 0w42）：降级信号绑本次查询——此前已判就绪（semantic +
+    /// symbol 双证），本次 workspace/symbol 超时仍附 degraded（不管历史就绪）。
+    #[tokio::test]
+    async fn find_symbol_query_timeout_degrades_even_after_readiness_proven() {
+        let sup = Supervisor::direct().await.expect("Supervisor::direct");
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"w7ma_timeout\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let session = mock_session(&[("MOCK_LS_SILENT_METHODS", "workspace/symbol")]).await;
+        inject(&sup, root, "mock", session);
+        sup.mark_ls_started(root);
+        sup.mark_semantic_ready(root);
+        sup.mark_symbol_ready(root);
+
+        let args = json!({"query": "anything", "_warmup_ms": 1});
+        let v = sup
+            .execute_tool("find-symbol", &root.to_string_lossy(), args, Some("mock"))
+            .await
+            .expect("timeout degrades, never errors");
+        assert_eq!(
+            v["degraded"],
+            json!("semantic-pending"),
+            "本次超时恒附 degraded（就绪证明关不掉）: {v}"
+        );
     }
 
     /// P0-3 验收 (a)：mock LS 对 workspace/symbol 回 -32601 → find-symbol 归类
@@ -19485,5 +21070,262 @@ mod manifest_missing_hint_tests {
             manifest_missing_hint(dir.path()).is_none(),
             "csproj（含大写扩展名）在场必须抑制 hint"
         );
+    }
+}
+
+/// ADR-0016 #7（bd serena-rust-3exc）execute_tool 管线 fitness function：
+/// 用 `mock_ls` 跑通 `overview` / `overview(summary)` / `symbol-tree` /
+/// `containing-symbol` / `search`，断言同一 fixture 物理行号全链路输出 1-based，
+/// 且 `overview` 输出坐标经 1→0 入站归一直接喂给下游工具命中同一符号。
+#[cfg(test)]
+mod wire_pos_pipeline_fitness_tests {
+    use super::*;
+
+    fn collect_pos_nums(v: &serde_json::Value, path: &str, out: &mut Vec<(String, u64)>) {
+        match v {
+            serde_json::Value::Array(arr) => {
+                for (i, item) in arr.iter().enumerate() {
+                    collect_pos_nums(item, &format!("{path}[{i}]"), out);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for (k, val) in map {
+                    if k == "raw_lsp_response" {
+                        continue;
+                    }
+                    let next = if path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{path}.{k}")
+                    };
+                    if matches!(
+                        k.as_str(),
+                        "line" | "character" | "startLine" | "endLine" | "startChar" | "col"
+                    ) {
+                        if let Some(n) = val.as_u64() {
+                            out.push((next, n));
+                        }
+                    } else {
+                        collect_pos_nums(val, &next, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn assert_one_based(tool: &str, v: &serde_json::Value) {
+        let mut found = Vec::new();
+        collect_pos_nums(v, "", &mut found);
+        assert!(!found.is_empty(), "{tool}: 应含位置字段: {v}");
+        for (p, n) in &found {
+            assert!(*n >= 1, "{tool}: `{p}`={n} (<1)，仍为 0-based: {v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_tool_pipeline_aligns_overview_symbol_tree_and_fs_tools_to_one_based() {
+        let Some((sup, tmp)) = search_symbol_tests::mock_sup_with_symbols().await else {
+            println!("skipped: mock_ls binary not found (build lsp-core tests first)");
+            return;
+        };
+        let fixture_text = "pub fn mock_main() {}\n// line 2\n// line 3\n// line 4\n// line 5\npub fn mock_helper() { mock_main(); }\n";
+        // 放置完整 crate 骨架（src/lib.rs 声明 pub mod demo），确保真 RA 下
+        // def / refs / find-symbol 全部命中真实文件，且 rust_semantic_gate 放行。
+        tokio::fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .await
+        .expect("write Cargo.toml");
+        tokio::fs::create_dir_all(tmp.path().join("src"))
+            .await
+            .expect("mkdir src");
+        tokio::fs::write(tmp.path().join("src/lib.rs"), "pub mod demo;\n")
+            .await
+            .expect("write src/lib.rs");
+        tokio::fs::write(tmp.path().join("src/demo.rs"), fixture_text)
+            .await
+            .expect("write src/demo.rs");
+        let root = tmp.path().to_string_lossy().to_string();
+
+        // 1. overview：物理第 1 行与第 6 行 → 1-based + 相对路径 file + LSP PascalCase kind
+        // （mock_ls 硬编码回传 `mock/main.cpp`；成型层将 file:// URI 剥成相对项目根路径）
+        let ov = sup
+            .execute_tool("overview", &root, json!({ "file": "src/demo.rs" }), None)
+            .await
+            .expect("overview");
+        assert_one_based("overview", &ov);
+        let ov_arr = ov.as_array().expect("overview array");
+        assert_eq!(ov_arr[0]["name"], json!("mock_main"));
+        assert_eq!(ov_arr[0]["kind"], json!("Function"));
+        assert!(
+            ov_arr[0].get("uri").is_none(),
+            "overview 出站不得泄漏 uri: {ov}"
+        );
+        assert_eq!(ov_arr[0]["file"], json!("mock/main.cpp"));
+        assert_eq!(ov_arr[0]["range"]["start"]["line"], json!(1));
+        assert_eq!(ov_arr[0]["range"]["start"]["character"], json!(1));
+        assert_eq!(ov_arr[1]["name"], json!("mock_helper"));
+        assert_eq!(ov_arr[1]["file"], json!("mock/main.cpp"));
+        assert_eq!(ov_arr[1]["range"]["start"]["line"], json!(6));
+        assert_eq!(ov_arr[1]["range"]["start"]["character"], json!(1));
+
+        // 2. overview summary=true 对象形态同样 1-based + 相对 file + PascalCase 摘要
+        let ov_sum = sup
+            .execute_tool(
+                "overview",
+                &root,
+                json!({ "file": "src/demo.rs", "summary": true }),
+                None,
+            )
+            .await
+            .expect("overview summary");
+        assert_one_based("overview(summary)", &ov_sum);
+        assert!(
+            ov_sum["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains("Function×2")),
+            "overview summary 应使用 PascalCase 词表: {ov_sum}"
+        );
+        assert_eq!(ov_sum["symbols"][0]["file"], json!("mock/main.cpp"));
+        assert_eq!(ov_sum["symbols"][0]["range"]["start"]["line"], json!(1));
+        assert_eq!(ov_sum["symbols"][1]["range"]["start"]["line"], json!(6));
+
+        // 3. symbol-tree：同一文件同一符号，与 overview 完全同基准（--lang rust 跳过 Cargo.toml）
+        let tree = sup
+            .execute_tool("symbol-tree", &root, json!({ "dir": "." }), Some("rust"))
+            .await
+            .expect("symbol-tree");
+        assert_one_based("symbol-tree", &tree);
+        let entry = tree["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .find(|e| e["file"] == json!("src/demo.rs"))
+            .expect("src/demo.rs entry");
+        assert_eq!(entry["file"], json!("src/demo.rs"));
+        assert!(entry["symbols"][0].get("uri").is_none());
+        assert_eq!(entry["symbols"][0]["file"], json!("mock/main.cpp"));
+        assert_eq!(entry["symbols"][0]["kind"], json!("Function"));
+        assert_eq!(entry["symbols"][0]["range"]["start"]["line"], json!(1));
+        assert_eq!(entry["symbols"][1]["range"]["start"]["line"], json!(6));
+
+        // 3b. repo-map：kind 单一词表（PascalCase）+ file 相对路径
+        let rm = sup
+            .execute_tool("repo-map", &root, json!({ "top_n": 10 }), Some("rust"))
+            .await
+            .expect("repo-map");
+        for entry in rm["top"].as_array().expect("repo-map top") {
+            let kind = entry["kind"].as_str().expect("kind str");
+            assert!(
+                wire_pos::is_valid_symbol_kind(kind),
+                "repo-map kind 不在单一词表: {kind}"
+            );
+            let file = entry["file"].as_str().expect("file str");
+            assert!(
+                !file.starts_with("file://") && !std::path::Path::new(file).is_absolute(),
+                "repo-map file 应为相对路径: {file}"
+            );
+        }
+        let demo_top = rm["top"]
+            .as_array()
+            .expect("repo-map top")
+            .iter()
+            .find(|e| e["file"] == json!("src/demo.rs"))
+            .expect("src/demo.rs in repo-map top");
+        assert_eq!(demo_top["kind"], json!("Function"));
+
+        // 4. search（1-based 物理行号）与 overview range.start.line 严格对齐
+        let sr = sup
+            .execute_tool("search", &root, json!({ "pattern": "pub fn mock_" }), None)
+            .await
+            .expect("search");
+        let sr_lines: Vec<u64> = sr["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .map(|h| h["line"].as_u64().unwrap())
+            .collect();
+        assert_eq!(sr_lines, vec![1, 6]);
+        assert_eq!(
+            sr_lines[0],
+            ov_arr[0]["range"]["start"]["line"].as_u64().unwrap()
+        );
+        assert_eq!(
+            sr_lines[1],
+            ov_arr[1]["range"]["start"]["line"].as_u64().unwrap()
+        );
+
+        // 5. containing-symbol：传入 LSP 0-based 位置 → 出站 1-based + 相对 file + PascalCase kind
+        let cs = sup
+            .execute_tool(
+                "containing-symbol",
+                &root,
+                json!({ "file": "src/demo.rs", "line": 0, "col": 0 }),
+                None,
+            )
+            .await
+            .expect("containing-symbol");
+        assert_one_based("containing-symbol", &cs);
+        assert_eq!(cs[0]["name"], json!("mock_main"));
+        assert!(cs[0].get("uri").is_none());
+        assert_eq!(cs[0]["file"], json!("mock/main.cpp"));
+        assert_eq!(cs[0]["kind"], json!("Function"));
+        assert_eq!(cs[0]["range"]["start"]["line"], json!(1));
+
+        // 5b. find-symbol compact + brief + --json 非 compact 形态：经 docsym 兜底命中
+        // overview 已缓存的 mock_main，全部出站相对路径且无 uri、kind 为 PascalCase。
+        let fs_c = sup
+            .execute_tool("find-symbol", &root, json!({ "query": "mock_main" }), None)
+            .await
+            .expect("find-symbol compact");
+        let fs_items = fs_c["items"].as_array().expect("items");
+        assert!(!fs_items.is_empty(), "find-symbol 应命中 mock_main: {fs_c}");
+        assert_eq!(fs_items[0][1], json!("mock/main.cpp:1:1"));
+
+        let fs_brief = sup
+            .execute_tool(
+                "find-symbol",
+                &root,
+                json!({ "query": "mock_main", "format": "brief" }),
+                None,
+            )
+            .await
+            .expect("find-symbol brief");
+        assert_eq!(fs_brief["items"][0], json!("mock_main mock/main.cpp:1:1"));
+
+        let fs_nc = sup
+            .execute_tool(
+                "find-symbol",
+                &root,
+                json!({ "query": "mock_main", "_compact": false }),
+                None,
+            )
+            .await
+            .expect("find-symbol non-compact");
+        assert!(fs_nc["items"][0].get("uri").is_none());
+        assert_eq!(fs_nc["items"][0]["file"], json!("mock/main.cpp"));
+        assert_eq!(fs_nc["items"][0]["kind"], json!("Function"));
+
+        // 5c. 零换算互喂：overview 出站 (out_line, out_col) = (6, 1)，CLI 侧 -1 入站直接命中 mock_helper
+        let out_line = ov_arr[1]["range"]["start"]["line"].as_u64().unwrap() as u32;
+        let out_col = ov_arr[1]["range"]["start"]["character"].as_u64().unwrap() as u32;
+        assert_eq!((out_line, out_col), (6, 1));
+        let cs2 = sup
+            .execute_tool(
+                "containing-symbol",
+                &root,
+                json!({ "file": "src/demo.rs", "line": out_line - 1, "col": out_col - 1 }),
+                None,
+            )
+            .await
+            .expect("containing-symbol feed");
+        assert_eq!(cs2[0]["name"], json!("mock_helper"));
+        assert_eq!(cs2[0]["file"], json!("mock/main.cpp"));
+        assert_eq!(cs2[0]["range"]["start"]["line"], json!(out_line));
+        assert_eq!(cs2[0]["range"]["start"]["character"], json!(out_col));
+
+        let _ = sup.evict(&Supervisor::key(tmp.path(), "rust")).await;
     }
 }

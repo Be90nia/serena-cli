@@ -383,6 +383,42 @@ pub fn registered_lang_for_extension(ext: &str) -> Option<&'static str> {
     })
 }
 
+/// 该扩展名有无任何 LS 覆盖（能力表查询，bd serena-rust-8db5 ③）：内置路由表
+/// EXT_TABLE → 用户 external-servers.toml 声明的 extensions → 内置 servers.toml
+/// 条目的 `extensions` 登记。返回代表语言名；None = 无任何 LS 覆盖该扩展名
+/// （如 .txt），拒写 hint 不应建议 `--lang`，应指路普通文件工具。
+pub fn covering_lang_for_extension(ext: &str) -> Option<&'static str> {
+    let e = ext.trim_start_matches('.').to_ascii_lowercase();
+    EXT_TABLE
+        .iter()
+        .find(|(k, _)| *k == e)
+        .map(|(_, lang)| lang.as_str())
+        .or_else(|| config::external_table().and_then(|t| config::match_external_ext(t, &e)))
+        .or_else(|| registered_lang_for_extension(&e))
+}
+
+/// 写类工具「扩展名不支持」拒写文案（bd serena-rust-8db5 ③，能力表驱动）：
+/// - 内置 servers.toml 登记但无 adapter 路由（如 .m）→ ls-use 指引（既有语义）；
+/// - 有 LS 覆盖（路由表/external）→ 给该语言 `--lang` 覆盖；
+/// - 无任何 LS 覆盖（如 .txt）→ 禁建议 `--lang`，指路普通文件工具（与 SKILL 一致）。
+pub fn unsupported_extension_detail(ext: &str, file: &str) -> String {
+    if let Some(lang) = registered_lang_for_extension(ext) {
+        return format!(
+            "registered but no adapter for {lang} (.{ext}); use ls-use to \
+             register an external server: {file}"
+        );
+    }
+    match covering_lang_for_extension(ext) {
+        Some(lang) => {
+            format!("unsupported extension .{ext}: {file} (pass --lang {lang} to override)")
+        }
+        None => format!(
+            "no language server covers .{ext}: {file} — use ordinary file tools \
+             (read/edit/write) for this file type"
+        ),
+    }
+}
+
 /// 语言字符串 → adapter 单例。M3 覆盖 7 手写语言。
 ///
 /// T0 配置驱动语言（servers.toml，如 markdown）**不走此处**——它们的启动经
@@ -1179,5 +1215,33 @@ mod tests {
         assert_eq!(registered_lang_for_extension(".rb"), Some("ruby"));
         assert_eq!(registered_lang_for_extension("m"), Some("matlab"));
         assert_eq!(registered_lang_for_extension("zzunsup99"), None);
+    }
+
+    /// bd serena-rust-8db5 ③：拒写 hint 按能力表生成——.txt 无任何 LS 覆盖，
+    /// 不得建议 --lang（指路普通文件工具）；.m 保持 ls-use 指引；已路由扩展名
+    /// 报代表语言。
+    #[test]
+    fn unsupported_extension_detail_follows_capability_table() {
+        assert_eq!(covering_lang_for_extension("txt"), None);
+        let txt = unsupported_extension_detail("txt", "notes.txt");
+        assert!(
+            txt.contains("no language server covers .txt") && txt.contains("ordinary file tools"),
+            "{txt}"
+        );
+        assert!(
+            !txt.contains("--lang"),
+            "无 LS 覆盖时不得建议 --lang: {txt}"
+        );
+
+        let matlab = unsupported_extension_detail("m", "plot.m");
+        assert!(
+            matlab.contains("registered but no adapter for matlab") && matlab.contains("ls-use"),
+            "{matlab}"
+        );
+
+        assert_eq!(covering_lang_for_extension(".RS"), Some("rust"));
+        assert_eq!(covering_lang_for_extension("rb"), Some("ruby"));
+        let rs = unsupported_extension_detail("rs", "main.rs");
+        assert!(rs.contains("pass --lang rust"), "{rs}");
     }
 }

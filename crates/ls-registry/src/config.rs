@@ -104,10 +104,11 @@ fn decode_config_text(bytes: Vec<u8>) -> std::io::Result<String> {
 
 /// `EXTERNAL` 的加载本体（路径参数化以供测试注入）。成功时对覆盖/扩展名冲突逐条 warn。
 pub(crate) fn load_external(path: &Path) -> Option<spec::ServersToml> {
-    let text = match std::fs::read(path).and_then(decode_config_text) {
-        Ok(t) => t,
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
+            // 读不到内容无从算配置指纹——不可读是环境异常（目录/权限），不跨进程去重。
             eprintln!(
                 "warning: external-servers.toml unreadable ({}): {e}",
                 path.display()
@@ -115,14 +116,33 @@ pub(crate) fn load_external(path: &Path) -> Option<spec::ServersToml> {
             return None;
         }
     };
-    let parsed = match spec::parse(&text) {
-        Ok(p) => p,
+    let fingerprint = config_fingerprint(&bytes);
+    let text = match decode_config_text(bytes) {
+        Ok(t) => t,
         Err(e) => {
-            eprintln!("warning: external-servers.toml invalid, ignoring entire file: {e}");
+            emit_registry_warning(
+                path,
+                &fingerprint,
+                &format!(
+                    "warning: external-servers.toml unreadable ({}): {e}",
+                    path.display()
+                ),
+            );
             return None;
         }
     };
-    warn_external_conflicts(&parsed);
+    let parsed = match spec::parse(&text) {
+        Ok(p) => p,
+        Err(e) => {
+            emit_registry_warning(
+                path,
+                &fingerprint,
+                &format!("warning: external-servers.toml invalid, ignoring entire file: {e}"),
+            );
+            return None;
+        }
+    };
+    warn_external_conflicts(&parsed, path, &fingerprint);
     Some(parsed)
 }
 
@@ -134,14 +154,75 @@ pub(crate) fn load_external(path: &Path) -> Option<spec::ServersToml> {
 /// bd serena-rust-khki（D4-B）：逐条 warn 在本机 26 行/命令，stderr[:400] 截断把
 /// 真错误整体挤掉——折叠为 1 行汇总；逐条明细存 `CONFLICT_DETAIL_LINES`，由
 /// `doctor --json` 的 `external_conflicts` 字段透出（汇总行文案即指向它）。
-fn warn_external_conflicts(ext: &spec::ServersToml) {
+fn warn_external_conflicts(ext: &spec::ServersToml, config_path: &Path, fingerprint: &str) {
     let mut lines = Vec::new();
     collect_conflict_warnings(ext, &CONFLICT_WARNINGS_EMITTED, &mut lines);
     if lines.is_empty() {
         return;
     }
     let _ = CONFLICT_DETAIL_LINES.set(lines.clone());
-    eprintln!("{}", conflict_summary_line(lines.len()));
+    emit_registry_warning(
+        config_path,
+        fingerprint,
+        &conflict_summary_line(lines.len()),
+    );
+}
+
+/// 跨进程去重状态文件（bd serena-rust-8db5 ①）：记录最近一次已提示的配置指纹，
+/// 同配置的后续进程静默，配置变更后指纹变、重新提示。默认与 external-servers.toml
+/// 同目录（%APPDATA%\serena\ / ~/.config/serena/）；env `SERENA_EXTERNAL_WARN_STATE`
+/// 覆盖路径便于测试；取不到可写路径名 → None（退化每进程提示原行为）。
+fn warn_state_path(config_path: &Path) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("SERENA_EXTERNAL_WARN_STATE") {
+        return (!p.is_empty()).then(|| PathBuf::from(p));
+    }
+    let mut name = config_path.file_stem()?.to_os_string();
+    name.push(".warn-state");
+    Some(config_path.with_file_name(name))
+}
+
+/// 注册表配置指纹（跨进程稳定）：二进制版本 + 配置字节的 FNV-1a 64。
+/// 版本入键：升级后内置表变化可能改变冲突集，需重新提示。
+fn config_fingerprint(bytes: &[u8]) -> String {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    let mut feed = |buf: &[u8]| {
+        for &b in buf {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    };
+    feed(env!("CARGO_PKG_VERSION").as_bytes());
+    feed(&[0]);
+    feed(bytes);
+    format!("{hash:016x}")
+}
+
+/// 跨进程去重判定：状态文件记录的指纹 == 当前配置指纹 → 抑制（false）；否则
+/// 记下当前指纹并放行（true）。状态写失败 → 退化每次进程都提示（不吞告警）。
+fn registry_warning_should_emit(state_path: Option<&Path>, fingerprint: &str) -> bool {
+    let Some(state_path) = state_path else {
+        return true;
+    };
+    if std::fs::read_to_string(state_path).is_ok_and(|s| s.trim() == fingerprint) {
+        return false;
+    }
+    if let Some(dir) = state_path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(state_path, format!("{fingerprint}\n"));
+    true
+}
+
+/// 注册表告警统一出口（bd serena-rust-8db5 ①）：同一配置指纹跨进程只提示一次。
+fn emit_registry_warning(config_path: &Path, fingerprint: &str, line: &str) {
+    let state = warn_state_path(config_path);
+    if registry_warning_should_emit(state.as_deref(), fingerprint) {
+        eprintln!("{line}");
+    }
 }
 
 /// 折叠汇总行（可测锚）：stderr 每命令最多 1 行；明细走 `doctor --json`。
@@ -1850,6 +1931,58 @@ package = "@vue/language-server"
         let mut second = Vec::new();
         collect_conflict_warnings(&ext, &bit, &mut second);
         assert!(second.is_empty(), "重复加载不得重打: {second:?}");
+    }
+
+    /// bd serena-rust-8db5 ①：跨进程去重——同一配置指纹只提示一次，配置变更
+    /// （指纹变）后重新提示；无状态路径退化原行为；状态不可写不吞告警。
+    #[test]
+    fn registry_warning_dedups_across_processes_by_fingerprint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("external-servers.warn-state");
+        assert!(registry_warning_should_emit(Some(&state), "fp-a"));
+        assert!(
+            !registry_warning_should_emit(Some(&state), "fp-a"),
+            "同配置第二次必须静默"
+        );
+        assert!(
+            registry_warning_should_emit(Some(&state), "fp-b"),
+            "配置变更后重新提示"
+        );
+        assert!(!registry_warning_should_emit(Some(&state), "fp-b"));
+        assert!(
+            registry_warning_should_emit(None, "fp-a"),
+            "无状态路径退化原行为"
+        );
+        // 状态路径不可写（父路径是文件）→ 退化每次提示，不吞告警。
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").expect("write blocker");
+        let unusable = blocker.join("warn-state");
+        assert!(registry_warning_should_emit(Some(&unusable), "fp-a"));
+        assert!(registry_warning_should_emit(Some(&unusable), "fp-a"));
+    }
+
+    /// 指纹跨进程稳定（同字节同值）且随配置内容变化。
+    #[test]
+    fn config_fingerprint_tracks_content_and_is_stable() {
+        assert_eq!(config_fingerprint(b"same"), config_fingerprint(b"same"));
+        assert_ne!(config_fingerprint(b"a"), config_fingerprint(b"b"));
+        assert_eq!(config_fingerprint(b"x").len(), 16);
+    }
+
+    /// 状态文件默认落在 external-servers.toml 同目录，emit 首次写指纹、二次抑制。
+    #[test]
+    fn emit_registry_warning_persists_sibling_state_and_dedups() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = dir.path().join("external-servers.toml");
+        let fp = "0123456789abcdef";
+        emit_registry_warning(&cfg, fp, "warning: synthetic");
+        let state = dir.path().join("external-servers.warn-state");
+        let recorded = std::fs::read_to_string(&state).expect("warn state written");
+        assert_eq!(recorded.trim(), fp);
+        assert!(
+            !registry_warning_should_emit(Some(&state), fp),
+            "同指纹第二次静默"
+        );
     }
 
     /// §2 extension 路由核心：小写命中条目 `languages[0]`；大小写不敏感；未命中 None。

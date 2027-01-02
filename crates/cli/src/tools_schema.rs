@@ -122,8 +122,89 @@ fn numeric_arg_types() -> [TypeId; 10] {
     ]
 }
 
-/// tools-schema 顶层文档：`{"name","version","line_base","shell_supported","tools"}`。
-/// 纯函数（无 daemon、无 IO）——`tools-schema` 子命令与 shell `__schema__` 内建
+/// ADR-0016 #6（bd w7ma）：wait-ready 两类 probe 结果值的单源常量（payload 与
+/// 词表同源，禁散落字符串字面量）。
+pub(crate) const PROBE_ANSWERED_EMPTY: &str = "probe-answered-empty";
+pub(crate) const PROBE_TIMEOUT_REASON: &str = "probe_timeout";
+
+/// degraded / wait-ready probe-result 词表单源（ADR-0016 #6）：每个值必须回答
+/// 「枚举值 + 触发条件 + 自救动作」——无自救动作的值不进表。`family="degraded"`
+/// 值由 supervisor::Degraded 镜像（对账测试锁一致）；`family="probe_result"` 是
+/// wait-ready 的另一族（reason / degraded 口径）。
+struct DegradedVocabEntry {
+    value: &'static str,
+    family: &'static str,
+    trigger: &'static str,
+    self_rescue: &'static str,
+    action: &'static str,
+}
+
+const DEGRADED_VOCABULARY: &[DegradedVocabEntry] = &[
+    DegradedVocabEntry {
+        value: "partial",
+        family: "degraded",
+        trigger: "this find-symbol query: at least one language server timed out or errored while another returned hits — results are incomplete",
+        self_rescue: "warm",
+        action: "run `wait-ready --stage symbol` or retry after the index warms",
+    },
+    DegradedVocabEntry {
+        value: "semantic-pending",
+        family: "degraded",
+        trigger: "this query returned empty while its tool family's readiness is not proven: references tools before the semantic layer is proven, or find-symbol/overview while the symbol index is not confirmed (hover/semantic readiness does not cover it); also any query-level timeout/error",
+        self_rescue: "warm",
+        action: "wait for the tool family stage (`wait-ready --stage def` for references, `wait-ready --stage symbol` for find-symbol/overview), or retry after warming",
+    },
+    DegradedVocabEntry {
+        value: "syntax-only",
+        family: "degraded",
+        trigger: "workspace/symbol unavailable while indexing — hits merged from the documentSymbol cache layer of specific files (partial, not a full workspace/symbol answer)",
+        self_rescue: "warm",
+        action: "run `wait-ready --stage semantic` and rerun for the full workspace/symbol result",
+    },
+    DegradedVocabEntry {
+        value: "semantic-only",
+        family: "degraded",
+        trigger: "references tools found zero references after excluding the definition/query point itself (refs_excluding_self_empty) while the semantic layer is proven ready; orphan files are outside the semantic graph",
+        self_rescue: "search",
+        action: "verify with `search <name>` (text layer) before treating the impact surface as complete",
+    },
+    DegradedVocabEntry {
+        value: PROBE_ANSWERED_EMPTY,
+        family: "probe_result",
+        trigger: "wait-ready --stage semantic|def: probes answered successfully and stayed empty for consecutive rounds past the time floor; ready=true means the LS answers, not that semantic content exists",
+        self_rescue: "none",
+        action: "none — treat semantic emptiness as the language/fixture form (ready is acknowledged); no further wait needed",
+    },
+    DegradedVocabEntry {
+        value: PROBE_TIMEOUT_REASON,
+        family: "probe_result",
+        trigger: "wait-ready: 3 consecutive probe timeouts (without --wait-until-ready) or the wait budget expired; ready=false",
+        self_rescue: "none",
+        action: "the probe file may be orphaned (not in the module tree) — switch to a wired file or check mod declarations, then rerun wait-ready",
+    },
+];
+
+fn degraded_vocabulary_json() -> Value {
+    Value::Array(
+        DEGRADED_VOCABULARY
+            .iter()
+            .map(|e| {
+                json!({
+                    "value": e.value,
+                    "family": e.family,
+                    "trigger": e.trigger,
+                    "self_rescue": e.self_rescue,
+                    "action": e.action,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// tools-schema 顶层文档：`{"name","version","input_line_base","output_line_base",
+/// "file_ref_format","lsp_raw_supported","symbol_kind_vocabulary",
+/// "completion_kind_vocabulary","shell_supported","degraded_vocabulary","tools"}`。
+/// 纯函数（无 daemon、无 IO）—— `tools-schema` 子命令与 shell `__schema__` 内建
 /// 共用本 builder，禁两份实现。
 pub(crate) fn tools_schema_json() -> Value {
     // build() 先行：derive 的位置参 index（1-based）与 help 子命令/全局参传播
@@ -131,16 +212,57 @@ pub(crate) fn tools_schema_json() -> Value {
     // help 元命令、help 旗标、传播进来的顶层全局旗（per-tool args 只收自家参数）。
     let mut cmd = crate::Cli::command();
     cmd.build();
+    // 行为承诺单源 = supervisor catalog；tools-schema 只做透传，禁在此维护第二份词表。
+    let catalog = supervisor::catalog::catalog();
+    let input_line_base = catalog
+        .get("input_line_base")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1);
+    let output_line_base = catalog
+        .get("output_line_base")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1);
+    let file_ref_format = catalog
+        .get("file_ref_format")
+        .and_then(|v| v.as_str())
+        .unwrap_or("repo-relative-posix");
+    let lsp_raw_supported = catalog
+        .get("lsp_raw_supported")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let symbol_kind_vocabulary = catalog
+        .get("symbol_kind_vocabulary")
+        .cloned()
+        .unwrap_or_else(|| json!(supervisor::wire_pos::SYMBOL_KIND_VOCABULARY));
+    let completion_kind_vocabulary = catalog
+        .get("completion_kind_vocabulary")
+        .cloned()
+        .unwrap_or_else(|| json!(supervisor::wire_pos::COMPLETION_KIND_VOCABULARY));
+    let catalog_tools = catalog.get("tools").and_then(|t| t.as_object());
     let tools: Vec<Value> = cmd
         .get_subcommands()
         .filter(|sub| sub.get_name() != "help")
-        .map(tool_schema)
+        .map(|sub| {
+            tool_schema(
+                sub,
+                catalog_tools.and_then(|tools| tools.get(sub.get_name())),
+                input_line_base,
+                output_line_base,
+                file_ref_format,
+            )
+        })
         .collect();
     json!({
         "name": cmd.get_name(),
         "version": env!("CARGO_PKG_VERSION"),
-        "line_base": 1,
+        "input_line_base": input_line_base,
+        "output_line_base": output_line_base,
+        "file_ref_format": file_ref_format,
+        "lsp_raw_supported": lsp_raw_supported,
+        "symbol_kind_vocabulary": symbol_kind_vocabulary,
+        "completion_kind_vocabulary": completion_kind_vocabulary,
         "shell_supported": true,
+        "degraded_vocabulary": degraded_vocabulary_json(),
         "tools": tools,
     })
 }
@@ -148,7 +270,13 @@ pub(crate) fn tools_schema_json() -> Value {
 /// 单个子命令的 tool 文档。`name` = snake 形态（宿主侧标识符习惯），`cli_name`
 /// = clap 派生的 kebab 名（argv 实际拼写）。`shell_cmd` = shell JSONL `cmd` 字段
 /// 接受的值（= cli_name；不在 shell 分发表则为 null，如 status/doctor 等管理面）。
-fn tool_schema(sub: &Command) -> Value {
+fn tool_schema(
+    sub: &Command,
+    catalog_entry: Option<&Value>,
+    default_input_line_base: u64,
+    default_output_line_base: u64,
+    default_file_ref_format: &str,
+) -> Value {
     let cli_name = sub.get_name().to_string();
     let write = is_write_tool(&cli_name);
     let args: Vec<Value> = sub
@@ -194,12 +322,27 @@ fn tool_schema(sub: &Command) -> Value {
     let shell_cmd = SHELL_TOOLS
         .contains(&cli_name.as_str())
         .then(|| cli_name.clone());
-    json!({
+    let input_line_base = catalog_entry
+        .and_then(|e| e.get("input_line_base"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(default_input_line_base);
+    let output_line_base = catalog_entry
+        .and_then(|e| e.get("output_line_base"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(default_output_line_base);
+    let file_ref_format = catalog_entry
+        .and_then(|e| e.get("file_ref_format"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(default_file_ref_format);
+    let mut out = json!({
         "name": cli_name.replace('-', "_"),
         "cli_name": cli_name,
         "shell_cmd": shell_cmd,
         "description": sub.get_about().map(|s| s.to_string()).unwrap_or_default(),
         "kind": if write { "write" } else { "read" },
+        "input_line_base": input_line_base,
+        "output_line_base": output_line_base,
+        "file_ref_format": file_ref_format,
         "args": args,
         "aliases": aliases,
         // stdin 面：CLI 无逐工具 stdin 通道（lint-shell 的 --cmd-stdin 是自家旗，
@@ -209,7 +352,16 @@ fn tool_schema(sub: &Command) -> Value {
         // 工具读 args.dry_run（lib.rs dry_run 门）。
         "supports_dry_run": write,
         "shell_body_fields": body_fields,
-    })
+    });
+    if let Some(behaviors) = catalog_entry.and_then(|e| e.get("behaviors")) {
+        out["behaviors"] = behaviors.clone();
+    }
+    // ADR-0016 #4（bd 0w42）：wait-ready 就绪档位覆盖的工具族（wait-ready 响应
+    // 与合成 ready_payload 同源）。
+    if cli_name == "wait-ready" {
+        out["readiness_coverage"] = crate::readiness_contract_json();
+    }
+    out
 }
 
 /// 单个参数的文档。`position` = clap 位置参 index（1-based）转 0-based，旗标为
@@ -404,9 +556,58 @@ mod tests {
         let v = schema();
         assert_eq!(v["name"], json!("serena-cli"));
         assert_eq!(v["version"], json!(env!("CARGO_PKG_VERSION")));
-        assert_eq!(v["line_base"], json!(1));
+        assert_eq!(v["input_line_base"], json!(1));
+        assert_eq!(v["output_line_base"], json!(1));
+        assert_eq!(v["file_ref_format"], json!("repo-relative-posix"));
+        assert_eq!(v["lsp_raw_supported"], json!(false));
+        let sym_vocab = v["symbol_kind_vocabulary"]
+            .as_array()
+            .expect("symbol_kind_vocabulary");
+        assert_eq!(sym_vocab.len(), 26);
+        assert!(sym_vocab.contains(&json!("Function")));
+        assert!(sym_vocab.contains(&json!("Struct")));
+        assert!(sym_vocab.contains(&json!("Method")));
+        for k in sym_vocab {
+            let ks = k.as_str().expect("kind string");
+            assert!(
+                supervisor::wire_pos::is_valid_symbol_kind(ks),
+                "symbol_kind_vocabulary 含非法项: {ks}"
+            );
+            assert!(
+                ks.chars().next().is_some_and(|c| c.is_ascii_uppercase()),
+                "symbol_kind_vocabulary 必须为 PascalCase: {ks}"
+            );
+        }
+        let comp_vocab = v["completion_kind_vocabulary"]
+            .as_array()
+            .expect("completion_kind_vocabulary");
+        assert_eq!(comp_vocab.len(), 25);
+        assert!(
+            v.get("line_base").is_none(),
+            "旧顶层单值 line_base 应已拆分为 input_line_base / output_line_base"
+        );
         assert_eq!(v["shell_supported"], json!(true));
         let tools = v["tools"].as_array().expect("tools array");
+        for t in tools {
+            assert_eq!(
+                t["input_line_base"],
+                json!(1),
+                "{} input_line_base",
+                t["cli_name"]
+            );
+            assert_eq!(
+                t["output_line_base"],
+                json!(1),
+                "{} output_line_base",
+                t["cli_name"]
+            );
+            assert_eq!(
+                t["file_ref_format"],
+                json!("repo-relative-posix"),
+                "{} file_ref_format",
+                t["cli_name"]
+            );
+        }
         assert!(!tools.is_empty());
         // 反射完整性：每个 clap 子命令（help 元命令过滤后）恰一文档。
         let mut c = crate::Cli::command();
@@ -541,6 +742,479 @@ mod tests {
         }
     }
 
+    // ---- 文档对账守卫（kx03：SKILL / catalog behaviors / 枚举三源不许漂移）----
+
+    fn skill_md() -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../skills/serena-cli/SKILL.md");
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    }
+
+    fn quick_ref_segments(skill: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut in_section = false;
+        for line in skill.lines() {
+            if line.starts_with("## ") {
+                in_section = line.starts_with("## 命令速查");
+                continue;
+            }
+            if in_section {
+                out.extend(line.split('·').map(|s| s.trim().to_string()));
+            }
+        }
+        out
+    }
+
+    /// 在命令速查段里找「以 tool 名开头」的命令片段（返回从工具名起算的切片）。
+    /// 词边界包含判据（避免短 token 如 `age` 被 `message` 误命中）。
+    fn contains_token(hay: &str, token: &str) -> bool {
+        hay.match_indices(token).any(|(i, _)| {
+            let before = hay[..i]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-'));
+            let after = hay[i + token.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-'));
+            before && after
+        })
+    }
+
+    /// 在命令速查段里找「以 tool 名开头」的命令片段（返回从工具名起算的切片）。
+    /// 同行的 undo/redo 共享一行——按 · 切分后各自拥有独立片段，flag 不在本工具
+    /// 片段里即判漏（防止 undo 的 --steps 替 redo 顶包）。
+    fn segment_for_tool<'a>(segments: &'a [String], tool: &str) -> Option<&'a str> {
+        segments.iter().find_map(|seg| {
+            let mut from = 0usize;
+            while let Some(pos) = seg[from..].find(tool) {
+                let start = from + pos;
+                let end = start + tool.len();
+                let prev_ok = seg[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| matches!(c, ' ' | '|' | '(' | '（'));
+                let next_ok = seg[end..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| matches!(c, '(' | '（' | ' ' | '·'));
+                if prev_ok && next_ok {
+                    return Some(&seg[start..]);
+                }
+                from = start + 1;
+            }
+            None
+        })
+    }
+
+    #[test]
+    fn skill_quickref_covers_catalog_cli_flags() {
+        let v = schema();
+        let cat = catalog();
+        let segments = quick_ref_segments(&skill_md());
+        let mut issues: Vec<String> = Vec::new();
+        let mut root = crate::Cli::command();
+        root.build();
+        let global_flags: Vec<String> = root
+            .get_arguments()
+            .filter(|a| a.is_global_set())
+            .filter_map(|a| a.get_long().map(|l| format!("--{l}")))
+            .collect();
+        for (tool, def) in cat["tools"].as_object().expect("tools") {
+            let Some(flags) = def
+                .get("behaviors")
+                .and_then(|b| b.get("cli_flags"))
+                .and_then(|f| f.as_array())
+            else {
+                continue;
+            };
+            let tool_flags: Vec<&str> = find_tool(&v, tool)["args"]
+                .as_array()
+                .expect("args")
+                .iter()
+                .filter_map(|a| a["flag"].as_str())
+                .collect();
+            let segment = segment_for_tool(&segments, tool).unwrap_or("");
+            for flag in flags {
+                let flag = flag.as_str().expect("cli_flags 元素为字符串");
+                assert!(
+                    tool_flags.contains(&flag) || global_flags.iter().any(|g| g == flag),
+                    "{tool}.behaviors.cli_flags 声明 {flag} 但不在 clap 面（tool flags={tool_flags:?}）"
+                );
+                if segment.is_empty() {
+                    issues.push(format!("{tool}: SKILL 命令速查缺 `{tool}` 条目"));
+                } else if !segment.contains(flag) {
+                    issues.push(format!(
+                        "{tool}: SKILL 命令速查条目未记载 {flag}（片段: {segment}）"
+                    ));
+                }
+            }
+        }
+        assert!(
+            issues.is_empty(),
+            "catalog cli_flags ↔ SKILL 命令速查对账失配:\n{}",
+            issues.join("\n")
+        );
+    }
+
+    /// ADR-0016 #6（bd w7ma）：tools-schema `degraded_vocabulary` 是词表单源——
+    /// 覆盖 supervisor::Degraded 全部枚举值 + wait-ready 的 probe_result 族；
+    /// 每值必须有 trigger + action + self_rescue ∈ {warm, search, none}。
+    #[test]
+    fn degraded_vocabulary_single_source_covers_enum_and_probe_results() {
+        use supervisor::Degraded;
+        let v = schema();
+        let vocab = v["degraded_vocabulary"]
+            .as_array()
+            .expect("degraded_vocabulary array");
+        let mut degraded_vals: Vec<&str> = Vec::new();
+        for e in vocab {
+            let val = e["value"].as_str().expect("value");
+            let family = e["family"].as_str().expect("family");
+            assert!(
+                family == "degraded" || family == "probe_result",
+                "{val}: family 必须是 degraded|probe_result: {family}"
+            );
+            assert!(
+                e["trigger"].as_str().is_some_and(|s| !s.trim().is_empty()),
+                "{val}: trigger 必填（触发条件）"
+            );
+            assert!(
+                e["action"].as_str().is_some_and(|s| !s.trim().is_empty()),
+                "{val}: action 必填（下一步自救动作）"
+            );
+            let rescue = e["self_rescue"].as_str().expect("self_rescue");
+            assert!(
+                ["warm", "search", "none"].contains(&rescue),
+                "{val}: self_rescue={rescue} 不在 warm|search|none"
+            );
+            if family == "degraded" {
+                degraded_vals.push(val);
+            }
+        }
+        let enum_vals: Vec<&str> = [
+            Degraded::Partial,
+            Degraded::SemanticPending,
+            Degraded::SyntaxOnly,
+            Degraded::SemanticOnly,
+        ]
+        .iter()
+        .map(|d| d.as_str())
+        .collect();
+        for want in enum_vals {
+            assert!(
+                degraded_vals.contains(&want),
+                "Degraded::{want} 未进 degraded_vocabulary（单源漏项）"
+            );
+        }
+        for probe in [PROBE_ANSWERED_EMPTY, PROBE_TIMEOUT_REASON] {
+            assert!(
+                vocab
+                    .iter()
+                    .any(|e| e["value"] == json!(probe) && e["family"] == json!("probe_result")),
+                "wait-ready probe_result `{probe}` 未进词表"
+            );
+        }
+        // 词表值不重复。
+        let mut seen = std::collections::HashSet::new();
+        for e in vocab {
+            let val = e["value"].as_str().unwrap();
+            assert!(seen.insert(val.to_string()), "词表重复值: {val}");
+        }
+        // 触发条件/自救动作不是占位符。
+        assert!(
+            vocab.iter().any(|e| e["value"] == json!("semantic-only")
+                && e["self_rescue"] == json!("search")
+                && e["action"].as_str().unwrap().contains("search")),
+            "semantic-only 自救动作必须是 search 文本层复核"
+        );
+        assert!(
+            vocab
+                .iter()
+                .any(|e| e["value"] == json!(PROBE_ANSWERED_EMPTY)
+                    && e["self_rescue"] == json!("none")),
+            "probe-answered-empty 语义=已就绪无需再等（self_rescue none）"
+        );
+    }
+
+    /// SKILL.md 的 degraded 令牌 ⊆ tools-schema 词表（SKILL ↔ schema 对账）；
+    /// catalog 的 *_degraded 行为值同样 ⊆ 词表且 SKILL 有记。
+    #[test]
+    fn skill_degraded_values_exist_in_tools_schema_vocabulary() {
+        let v = schema();
+        let known: Vec<String> = v["degraded_vocabulary"]
+            .as_array()
+            .expect("degraded_vocabulary")
+            .iter()
+            .filter_map(|e| e["value"].as_str().map(str::to_string))
+            .collect();
+        let skill = skill_md();
+        let mut issues: Vec<String> = Vec::new();
+        let mut found = Vec::new();
+        for (idx, _) in skill.match_indices("degraded") {
+            let rest = &skill[idx + "degraded".len()..];
+            let val: String = rest
+                .trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, ':' | '=' | '"' | '\'' | '`')
+                })
+                .chars()
+                .take_while(|c| c.is_ascii_lowercase() || *c == '-')
+                .collect();
+            if !val.is_empty() {
+                assert!(
+                    known.iter().any(|k| k == &val),
+                    "SKILL 的 degraded 值 `{val}` 不在 tools-schema 词表 {known:?}"
+                );
+                found.push(val);
+            }
+        }
+        assert!(!found.is_empty(), "SKILL 应至少有一条 degraded 承诺可对账");
+        let cat = catalog();
+        let segments = quick_ref_segments(&skill);
+        let mut saw_degraded_behavior = 0usize;
+        for (tool, def) in cat["tools"].as_object().expect("tools") {
+            let Some(beh) = def.get("behaviors").and_then(|b| b.as_object()) else {
+                continue;
+            };
+            for (k, v) in beh {
+                if k.ends_with("_degraded") {
+                    let val = v.as_str().expect("degraded behavior 必须为字符串");
+                    assert!(
+                        known.iter().any(|known_val| known_val == val),
+                        "{tool}.behaviors.{k}={val} 不在 tools-schema 词表 {known:?}"
+                    );
+                    if !contains_token(&skill, val) {
+                        issues.push(format!("{tool}.behaviors.{k}={val} 未在 SKILL 记明"));
+                    }
+                    saw_degraded_behavior += 1;
+                }
+            }
+            // 行为承诺字面量必须在 SKILL 命令速查对应条目或全文出现（写门/undo/
+            // redo 这类「查不到」失配的自动抓取）。
+            if let Some(order) = beh.get("steps_order").and_then(|v| v.as_str())
+                && !segments
+                    .iter()
+                    .any(|s| s.contains(tool) && s.contains(order))
+            {
+                issues.push(format!(
+                    "{tool}.behaviors.steps_order={order} 未在 SKILL 命令速查 `{tool}` 条目记明"
+                ));
+            }
+            if let Some(reason) = beh.get("write_gate_reason").and_then(|v| v.as_str())
+                && !contains_token(&skill, reason)
+            {
+                issues.push(format!(
+                    "{tool}.behaviors.write_gate_reason={reason} 未在 SKILL 写门谓词记明"
+                ));
+            }
+            if let Some(branch) = beh.get("redo_branch").and_then(|v| v.as_str())
+                && !contains_token(&skill, branch)
+            {
+                issues.push(format!(
+                    "{tool}.behaviors.redo_branch={branch} 未在 SKILL 记明"
+                ));
+            }
+            for key in ["list_branch_fields", "eviction_reasons"] {
+                if let Some(items) = beh.get(key).and_then(|v| v.as_array()) {
+                    for item in items {
+                        let token = item.as_str().expect("behavior 列表元素为字符串");
+                        if !contains_token(&skill, token) {
+                            issues
+                                .push(format!("{tool}.behaviors.{key} 的 {token} 未在 SKILL 记明"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            issues.is_empty(),
+            "SKILL 未覆盖 catalog 行为承诺:\n{}",
+            issues.join("\n")
+        );
+        assert!(
+            saw_degraded_behavior >= 2,
+            "catalog 应至少声明若干 degraded 行为可对账"
+        );
+    }
+
+    #[test]
+    fn skill_error_codes_exist_in_wire_error_code_enum() {
+        use daemon::dto::WireErrorCode;
+        let codes: Vec<String> = [
+            WireErrorCode::BadArgs,
+            WireErrorCode::LsNotInstalled,
+            WireErrorCode::LsSpawnFailed,
+            WireErrorCode::LsNotReady,
+            WireErrorCode::LsTerminated,
+            WireErrorCode::LsTimeout,
+            WireErrorCode::RpcError,
+            WireErrorCode::WriteConflict,
+            WireErrorCode::Internal,
+            WireErrorCode::DaemonDraining,
+            WireErrorCode::StaleRead,
+            WireErrorCode::AmbiguousSymbol,
+        ]
+        .iter()
+        .map(|c| {
+            serde_json::to_value(c)
+                .expect("serialize WireErrorCode")
+                .as_str()
+                .expect("SCREAMING_SNAKE_CASE string")
+                .to_string()
+        })
+        .collect();
+        let skill = skill_md();
+        let mut checked = 0usize;
+        let mut in_code = false;
+        for piece in skill.split('`') {
+            if !in_code {
+                in_code = true;
+                continue;
+            }
+            in_code = false;
+            let token = piece.trim();
+            let looks_like_code = !token.is_empty()
+                && token
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                && token.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+            if !looks_like_code {
+                continue;
+            }
+            // 环境变量/常量名不是错误码（SERENA_* / MATLAB_* / 写门谓词常量）。
+            if token.starts_with("SERENA_")
+                || token.starts_with("MATLAB_")
+                || token == "WRITE_GATE_PREDICATE"
+            {
+                continue;
+            }
+            assert!(
+                codes.iter().any(|c| c == token),
+                "SKILL 提到的错误码 `{token}` 不在 WireErrorCode 表 {codes:?}"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 5, "SKILL 至少提到若干错误码可对账: {checked}");
+    }
+
+    /// ADR-0016 #4（bd 0w42）：tools-schema 的 wait-ready 就绪契约声明各档覆盖
+    /// 工具族（symbol → find-symbol/overview；semantic → hover/def/refs），
+    /// 且与 wait-ready 响应载荷（covers/not_covered）同源。
+    #[test]
+    fn wait_ready_schema_declares_readiness_coverage_and_not_covered() {
+        let v = schema();
+        let cov = &find_tool(&v, "wait-ready")["readiness_coverage"];
+        assert_eq!(cov["default_stage"], json!("semantic"));
+        assert_eq!(
+            cov["stages"]["symbol"]["covers"],
+            json!(["find-symbol", "overview"])
+        );
+        assert_eq!(
+            cov["stages"]["semantic"]["covers"],
+            json!(["hover", "def", "refs"])
+        );
+        assert_eq!(cov["stages"]["def"]["covers"], json!(["def", "refs"]));
+        assert_eq!(
+            cov["stages"]["indexing"]["covers"],
+            json!(["find-symbol", "overview", "hover", "def", "refs"])
+        );
+        // 默认档就绪 → 未覆盖族 = 符号索引族（含 not_covered_hint 指引 --stage symbol）。
+        let ready = crate::ready_payload(crate::WaitStage::Semantic, None);
+        assert_eq!(ready["ready"], json!(true));
+        assert_eq!(ready["covers"], json!(["hover", "def", "refs"]));
+        assert_eq!(ready["not_covered"], json!(["find-symbol", "overview"]));
+        assert!(
+            ready["not_covered_hint"]
+                .as_str()
+                .unwrap()
+                .contains("--stage symbol"),
+            "not_covered_hint 必须指向自救档: {ready}"
+        );
+        // advances stage 无未覆盖族 → 省略 hint。
+        let symbol = crate::ready_payload(crate::WaitStage::Symbol, None);
+        assert_eq!(symbol["not_covered"], json!(["hover", "def", "refs"]));
+        let all = crate::ready_payload(crate::WaitStage::Indexing, None);
+        assert_eq!(all["not_covered"], json!([]));
+        assert!(all.get("not_covered_hint").is_none());
+        // empty-ready 载荷 = ready payload + degraded 值。
+        let empty = crate::semantic_empty_ready_payload(crate::WaitStage::Semantic);
+        assert_eq!(empty["degraded"], json!(PROBE_ANSWERED_EMPTY));
+    }
+
+    /// ADR-0016 #5 / bd 0w42：catalog 的 find-symbol 声明 lang 参数与无 lang
+    /// 选择策略（语言证据 → 多 LS 并集 / 无证据 BAD_ARGS 要求 --lang），
+    /// 与 CLI help 文案一致。
+    #[test]
+    fn find_symbol_catalog_declares_lang_arg_and_no_lang_strategy() {
+        let cat = catalog();
+        let fs = &cat["tools"]["find-symbol"];
+        assert_eq!(fs["args"]["lang"]["type"], json!("string"));
+        let desc = fs["args"]["lang"]["description"].as_str().unwrap();
+        assert!(
+            desc.contains("language evidence")
+                && desc.contains("union")
+                && desc.contains("BAD_ARGS")
+                && desc.contains("--lang"),
+            "lang arg 描述缺策略: {desc}"
+        );
+        let strategy = fs["behaviors"]["lang_omitted_strategy"].as_str().unwrap();
+        assert!(
+            strategy.contains("multi-LS union") && strategy.contains("BAD_ARGS"),
+            "lang_omitted_strategy: {strategy}"
+        );
+        assert_eq!(fs["behaviors"]["lang_arg"], json!("lang"));
+        // CLI help 同为一条叙事：全局 --lang + find-symbol 子命令 help。
+        let mut cmd = crate::Cli::command();
+        cmd.build();
+        let lang_help = cmd
+            .get_arguments()
+            .find(|a| a.get_long() == Some("lang"))
+            .and_then(|a| a.get_help())
+            .map(|h| h.to_string())
+            .expect("global --lang help");
+        let fs_help = cmd
+            .find_subcommand("find-symbol")
+            .and_then(|s| s.get_about())
+            .map(|h| h.to_string())
+            .expect("find-symbol help");
+        for (label, text) in [("--lang", lang_help), ("find-symbol", fs_help)] {
+            assert!(
+                text.contains("语言证据") && text.contains("并集") && text.contains("BAD_ARGS"),
+                "{label} help 与 catalog 策略失配: {text}"
+            );
+        }
+        // tools-schema 的 find-symbol 透传 behaviors（单源校验）。
+        let v = schema();
+        assert_eq!(
+            find_tool(&v, "find-symbol")["behaviors"],
+            fs["behaviors"],
+            "find-symbol behaviors 未透传到 tools-schema"
+        );
+    }
+
+    #[test]
+    fn catalog_behaviors_surface_in_tools_schema() {
+        let v = schema();
+        let cat = catalog();
+        let tools = v["tools"].as_array().expect("tools array");
+        let mut checked = 0usize;
+        for (name, def) in cat["tools"].as_object().expect("tools") {
+            let Some(beh) = def.get("behaviors") else {
+                continue;
+            };
+            let schema_tool = tools
+                .iter()
+                .find(|t| t["cli_name"] == json!(name))
+                .unwrap_or_else(|| panic!("catalog 工具 {name} 不在 tools-schema"));
+            assert_eq!(
+                &schema_tool["behaviors"], beh,
+                "{name}: catalog behaviors 未透传到 tools-schema"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 10, "catalog behaviors 条目过少: {checked}");
+    }
+
     #[tokio::test]
     async fn schema_dispatch_builtin_envelope_roundtrip() {
         // __schema__ 走 dispatch_shell_cmd_with 的内建分支：不触碰 daemon（reensure
@@ -567,5 +1241,55 @@ mod tests {
         assert_eq!(parsed["id"], json!(7));
         assert_eq!(parsed["ok"], json!(true));
         assert!(parsed["data"]["tools"].is_array());
+    }
+
+    #[test]
+    fn hierarchy_tool_request_normalizes_one_based_item_to_lsp_zero_based() {
+        // 新 wire 形态（prepare 出站）：相对 `file` + PascalCase `kind` + 1-based range，
+        // 直接原样喂回 call-hierarchy / type-hierarchy；CLI 不预减坐标（交 supervisor 按
+        // project_root 一次还原 file:// uri + 数值 kind + 0-based），避免双重 -1。
+        let item_json = json!({
+            "name": "Cart",
+            "kind": "Class",
+            "file": "src/cart.ts",
+            "range": { "start": { "line": 3, "character": 1 }, "end": { "line": 5, "character": 2 } },
+            "selectionRange": { "start": { "line": 3, "character": 7 }, "end": { "line": 3, "character": 11 } }
+        })
+        .to_string();
+        let mut cmd = Some(crate::Cmd::CallHierarchy {
+            op: "incoming".into(),
+            file: None,
+            line: None,
+            col: None,
+            item: Some(item_json.clone()),
+        });
+        let (tool, args) = crate::tool_request(&cmd).expect("call-hierarchy request");
+        assert_eq!(tool, "call-hierarchy");
+        assert_eq!(args["item"]["file"], json!("src/cart.ts"));
+        assert_eq!(args["item"]["kind"], json!("Class"));
+        assert_eq!(args["item"]["range"]["start"]["line"], json!(3));
+        assert_eq!(args["item"]["range"]["start"]["character"], json!(1));
+        assert_eq!(args["item"]["selectionRange"]["start"]["line"], json!(3));
+        assert_eq!(
+            args["item"]["selectionRange"]["start"]["character"],
+            json!(7)
+        );
+
+        cmd = Some(crate::Cmd::TypeHierarchy {
+            op: "supertypes".into(),
+            file: None,
+            line: None,
+            col: None,
+            item: Some(item_json),
+        });
+        let (tool, args) = crate::tool_request(&cmd).expect("type-hierarchy request");
+        assert_eq!(tool, "type-hierarchy");
+        assert_eq!(args["item"]["file"], json!("src/cart.ts"));
+        assert_eq!(args["item"]["kind"], json!("Class"));
+        assert_eq!(args["item"]["range"]["start"]["line"], json!(3));
+        assert_eq!(
+            args["item"]["selectionRange"]["start"]["character"],
+            json!(7)
+        );
     }
 }

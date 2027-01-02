@@ -654,7 +654,7 @@ daemon 启动时读取一次；非法值（负数/非数字）warn 后用默认�
 
 ## 9. 相对 DESIGN.md 的差异记录（ADR 式，供 v0.2 汇总）
 
-> A1–A14 逐条对应 `docs/adr/0001~0014` 完整决策记录（NNN-kebab 文件名，序号不复用）；本表为摘要，背景/备选/后果以 ADR 文件为准。
+> A1–A16 逐条对应 `docs/adr/0001~0016` 完整决策记录（NNN-kebab 文件名，序号不复用）；本表为摘要，背景/备选/后果以 ADR 文件为准。
 
 | # | 决策 | 理由与代价 |
 |---|---|---|
@@ -672,6 +672,8 @@ daemon 启动时读取一次；非法值（负数/非数字）warn 后用默认�
 | A12 | content_version 版本账本 + 第 11 个 wire 错误码 `STALE_READ`（`docs/adr/0012`，bd serena-rust-1282） | 多 agent 同仓写碰撞从静默覆盖变结构化拒绝（重放三要素 expected/current/changed_since）；校验+bump 单点收口 `recorded_write`（门内，零竞窗）；expected_version 未提供零破坏；others_active 搭车可见；枚举纯新增非破坏 |
 | A13 | 第 12 个 wire 错误码 `AMBIGUOUS_SYMBOL` + 写类工具同名符号多候选拒写 / `--line/--col` 消歧（`docs/adr/0013`，GitHub Be90nia/serena-cli#1） | 裸符号名写寻址同名多候选从静默取首个（真实事故：结构体字段被同名方法体错替）变结构化拒绝（候选清单 name/kind/1-based 行:列/容器链）；消歧坐标命中 → 精准写入 + warning；5 写工具单点根修 `resolve_exact_multi`；枚举纯新增 + optional 字段非破坏 |
 | A14 | 会话级 open filter + `CoreError::OpenRejected`（`docs/adr/0014`，wave4 §A5） | hybrid 主会话 didOpen ts/js 会 invalidate svelteserver export snapshot（上游 0e3fdc7a `can_open_in_ls`）：主会话永不打开 ts/js，拒绝显式报错（wave3 `MAIN_LANGUAGE_IDS` languageId 表撤销）；未映射 wire 前落 INTERNAL —— `BAD_ARGS` 映射 B6 同波补（§0.6-2） |
+| A15 | 符号寻址收敛为单一层 + 披露策略显式化（`docs/adr/0015`，bd qfid/g300/ooc3） | 三套寻址策略（写严格拒 / `--symbol` 首中+note / `symbol-body` 静默首中）收敛为 `(entries, name, pos_hint) → Resolution` + `strict`/`disclose` 策略参数，删除 silent 档；候选按 `(file, name, range.start, range.end)` 去重；`edit-context` 锚点取消静默 `(0,0)` 回退改显式 null+原因；唯一命中 wire 零变化，读路径新增 warning/candidates 为 additive |
+| A16 | 完整性/就绪/空结果类断言必须声明参照物（`docs/adr/0016`，bd 9u5y/0w42/w7ma/3exc） | `truncated`/`ready`/`empty`/`degraded` 必须声明相对什么；参照物不在手时透传上游元数据或降级为未知，禁以 `false` 断言；repo-map 完整性三分离（truncated/input_complete/files_failed）；`wait-ready` 声明覆盖工具族、degraded 绑本次查询不绑会话历史、词表单源；出站位置基准统一 1-based（含 fitness function，breaking 变更进 CHANGELOG） |
 
 **本文档不决定**（遵循任务非目标）：§11 开放问题（项目名、replace-body 里程碑归属等）维持 DESIGN.md 现状，不在此拍板。
 

@@ -278,6 +278,13 @@ pub(crate) async fn ct_impact(
     let type_hover = match sup.tool_hover(root, &def_rel, line, col, None).await {
         Ok(Some(h)) => {
             let mut v = serde_json::to_value(&h).unwrap_or(Value::Null);
+            if let Some(r) = v.as_object_mut().and_then(|o| o.get_mut("range")) {
+                let mut wrapper = json!({ "range": r.take() });
+                crate::wire_pos::normalize_output_positions("hover", &mut wrapper);
+                if let Some(nr) = wrapper.get("range").cloned() {
+                    v["range"] = nr;
+                }
+            }
             clamp_json_strings(&mut v, HOVER_MAX_CHARS);
             v
         }
@@ -287,7 +294,7 @@ pub(crate) async fn ct_impact(
     let find_test = crate::recipe::find_test(sup, root, symbol).await?;
     let mut env = json!({
         "symbol": symbol,
-        "definition": { "file": def_rel, "line": line, "col": col },
+        "definition": { "file": def_rel, "line": line + 1, "col": col + 1 },
         "refs_count": refs_count,
         "refs": ref_entries,
         "type_hover": type_hover,

@@ -78,7 +78,7 @@ const AFTER_HELP_GUIDE: &str = "\
   事务/工作流  undo redo diff find-test test recipe
   LS/环境      status project-info change-history warm wait-ready stop-all install uninstall ls-use ls-list ls-remove doctor shell lint-shell tools-schema
 
-约定: 行号一律 1-based 含端；stdout 只出 JSON（成功=data 载荷 / 失败=error 对象 {code,message,retryable}，用法错 rc=2 同流），stderr=[warn]/[hint]/[error] 人读行；
+约定: 行号一律 1-based 含端；stdout 只出 JSON（成功=data 载荷 / 失败=error 对象 {code,message,retryable}，用法错 rc=2 同流），warning 字段只在 stdout（机器通道）；stderr 只出不同文的人读补充（[hint]/[error]/usage/注册表加载告警）；
 全局旗在子命令前后均可传: --project --lang --json --compress --max-tokens --dry-run --invocation-id --request-timeout --index-timeout --warmup-timeout；
 写类命令支持全局 --dry-run（返 would_write[].patch 预览）。";
 
@@ -111,7 +111,8 @@ struct Cli {
     json: bool,
 
     /// 覆盖文件扩展名探测：多语言项目用 (如 --lang typescript 在 .ts 项目里用 TS LS)。
-    /// find-symbol 不指定时也用它过滤到单 LS。
+    /// 显式指定时仅查该单 LS；find-symbol 不指定时按项目语言证据选 LS——多语言命中
+    /// 各 LS 结果并集，无证据 BAD_ARGS 要求 --lang。
     #[arg(long, global = true, value_name = "LANG")]
     lang: Option<String>,
 
@@ -201,7 +202,9 @@ enum Cmd {
         #[arg(long, value_name = "GEN")]
         wait_gen: Option<u64>,
     },
-    /// 全 workspace 跨文件符号查找（workspace/symbol）。
+    /// 全 workspace 跨文件符号查找（workspace/symbol）。`--lang` 指定仅查该单 LS；
+    /// 缺省按项目语言证据选 LS（多语言匹配 → 各 LS 并集），无证据 BAD_ARGS 要求 --lang。
+    /// 空结果带 degraded 时按 warning 自救（未证符号索引就绪 → wait-ready --stage symbol）。
     FindSymbol {
         /// 子串或正则（取决于 LSP server 行为，clangd 默认子串）。
         query: String,
@@ -378,7 +381,7 @@ enum Cmd {
         #[arg(long = "symbol", value_name = "NAME")]
         symbol_flag: Option<String>,
     },
-    /// 全 workspace 符号地图（按热度档排序 top N；响应带 truncated/raw_count）。
+    /// 热度 top-N 符号视图（非 symbol-tree 替代；响应带 truncated（本工具裁剪）/input_complete（上游完整）等完整性字段）。
     RepoMap {
         /// top N 符号（默认 20）。`--max-symbols` 是本参数的可见别名（同义）。
         /// 区别于全局 `--max-tokens`：本参数是条数硬上限、先应用；
@@ -409,13 +412,14 @@ enum Cmd {
         timeout_secs: u64,
     },
     // bd serena-rust-55m / bxd（内部追踪号，不入 --help）
-    /// 阻塞到就绪：循环探测。`--stage symbol` =
-    /// overview 首符号非空即就绪（符号索引层，秒级）；`--stage indexing` =
-    /// RA Indexing progress end 真就绪屏障（bd 0vj1；hover/def 的 prime-caches
-    /// 路径收敛，预算按 Cargo.lock 规模 60-300s）；`--stage semantic`（默认，
-    /// 保持现行为）= hover contents 非空（类型分析层；未就绪响应带 warning，
-    /// 解析即判据）。就绪 exit 0；超时 exit 4。探测间隔 500ms 起指数退避到 2s
-    /// 封顶，进度（含阶段）单行打 stderr。
+    /// 阻塞到就绪：循环探测。就绪 exit 0（stdout JSON：stage/ready/covers/
+    /// not_covered[+hint]，未覆盖族附 not_covered 提示）；超时 exit 4
+    /// （stdout JSON：reason=probe_timeout）。`--stage symbol` = overview 首符号
+    /// 非空即就绪（覆盖 find-symbol/overview；秒级）；`--stage semantic`（默认）=
+    /// hover contents 非空（覆盖 hover/def/refs；不覆盖符号索引 → not_covered:
+    /// find-symbol/overview）；`--stage def` = def 非空（覆盖 def/refs）；
+    /// `--stage indexing` = Indexing progress end 真就绪屏障（全族；bd 0vj1）。
+    /// 探测间隔 500ms 起指数退避到 2s 封顶，进度（含阶段）单行打 stderr。
     WaitReady {
         /// 探测目标文件（默认项目内首个源文件，路径相对项目根或绝对）。
         #[arg(long, value_name = "FILE")]
@@ -424,9 +428,10 @@ enum Cmd {
         /// 覆盖默认 120s（显式 --timeout 优先；非法值 warn + 用默认）。
         #[arg(long, value_name = "N")]
         timeout: Option<u64>,
-        /// 就绪档位：symbol = 符号索引可用；semantic = hover 类型分析可用；
-        /// def = 语义解析层可用（def 非空，与 def/refs 同层——hover 就绪后 def
-        /// 仍可能空窗，紧接着要跑 def/refs 的用这档）。
+        /// 就绪档位（覆盖工具族见 wait-ready --help / tools-schema readiness_coverage）：
+        /// symbol = find-symbol/overview；semantic = hover/def/refs（默认；不覆盖
+        /// find-symbol/overview，响应附 not_covered 提示）；def = def/refs；
+        /// indexing = 全族（Indexing progress end 屏障）。
         #[arg(long, value_enum, default_value_t = WaitStage::Semantic)]
         stage: WaitStage,
         /// GH#4：同步阻塞到就绪——抑制语义探针 3 连超时的早降级出口（1aon），
@@ -1293,24 +1298,12 @@ async fn run_direct(cli: &Cli) -> ExitCode {
         .await
     {
         Ok(data) => {
-            // O2（bd serena-rust-bxd）对齐 forward：warning 上 stderr，不吞。
-            if let Some(w) = data.get("warning").and_then(|v| v.as_str()) {
-                eprintln!("[warn] {w}");
-            }
-            // bd serena-rust-mfht F6：hint 仅在 warning 暗示语义未就绪时打，
-            // 项目切换等无关 warning 不再误导 agent「重试/等就绪」。
-            if let Some(w) = data.get("warning").and_then(|v| v.as_str())
-                && payload_is_empty(&data)
-                && warning_suggests_index_warming(w)
-            {
-                eprintln!(
-                    "[hint] index warming: semantic layer not ready, empty result may be false negative (rerun or use wait-ready)"
-                );
-            }
             match print_json(&data) {
                 Ok(()) => {
-                    if let Some(h) = response_stderr_hint(tool, &data) {
-                        eprintln!("[hint] {h}");
+                    // bd serena-rust-8db5 ②：warning 只走 stdout JSON 机器通道，
+                    // stderr 仅出不同文的人读补充 hint（禁止同文复述）。
+                    for line in success_stderr_lines(tool, &data, WARMING_HINT_DIRECT) {
+                        eprintln!("{line}");
                     }
                     ExitCode::SUCCESS
                 }
@@ -1517,6 +1510,106 @@ enum WaitStage {
     Indexing,
 }
 
+/// ADR-0016 #4（bd 0w42）：就绪契约单源——各档覆盖的工具族。wait-ready 响应、
+/// tools-schema 的 readiness_coverage 与对账测试同源。
+pub(crate) const READY_ALL_TOOLS: &[&str] = &["find-symbol", "overview", "hover", "def", "refs"];
+
+/// 档位覆盖：symbol = 符号索引（find-symbol/overview）；semantic = 类型分析层
+/// （hover/def/refs）；def = def/refs（hover 就绪后 def 仍可能空窗，bd y3c1）；
+/// indexing = Indexing progress end 真就绪屏障（全族）。
+pub(crate) fn stage_coverage(stage: WaitStage) -> &'static [&'static str] {
+    match stage {
+        WaitStage::Symbol => &["find-symbol", "overview"],
+        WaitStage::Semantic => &["hover", "def", "refs"],
+        WaitStage::Def => &["def", "refs"],
+        WaitStage::Indexing => READY_ALL_TOOLS,
+    }
+}
+
+pub(crate) fn stage_not_covered(stage: WaitStage) -> Vec<&'static str> {
+    let covers = stage_coverage(stage);
+    READY_ALL_TOOLS
+        .iter()
+        .copied()
+        .filter(|t| !covers.contains(t))
+        .collect()
+}
+
+const SYMBOL_TOOLS: &[&str] = &["find-symbol", "overview"];
+const SEMANTIC_TOOLS: &[&str] = &["hover", "def", "refs"];
+
+/// 未覆盖族的自救提示（按未覆盖工具族拼，避免提示与当前档无关）。
+fn not_covered_hint(uncovered: &[&str]) -> Option<String> {
+    if uncovered.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    if uncovered.iter().any(|t| SYMBOL_TOOLS.contains(t)) {
+        parts.push("run `wait-ready --stage symbol` for find-symbol/overview");
+    }
+    if uncovered.iter().any(|t| SEMANTIC_TOOLS.contains(t)) {
+        parts
+            .push("run `wait-ready --stage def` (def/refs) or `--stage semantic` (hover/def/refs)");
+    }
+    Some(format!("not covered by this stage — {}", parts.join("; ")))
+}
+
+/// tools-schema 的 wait-ready 就绪契约（`readiness_coverage` 字段）。
+pub(crate) fn readiness_contract_json() -> serde_json::Value {
+    let mut stages = serde_json::Map::new();
+    for stage in [
+        WaitStage::Symbol,
+        WaitStage::Semantic,
+        WaitStage::Def,
+        WaitStage::Indexing,
+    ] {
+        let uncovered = stage_not_covered(stage);
+        stages.insert(
+            wait_stage_name(stage).to_string(),
+            json!({
+                "covers": stage_coverage(stage),
+                "not_covered": uncovered,
+                "not_covered_hint": not_covered_hint(&uncovered),
+            }),
+        );
+    }
+    json!({
+        "default_stage": wait_stage_name(WaitStage::Semantic),
+        "all_tools": READY_ALL_TOOLS,
+        "stages": stages,
+    })
+}
+
+/// wait-ready 就绪载荷（stdout 机器通道，exit 0）：声明本档覆盖的工具族与
+/// 未覆盖族（ADR-0016 #4：`ready` 必须能回答「相对哪些工具族」；默认 semantic
+/// 档对 find-symbol/overview 附 not_covered 提示）。
+pub(crate) fn ready_payload(stage: WaitStage, degraded: Option<&str>) -> serde_json::Value {
+    let not_covered = stage_not_covered(stage);
+    let mut v = json!({
+        "stage": wait_stage_name(stage),
+        "ready": true,
+        "covers": stage_coverage(stage),
+        "not_covered": not_covered,
+    });
+    if let Some(d) = degraded {
+        v["degraded"] = json!(d);
+    }
+    if let Some(hint) = not_covered_hint(&not_covered) {
+        v["not_covered_hint"] = json!(hint);
+    }
+    v
+}
+
+/// 就绪 stderr 行尾的未覆盖族提示（与 ready_payload 同源）。
+fn not_covered_note(stage: WaitStage) -> String {
+    let uncovered = stage_not_covered(stage);
+    if uncovered.is_empty() {
+        String::new()
+    } else {
+        format!("; not_covered: {}", uncovered.join(", "))
+    }
+}
+
 /// 读类工具输出档位（find-symbol / search `--format`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -1620,7 +1713,7 @@ fn probe_timeout_payload(stage: WaitStage) -> serde_json::Value {
     json!({
         "stage": wait_stage_name(stage),
         "ready": false,
-        "reason": "probe_timeout",
+        "reason": tools_schema::PROBE_TIMEOUT_REASON,
         "hint": PROBE_TIMEOUT_HINT,
     })
 }
@@ -1647,11 +1740,7 @@ fn bump_empty_answer_rounds(prev: usize, probes_ok: usize, any_probe_failed: boo
 /// bd serena-rust-lxwk：empty-ready 闩的 stdout 机器读载荷（与 probe_timeout
 /// 对称；degraded 说明口径——ready = LS 应答可达，语义内容可能恒空）。
 fn semantic_empty_ready_payload(stage: WaitStage) -> serde_json::Value {
-    json!({
-        "stage": wait_stage_name(stage),
-        "ready": true,
-        "degraded": "probe-answered-empty",
-    })
+    ready_payload(stage, Some(tools_schema::PROBE_ANSWERED_EMPTY))
 }
 
 /// 1aon 早降级出口判定（GH#4 `--wait-until-ready`）：旗标置位时抑制 3 连超时
@@ -1777,6 +1866,8 @@ fn name_column_in_line(line_text: &str, name: &str) -> Option<u32> {
 /// 候选偏置：Class/Function/Method/Constructor 优先（语义 hover 最稳，冷窗口
 /// 局部变量 hover 常空）；无任何该类符号时不截断全量扫描，避免 import/属性形态
 /// 挤掉唯一可打点符号。候选全灭由调用方在进度行点明根因。
+/// 将 `overview` 1-based wire 坐标（ADR-0016 #7 / bd 3exc）换算回 0-based LSP 探针
+/// 位置，供 `/tools/hover`、`/tools/def` 内部探针直传。
 fn hover_probe_positions(data: &serde_json::Value, file_text: Option<&str>) -> Vec<(u32, u32)> {
     let Some(symbols) = data.as_array() else {
         return Vec::new();
@@ -1803,8 +1894,8 @@ fn hover_probe_positions(data: &serde_json::Value, file_text: Option<&str>) -> V
         let sel_start = sym.get("selectionRange").and_then(|r| r.get("start"));
         if let Some((line, col)) = sel_start.and_then(|s| {
             Some((
-                s.get("line")?.as_u64()? as u32,
-                s.get("character")?.as_u64()? as u32,
+                (s.get("line")?.as_u64()? as u32).saturating_sub(1),
+                (s.get("character")?.as_u64()? as u32).saturating_sub(1),
             ))
         }) {
             out.push((line, col));
@@ -1815,7 +1906,11 @@ fn hover_probe_positions(data: &serde_json::Value, file_text: Option<&str>) -> V
         let (Some(name), Some(range_start)) = (name, range_start) else {
             continue;
         };
-        let Some(start_line) = range_start.get("line").and_then(|v| v.as_u64()) else {
+        let Some(start_line_0) = range_start
+            .get("line")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| v.checked_sub(1))
+        else {
             continue;
         };
         // bd serena-rust-lxwk：整名优先（既有行为）；整名不在窗口内时逐词回退
@@ -1830,12 +1925,12 @@ fn hover_probe_positions(data: &serde_json::Value, file_text: Option<&str>) -> V
         );
         'outer: for cand in candidates {
             for off in 0..3u64 {
-                let Some(l) = lines.get((start_line + off) as usize) else {
+                let Some(l) = lines.get((start_line_0 + off) as usize) else {
                     break;
                 };
                 let l = l.strip_suffix('\r').unwrap_or(l);
                 if let Some(col) = name_column_in_line(l, cand) {
-                    out.push(((start_line + off) as u32, col));
+                    out.push(((start_line_0 + off) as u32, col));
                     break 'outer;
                 }
             }
@@ -2134,7 +2229,7 @@ async fn cmd_wait_ready(
                 Err(e) => eprintln!("wait-ready: re-ensure failed (keep waiting): {e}"),
             }
         }
-        // 段 1：符号索引——overview 首符号位置（LSP 0-based，wire 契约直接透传）。
+        // 段 1：符号索引——overview 首符号位置（1-based wire 契约，仅判非空）。
         let overview = probe_tool_call_capped(
             &client,
             &base,
@@ -2224,19 +2319,23 @@ async fn cmd_wait_ready(
             // 等待收敛（end 到达 / 分档超时 + documentSymbol 兜底），本调用返回即屏障
             // 已过 —— 载荷不判形，就绪语义在服务端等待而非响应内容。
             if overview.is_some() {
+                println!("{}", ready_payload(stage, None));
                 eprintln!(
-                    "ready (indexing) in {}s{}",
+                    "ready (indexing) in {}s{}{}",
                     started.elapsed().as_secs(),
-                    ready_progress_note(last_progress.as_deref())
+                    ready_progress_note(last_progress.as_deref()),
+                    not_covered_note(stage)
                 );
                 return ExitCode::SUCCESS;
             }
         } else if symbol_up.is_some() {
             if stage == WaitStage::Symbol {
+                println!("{}", ready_payload(stage, None));
                 eprintln!(
-                    "ready (symbol) in {}s{}",
+                    "ready (symbol) in {}s{}{}",
                     started.elapsed().as_secs(),
-                    ready_progress_note(last_progress.as_deref())
+                    ready_progress_note(last_progress.as_deref()),
+                    not_covered_note(stage)
                 );
                 return ExitCode::SUCCESS;
             }
@@ -2283,10 +2382,12 @@ async fn cmd_wait_ready(
                     }
                     match probe {
                         Ok(data) if def_ready(&data) => {
+                            println!("{}", ready_payload(stage, None));
                             eprintln!(
-                                "ready (def) in {}s{}",
+                                "ready (def) in {}s{}{}",
                                 started.elapsed().as_secs(),
-                                ready_progress_note(last_progress.as_deref())
+                                ready_progress_note(last_progress.as_deref()),
+                                not_covered_note(stage)
                             );
                             return ExitCode::SUCCESS;
                         }
@@ -2356,10 +2457,12 @@ async fn cmd_wait_ready(
                 }
                 match probe {
                     Ok(data) if hover_ready(&data) => {
+                        println!("{}", ready_payload(stage, None));
                         eprintln!(
-                            "ready in {}s{}",
+                            "ready in {}s{}{}",
                             started.elapsed().as_secs(),
-                            ready_progress_note(last_progress.as_deref())
+                            ready_progress_note(last_progress.as_deref()),
+                            not_covered_note(stage)
                         );
                         return ExitCode::SUCCESS;
                     }
@@ -2426,10 +2529,12 @@ async fn cmd_wait_ready(
                 .await
                 {
                     Ok(data) if data.get("raw_count").and_then(|v| v.as_u64()).unwrap_or(0) > 0 => {
+                        println!("{}", ready_payload(WaitStage::Symbol, None));
                         eprintln!(
-                            "ready (symbol, find-symbol `{stem}`) in {}s{}",
+                            "ready (symbol, find-symbol `{stem}`) in {}s{}{}",
                             started.elapsed().as_secs(),
-                            ready_progress_note(last_progress.as_deref())
+                            ready_progress_note(last_progress.as_deref()),
+                            not_covered_note(WaitStage::Symbol)
                         );
                         return ExitCode::SUCCESS;
                     }
@@ -2473,10 +2578,11 @@ async fn cmd_wait_ready(
         {
             println!("{}", semantic_empty_ready_payload(stage));
             eprintln!(
-                "ready ({}, degraded probe-answered-empty) in {}s{}",
+                "ready ({}, degraded probe-answered-empty) in {}s{}{}",
                 wait_stage_name(stage),
                 started.elapsed().as_secs(),
-                ready_progress_note(last_progress.as_deref())
+                ready_progress_note(last_progress.as_deref()),
+                not_covered_note(stage)
             );
             return ExitCode::SUCCESS;
         }
@@ -3315,7 +3421,10 @@ fn tool_request(cmd: &Option<Cmd>) -> Option<(&'static str, serde_json::Value)> 
                 args["col"] = json!(c);
             }
             if let Some(it) = item {
-                // 解析 agent 传入的 JSON item 字符串；解析失败留原串（supervisor 端会拒）。
+                // 解析 agent 传入的 JSON item 字符串（prepare 出站的 1-based + 相对 `file` +
+                // PascalCase `kind`）；此处不预减坐标，由 supervisor `dispatch_tool` 按
+                // `project_root` 一次性经 `normalize_hierarchy_item_inbound_with_root` 还原
+                // `file://` URI + 数值 `kind` + 0-based 坐标，避免双重 -1（bd 3exc + bd xr4n）。
                 args["item"] = serde_json::from_str(it)
                     .unwrap_or_else(|_| serde_json::Value::String(it.clone()));
             }
@@ -3724,11 +3833,6 @@ async fn forward(
     match payload.get("ok").and_then(|v| v.as_bool()) {
         Some(true) => {
             let data = payload.get("data").unwrap_or(&serde_json::Value::Null);
-            // bd serena-rust-bxd O2：人类可读模式不再吞 supervisor warning ——
-            // 统一打 stderr（--json 模式 warning 字段本就随 data 透传，不动）。
-            if let Some(w) = data.get("warning").and_then(|v| v.as_str()) {
-                eprintln!("[warn] {w}");
-            }
             // bd serena-rust-c6pb：多语言聚合信封（find-symbol 等）把 per-lang
             // NotInstalled 折进 warning 而非 error——warning 同判补环境错位 hint
             // （语言不可定时无从复算，静默跳过）。
@@ -3738,19 +3842,6 @@ async fn forward(
                 .is_some_and(|w| w.contains("not installed"))
             {
                 ls_env_mismatch_hint(&client, base, token.as_str(), lang, &project_root).await;
-            }
-            // 空结果 + warning = 「没符号」可能是「没就绪」（we0/暖机窗口）→
-            // 误导性最强的形态，额外给固定 hint；正常空（无 warning）不打，不误报。
-            // bd serena-rust-y3c1：hint 附降级指引——documentSymbol 层工具常已可用。
-            // bd serena-rust-mfht F6：hint 仅在 warning 暗示语义未就绪时打，
-            // 项目切换等无关 warning 不再误导 agent「重试/等就绪」。
-            if let Some(w) = data.get("warning").and_then(|v| v.as_str())
-                && payload_is_empty(data)
-                && warning_suggests_index_warming(w)
-            {
-                eprintln!(
-                    "[hint] index warming: semantic layer not ready, empty result may be false negative (rerun or use wait-ready --stage def); documentSymbol-layer tools (find-referencing-code-snippets / overview / symbol-body) may already work"
-                );
             }
             // bd e1f4：undo 遇 sha 冲突 discard 后立即停止（时间线乱，禁
             // fall-through）——载荷仍是成功形态（undone/skipped 可解析），但
@@ -3762,9 +3853,10 @@ async fn forward(
                 0u8
             };
             print_json(data).map_err(|e| e.to_string())?;
-            // C2 kk6s：hint 紧跟响应输出（stdout 之后），stdout 本身零改动。
-            if let Some(h) = response_stderr_hint(tool, data) {
-                eprintln!("[hint] {h}");
+            // C2 kk6s + bd serena-rust-8db5 ②：hint 紧跟响应输出（stdout 之后），
+            // stdout 本身零改动；warning 只在 stdout，stderr 不复述同文。
+            for line in success_stderr_lines(tool, data, WARMING_HINT_FORWARD) {
+                eprintln!("{line}");
             }
             Ok(exit)
         }
@@ -5679,6 +5771,32 @@ fn warning_suggests_index_warming(w: &str) -> bool {
         || l.contains("results may be partial")
 }
 
+/// 语义未就绪（warning 联动）的等就绪补充 hint：forward 版（带降级指引）与
+/// `--direct` 版（精简）。文案与 warning 本体不同——通道归属禁止 stderr 复述
+/// stdout warning 原文（bd serena-rust-8db5 ②）。
+const WARMING_HINT_FORWARD: &str = "index warming: semantic layer not ready, empty result may be false negative (rerun or use wait-ready --stage def); documentSymbol-layer tools (find-referencing-code-snippets / overview / symbol-body) may already work";
+const WARMING_HINT_DIRECT: &str = "index warming: semantic layer not ready, empty result may be false negative (rerun or use wait-ready)";
+
+/// 成功响应的 stderr 人读补充行（forward 与 `--direct` 共用；bd serena-rust-8db5
+/// ② 通道归属）：stdout JSON 的 `warning` 字段是唯一机器通道，stderr 只承载
+/// 不同文的人读补充（`[hint]`），禁止同文复述 warning；同一根因只在一处出现。
+fn success_stderr_lines(tool: &str, data: &serde_json::Value, warming_hint: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    // bd serena-rust-mfht F6：hint 仅在 warning 暗示语义未就绪 + 空结果时打，
+    // 项目切换等无关 warning 不误导 agent「重试/等就绪」。
+    if data
+        .get("warning")
+        .and_then(|v| v.as_str())
+        .is_some_and(|w| payload_is_empty(data) && warning_suggests_index_warming(w))
+    {
+        lines.push(format!("[hint] {warming_hint}"));
+    }
+    if let Some(h) = response_stderr_hint(tool, data) {
+        lines.push(format!("[hint] {h}"));
+    }
+    lines
+}
+
 /// Print JSON pretty; map serde_json errors to ToolError::Serialize (uniform exit 3 path).
 fn print_json(v: &serde_json::Value) -> Result<(), ToolError> {
     println!(
@@ -7487,6 +7605,12 @@ fn inject_compact_arg(args: &mut serde_json::Value, json_flag: bool) {
     }
     if let Some(obj) = args.as_object_mut() {
         obj.insert("_compact".into(), serde_json::json!(false));
+        // find-symbol 的 clap default_value_t = OutFormat::Full 会始终下发 `"format": "full"`；
+        // 全局 `--json` 须将其升为 `"json"`，否则 supervisor `match out_format` 命中 `Full`
+        // 继续走 compact 二元组，导致 `find-symbol <q> --json` 静默忽略 `--json`（bd xr4n 真机抓出）。
+        if obj.get("format").and_then(|v| v.as_str()) == Some("full") {
+            obj.insert("format".into(), serde_json::json!("json"));
+        }
     }
 }
 
@@ -7548,13 +7672,23 @@ mod tests {
         }
     }
 
-    /// --json：args 注入 `_compact=false`（supervisor envelope 走原始 LSP 形态）。
+    /// --json：args 注入 `_compact=false`（supervisor envelope 走全字段形态）；
+    /// find-symbol 默认 `format:"full"` 亦随 `--json` 升为 `"json"`（不覆盖显式 `brief`）。
     #[test]
     fn json_flag_injects_compact_false() {
         let mut args = json!({"file": "a.rs", "line": 1, "col": 2});
         inject_compact_arg(&mut args, true);
         assert_eq!(args["_compact"], serde_json::Value::Bool(false));
         assert_eq!(args["file"], "a.rs"); // 原有 args 不丢
+
+        let mut fs_full = json!({"query": "total", "limit": 50, "format": "full"});
+        inject_compact_arg(&mut fs_full, true);
+        assert_eq!(fs_full["_compact"], serde_json::Value::Bool(false));
+        assert_eq!(fs_full["format"], serde_json::json!("json"));
+
+        let mut fs_brief = json!({"query": "total", "limit": 50, "format": "brief"});
+        inject_compact_arg(&mut fs_brief, true);
+        assert_eq!(fs_brief["format"], serde_json::json!("brief"));
     }
 
     /// 无 --json：args 一字不动 → 默认紧凑 wire 零变化。
@@ -8122,10 +8256,10 @@ mod net_retry_tests {
 
     #[test]
     fn probe_positions_prefers_selection_range() {
-        // wire 带 selectionRange → 直接用其 start，不查文件文本。
+        // overview 1-based wire 带 selectionRange → 直接用其 start -1 转 0-based 探针，不查文件文本。
         let wire = json!([
-            {"name": "Foo", "range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 16}},
-             "selectionRange": {"start": {"line": 2, "character": 13}, "end": {"line": 2, "character": 16}}}
+            {"name": "Foo", "range": {"start": {"line": 3, "character": 1}, "end": {"line": 3, "character": 17}},
+             "selectionRange": {"start": {"line": 3, "character": 14}, "end": {"line": 3, "character": 17}}}
         ]);
         assert_eq!(
             hover_probe_positions(&wire, Some("public class Foo")),
@@ -8135,9 +8269,9 @@ mod net_retry_tests {
 
     #[test]
     fn probe_positions_locate_symbol_name_in_range_line() {
-        // 无 selectionRange → range.start 行内按 name 文本定位（UTF-16 列）。
+        // 无 selectionRange → 1-based range.start.line -1 行内按 name 文本定位（0-based UTF-16 列）。
         let wire = json!([
-            {"name": "Greeter", "range": {"start": {"line": 2, "character": 0}, "end": {"line": 4, "character": 1}}}
+            {"name": "Greeter", "range": {"start": {"line": 3, "character": 1}, "end": {"line": 5, "character": 2}}}
         ]);
         let text = "namespace App;\n\npublic class Greeter\n{\n}\n";
         assert_eq!(
@@ -8147,7 +8281,7 @@ mod net_retry_tests {
         );
         // UTF-16 偏移：非 ASCII 前缀按 code unit 计列，不是字节/char 混算。
         let wire_cjk = json!([
-            {"name": "值", "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 8}}}
+            {"name": "值", "range": {"start": {"line": 1, "character": 1}, "end": {"line": 1, "character": 9}}}
         ]);
         assert_eq!(
             hover_probe_positions(&wire_cjk, Some("let 值 = 1;")),
@@ -8161,8 +8295,8 @@ mod net_retry_tests {
         // → 丢弃候选，绝不退 range.start——行首 stdlib/修饰 token 的 hover 恒空，
         // 会把已就绪永判 pending。全 null/空 hover 仍判 pending（等待语义不变）。
         let wire = json!([
-            {"name": "p", "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 9}}},
-            {"name": "q", "range": {"start": {"line": 9, "character": 2}, "end": {"line": 9, "character": 12}}}
+            {"name": "p", "range": {"start": {"line": 1, "character": 5}, "end": {"line": 1, "character": 10}}},
+            {"name": "q", "range": {"start": {"line": 10, "character": 3}, "end": {"line": 10, "character": 13}}}
         ]);
         assert_eq!(
             hover_probe_positions(&wire, Some("<div>\n</div>")),
@@ -8171,8 +8305,8 @@ mod net_retry_tests {
         );
         // name 可定位的用户标识符保留（同轮混排只留可定位者）。
         let wire_mixed = json!([
-            {"name": "p", "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 9}}},
-            {"name": "main", "range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 10}}}
+            {"name": "p", "range": {"start": {"line": 1, "character": 5}, "end": {"line": 1, "character": 10}}},
+            {"name": "main", "range": {"start": {"line": 3, "character": 1}, "end": {"line": 3, "character": 11}}}
         ]);
         assert_eq!(
             hover_probe_positions(&wire_mixed, Some("<div>\n</div>\nfn main() {}\n")),
@@ -8189,7 +8323,7 @@ mod net_retry_tests {
     fn probe_positions_whole_word_skips_substring_hit() {
         // 子串命中 `running` 不是 `run` —— 整词精化后落在真正的 run 名字上。
         let wire = json!([
-            {"name": "run", "kind": "Function", "range": {"start": {"line": 0, "character": 0}, "end": {"line": 3, "character": 1}}}
+            {"name": "run", "kind": "Function", "range": {"start": {"line": 1, "character": 1}, "end": {"line": 4, "character": 2}}}
         ]);
         let text = "def running(x):\n    return run(x)\n";
         // run 在 line 0 无整词命中（running 吃掉），窗口 +1 行命中 `run(x)` 列 11。
@@ -8201,7 +8335,7 @@ mod net_retry_tests {
         // range.start 行是装饰器（pyright 对装饰器函数 range 从 @ 行起），
         // 名字在窗口 +1 行 —— 单行版 fallback 会丢候选导致 hover 恒 pending。
         let wire = json!([
-            {"name": "cached_compute", "kind": "Function", "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 1}}}
+            {"name": "cached_compute", "kind": "Function", "range": {"start": {"line": 1, "character": 1}, "end": {"line": 3, "character": 2}}}
         ]);
         let text = "@cache\ndef cached_compute(x):\n    return x\n";
         assert_eq!(hover_probe_positions(&wire, Some(text)), vec![(1, 4)]);
@@ -8211,10 +8345,10 @@ mod net_retry_tests {
     fn probe_positions_prefers_semantic_kinds_over_variables() {
         // 冷窗口局部变量 hover 常空：Class/Function/Method 优先于 Other(变量)。
         let wire = json!([
-            {"name": "alpha", "kind": {"Other": 13}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 9}}},
-            {"name": "beta", "kind": {"Other": 13}, "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 8}}},
-            {"name": "gamma", "kind": {"Other": 13}, "range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 9}}},
-            {"name": "Repo", "kind": "Class", "range": {"start": {"line": 3, "character": 0}, "end": {"line": 3, "character": 12}}}
+            {"name": "alpha", "kind": {"Other": 13}, "range": {"start": {"line": 1, "character": 1}, "end": {"line": 1, "character": 10}}},
+            {"name": "beta", "kind": {"Other": 13}, "range": {"start": {"line": 2, "character": 1}, "end": {"line": 2, "character": 9}}},
+            {"name": "gamma", "kind": {"Other": 13}, "range": {"start": {"line": 3, "character": 1}, "end": {"line": 3, "character": 10}}},
+            {"name": "Repo", "kind": "Class", "range": {"start": {"line": 4, "character": 1}, "end": {"line": 4, "character": 13}}}
         ]);
         let text = "alpha = 1\nbeta = 2\ngamma = 3\nclass Repo:\n";
         let got = hover_probe_positions(&wire, Some(text));
@@ -8226,10 +8360,10 @@ mod net_retry_tests {
     fn probe_positions_scans_all_symbols_when_no_semantic_kind() {
         // 全无语义 kind（import 别名/属性形态）→ 不截断，4 个全扫，3 个可定位。
         let wire = json!([
-            {"name": "a", "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}}},
-            {"name": "b", "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 4}}},
-            {"name": "zz", "range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 5}}},
-            {"name": "d", "range": {"start": {"line": 3, "character": 0}, "end": {"line": 3, "character": 4}}}
+            {"name": "a", "range": {"start": {"line": 1, "character": 1}, "end": {"line": 1, "character": 5}}},
+            {"name": "b", "range": {"start": {"line": 2, "character": 1}, "end": {"line": 2, "character": 5}}},
+            {"name": "zz", "range": {"start": {"line": 3, "character": 1}, "end": {"line": 3, "character": 6}}},
+            {"name": "d", "range": {"start": {"line": 4, "character": 1}, "end": {"line": 4, "character": 5}}}
         ]);
         let text = "a = 1\nb = 2\nzz = 3\nd = 4\n";
         assert_eq!(hover_probe_positions(&wire, Some(text)).len(), 4);
@@ -8237,12 +8371,12 @@ mod net_retry_tests {
 
     #[test]
     fn probe_positions_pyright_fixture_shape_lands_on_name() {
-        // PM 实景复刻：supervisor overview 组装丢弃 selectionRange（字段缺失），
+        // PM 实景复刻：overview 1-based wire 无 selectionRange，
         // range.start 落在 def/class 关键字位 → 必须打在名字 token 上。
         let wire = json!([
-            {"name": "Calculator", "kind": "Class", "range": {"start": {"character": 0, "line": 3}, "end": {"character": 18, "line": 3}}},
-            {"name": "__init__", "kind": "Method", "range": {"start": {"character": 4, "line": 4}, "end": {"character": 38, "line": 4}}},
-            {"name": "base", "kind": {"Other": 13}, "range": {"start": {"character": 23, "line": 4}, "end": {"character": 36, "line": 4}}}
+            {"name": "Calculator", "kind": "Class", "range": {"start": {"character": 1, "line": 4}, "end": {"character": 19, "line": 4}}},
+            {"name": "__init__", "kind": "Method", "range": {"start": {"character": 5, "line": 5}, "end": {"character": 39, "line": 5}}},
+            {"name": "base", "kind": {"Other": 13}, "range": {"start": {"character": 24, "line": 5}, "end": {"character": 37, "line": 5}}}
         ]);
         let text = "\"\"\"doc\"\"\"\n\n\nclass Calculator:\n    def __init__(self, base: int = 0):\n        self.base = base\n";
         assert_eq!(
@@ -8254,15 +8388,14 @@ mod net_retry_tests {
 
     #[test]
     fn probe_positions_cjk_fixture_without_selectionrange_lands_on_names() {
-        // bd fq7f 实景：fb4k_fx/zh.py 全 CJK fixture——v0.2.0 旧探针 hover
-        // range.start（def/class 关键字位），pyright 对关键字位 hover 恒 null
-        // → 假超时 rc=4。候选必须落名字 token（本测试钉死坐标防回档）。
+        // bd fq7f 实景：fb4k_fx/zh.py 全 CJK fixture——overview 1-based wire 无
+        // selectionRange，候选必须落名字 token（本测试钉死坐标防回档）。
         let wire = json!([
-            {"name": "calc", "kind": "Function", "range": {"start": {"character": 0, "line": 1}, "end": {"character": 16, "line": 4}}},
-            {"name": "x", "kind": {"Other": 13}, "range": {"start": {"character": 9, "line": 1}, "end": {"character": 10, "line": 1}}},
-            {"name": "s", "kind": {"Other": 13}, "range": {"start": {"character": 4, "line": 3}, "end": {"character": 5, "line": 3}}},
-            {"name": "缓存", "kind": "Class", "range": {"start": {"character": 0, "line": 6}, "end": {"character": 16, "line": 8}}},
-            {"name": "存", "kind": "Method", "range": {"start": {"character": 4, "line": 7}, "end": {"character": 16, "line": 8}}}
+            {"name": "calc", "kind": "Function", "range": {"start": {"character": 1, "line": 2}, "end": {"character": 17, "line": 5}}},
+            {"name": "x", "kind": {"Other": 13}, "range": {"start": {"character": 10, "line": 2}, "end": {"character": 11, "line": 2}}},
+            {"name": "s", "kind": {"Other": 13}, "range": {"start": {"character": 5, "line": 4}, "end": {"character": 6, "line": 4}}},
+            {"name": "缓存", "kind": "Class", "range": {"start": {"character": 1, "line": 7}, "end": {"character": 17, "line": 9}}},
+            {"name": "存", "kind": "Method", "range": {"start": {"character": 5, "line": 8}, "end": {"character": 17, "line": 9}}}
         ]);
         let text = "# 中文注释测试\ndef calc(x):\n    \"\"\"计算平方, 中文 docstring\"\"\"\n    s = \"中文字符串长度十二个字节以上测试\"\n    return x * x\n\nclass 缓存:\n    def 存(self, k, v):\n        return v\n";
         assert_eq!(
@@ -8275,12 +8408,11 @@ mod net_retry_tests {
     #[test]
     fn probe_positions_cjk_prefix_name_uses_utf16_column() {
         // bd fq7f：名字前有 CJK 字符时列必须按 LSP UTF-16 单位计（CJK=2），
-        // 不是 UTF-8 字节数（CJK=3）——按字节算列会越出名字 token（单字名
-        // 直接落 ')'），pyright hover 恒 null，探针假 pending。
+        // 不是 UTF-8 字节数（CJK=3）——overview 1-based wire 下换算后仍落 0-based UTF-16。
         let wire = json!([
-            {"name": "问候", "kind": "Function", "range": {"start": {"character": 0, "line": 0}, "end": {"character": 26, "line": 0}}},
-            {"name": "存", "kind": "Method", "range": {"start": {"character": 4, "line": 1}, "end": {"character": 21, "line": 1}}},
-            {"name": "名", "kind": {"Other": 13}, "range": {"start": {"character": 16, "line": 1}, "end": {"character": 17, "line": 1}}}
+            {"name": "问候", "kind": "Function", "range": {"start": {"character": 1, "line": 1}, "end": {"character": 27, "line": 1}}},
+            {"name": "存", "kind": "Method", "range": {"start": {"character": 5, "line": 2}, "end": {"character": 22, "line": 2}}},
+            {"name": "名", "kind": {"Other": 13}, "range": {"start": {"character": 17, "line": 2}, "end": {"character": 18, "line": 2}}}
         ]);
         let text = "def 问候(名字: str) -> str:\n    def 存(self, 名):\n        return 名\n";
         assert_eq!(
@@ -8379,6 +8511,38 @@ mod net_retry_tests {
             "python: language server for `python` not installed"
         ));
         assert!(!warning_suggests_index_warming(""));
+    }
+
+    // ---- bd serena-rust-8db5 ②：通道归属——warning 只在 stdout，stderr 不复述同文 ----
+
+    #[test]
+    fn success_stderr_lines_never_restate_stdout_warning_text() {
+        // 普通 warning：stderr 零 warning 同文行。
+        let warning = "ambiguous parse: `foo` matched 2 symbols; using the nearest scope";
+        let data = json!({"items": [], "warning": warning});
+        let lines = success_stderr_lines("find-symbol", &data, WARMING_HINT_DIRECT);
+        assert!(
+            lines.iter().all(|l| !l.contains(warning)),
+            "stderr 不得复述 stdout warning 原文: {lines:?}"
+        );
+
+        // 语义未就绪 warning + 空结果：stderr 仍给不同文的等就绪 hint（补充，非复述）。
+        let warming = "semantic layer returned empty; type analysis may not be ready yet";
+        let data = json!({"items": [], "warning": warming});
+        let lines = success_stderr_lines("find-symbol", &data, WARMING_HINT_FORWARD);
+        assert!(lines.iter().all(|l| !l.contains(warming)), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == &format!("[hint] {WARMING_HINT_FORWARD}")),
+            "等就绪补充 hint 保留: {lines:?}"
+        );
+
+        // 无 warning / 非空结果：stderr 零行。
+        assert!(
+            success_stderr_lines("find-symbol", &json!({"items": [1]}), WARMING_HINT_DIRECT)
+                .is_empty()
+        );
     }
 
     #[test]

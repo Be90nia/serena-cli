@@ -1,6 +1,65 @@
 {
   "$schema": "https://json-schema.org/draft-07/schema#",
-  "note": "read-time schema; execute_tool args 仍是自由 serde_json::Value",
+  "completion_kind_vocabulary": [
+    "Text",
+    "Method",
+    "Function",
+    "Constructor",
+    "Field",
+    "Variable",
+    "Class",
+    "Interface",
+    "Module",
+    "Property",
+    "Unit",
+    "Value",
+    "Enum",
+    "Keyword",
+    "Snippet",
+    "Color",
+    "File",
+    "Reference",
+    "Folder",
+    "EnumMember",
+    "Constant",
+    "Struct",
+    "Event",
+    "Operator",
+    "TypeParameter"
+  ],
+  "file_ref_format": "repo-relative-posix",
+  "input_line_base": 1,
+  "lsp_raw_supported": false,
+  "note": "read-time schema; execute_tool args 仍是自由 serde_json::Value; all CLI/wire line & col positions are 1-based; file identifiers use repo-relative POSIX paths (key `file`; URI/abs only under explicit lsp_raw, reserved); SymbolKind uses unified LSP 3.17 PascalCase vocabulary",
+  "output_line_base": 1,
+  "symbol_kind_vocabulary": [
+    "File",
+    "Module",
+    "Namespace",
+    "Package",
+    "Class",
+    "Method",
+    "Property",
+    "Field",
+    "Constructor",
+    "Enum",
+    "Interface",
+    "Function",
+    "Variable",
+    "Constant",
+    "String",
+    "Number",
+    "Boolean",
+    "Array",
+    "Object",
+    "Key",
+    "Null",
+    "EnumMember",
+    "Struct",
+    "Event",
+    "Operator",
+    "TypeParameter"
+  ],
   "title": "serena-rust RPC params catalog",
   "tools": {
     "batch-read": {
@@ -21,7 +80,7 @@
     "call-hierarchy": {
       "args": {
         "col": {
-          "description": "required when op=prepare; 0-based",
+          "description": "required when op=prepare; 1-based (CLI normalizes to internal LSP index)",
           "required": false,
           "type": "number"
         },
@@ -36,7 +95,7 @@
           "type": "object"
         },
         "line": {
-          "description": "required when op=prepare; 0-based",
+          "description": "required when op=prepare; 1-based (CLI normalizes to internal LSP index)",
           "required": false,
           "type": "number"
         },
@@ -205,7 +264,7 @@
     "delete-text-in-symbol": {
       "args": {
         "col": {
-          "description": "GitHub issue #1: disambiguator (with line; 0-based) — see line",
+          "description": "GitHub issue #1: disambiguator (1-based; CLI normalizes to internal LSP index) — see line",
           "required": false,
           "type": "number"
         },
@@ -224,7 +283,7 @@
           "type": "string"
         },
         "line": {
-          "description": "GitHub issue #1: disambiguator (with col; 0-based, CLI --line is 1-based) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given",
+          "description": "GitHub issue #1: disambiguator (1-based; CLI normalizes to internal LSP index) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given",
           "required": false,
           "type": "number"
         },
@@ -237,6 +296,11 @@
           "required": true,
           "type": "string"
         }
+      },
+      "behaviors": {
+        "ambiguity": "reject",
+        "write_gate_predicate": "reject-when-pre-write-baseline-confirmed-errors",
+        "write_gate_reason": "file_already_broken"
       }
     },
     "diagnostics": {
@@ -405,6 +469,16 @@
           "required": false,
           "type": "number"
         }
+      },
+      "behaviors": {
+        "zero_refs_counts": [
+          "raw_hits_empty",
+          "refs_excluding_self_empty",
+          "refs_excluding_self_count"
+        ],
+        "zero_refs_degraded": "semantic-only",
+        "zero_refs_referent": "refs_excluding_self_empty",
+        "zero_refs_unready_degraded": "semantic-pending"
       }
     },
     "find-referencing-symbols": {
@@ -449,6 +523,16 @@
           "required": false,
           "type": "number"
         }
+      },
+      "behaviors": {
+        "zero_refs_counts": [
+          "raw_hits_empty",
+          "refs_excluding_self_empty",
+          "refs_excluding_self_count"
+        ],
+        "zero_refs_degraded": "semantic-only",
+        "zero_refs_referent": "refs_excluding_self_empty",
+        "zero_refs_unready_degraded": "semantic-pending"
       }
     },
     "find-symbol": {
@@ -472,7 +556,12 @@
           "type": "string"
         },
         "kind": {
-          "description": "bd w2b5: comma-separated kind filter (fn, method, class, struct, enum, interface, module, namespace, package, field, property, variable, constant, file)",
+          "description": "bd w2b5 + xr4n: comma-separated SymbolKind filter (LSP PascalCase vocabulary, e.g. Function, Method, Class, Struct, Enum, Interface, Module, Namespace, Package, Field, Property, Variable, Constant, File; short aliases fn/mod/var/const also accepted)",
+          "required": false,
+          "type": "string"
+        },
+        "lang": {
+          "description": "ADR-0016 (bd 0w42): global --lang single-LS override; when omitted, language evidence under root selects the LS set — multiple matching languages query all selected LS and merge as a union; no language evidence → BAD_ARGS requiring --lang",
           "required": false,
           "type": "string"
         },
@@ -486,6 +575,15 @@
           "required": true,
           "type": "string"
         }
+      },
+      "behaviors": {
+        "cli_flags": [
+          "--lang"
+        ],
+        "empty_result": "semantic-pending while symbol index stage not proven (wait-ready --stage symbol); query-level timeout/error always degraded",
+        "lang_arg": "lang",
+        "lang_filter": "override-single-ls-or-language-evidence",
+        "lang_omitted_strategy": "language-evidence → multi-LS union; no evidence → BAD_ARGS requiring --lang"
       }
     },
     "find-test": {
@@ -524,10 +622,12 @@
     "format-range": {
       "args": {
         "end_col": {
+          "description": "1-based (CLI normalizes to internal LSP index)",
           "required": true,
           "type": "number"
         },
         "end_line": {
+          "description": "1-based (CLI normalizes to internal LSP index)",
           "required": true,
           "type": "number"
         },
@@ -540,11 +640,12 @@
           "type": "bool"
         },
         "start_col": {
+          "description": "1-based (CLI normalizes to internal LSP index)",
           "required": true,
           "type": "number"
         },
         "start_line": {
-          "description": "0-based",
+          "description": "1-based (CLI normalizes to internal LSP index)",
           "required": true,
           "type": "number"
         },
@@ -620,7 +721,7 @@
     "inlay-hint": {
       "args": {
         "end_line": {
-          "description": "0-based",
+          "description": "1-based (CLI normalizes to internal LSP index)",
           "required": true,
           "type": "number"
         },
@@ -629,7 +730,7 @@
           "type": "string"
         },
         "start_line": {
-          "description": "0-based",
+          "description": "1-based (CLI normalizes to internal LSP index)",
           "required": true,
           "type": "number"
         }
@@ -671,7 +772,7 @@
           "type": "bool"
         },
         "col": {
-          "description": "GitHub issue #1: disambiguator (with line; 0-based) — see line",
+          "description": "GitHub issue #1: disambiguator (1-based; CLI normalizes to internal LSP index) — see line",
           "required": false,
           "type": "number"
         },
@@ -691,7 +792,7 @@
           "type": "bool"
         },
         "line": {
-          "description": "GitHub issue #1: disambiguator (with col; 0-based, CLI --line is 1-based) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given",
+          "description": "GitHub issue #1: disambiguator (1-based; CLI normalizes to internal LSP index) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given",
           "required": false,
           "type": "number"
         },
@@ -703,6 +804,11 @@
           "required": true,
           "type": "string"
         }
+      },
+      "behaviors": {
+        "ambiguity": "reject",
+        "write_gate_predicate": "reject-when-pre-write-baseline-confirmed-errors",
+        "write_gate_reason": "file_already_broken"
       }
     },
     "insert-text-before-symbol": {
@@ -714,7 +820,7 @@
           "type": "bool"
         },
         "col": {
-          "description": "GitHub issue #1: disambiguator (with line; 0-based) — see line",
+          "description": "GitHub issue #1: disambiguator (1-based; CLI normalizes to internal LSP index) — see line",
           "required": false,
           "type": "number"
         },
@@ -734,7 +840,7 @@
           "type": "bool"
         },
         "line": {
-          "description": "GitHub issue #1: disambiguator (with col; 0-based, CLI --line is 1-based) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given",
+          "description": "GitHub issue #1: disambiguator (1-based; CLI normalizes to internal LSP index) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given",
           "required": false,
           "type": "number"
         },
@@ -746,6 +852,11 @@
           "required": true,
           "type": "string"
         }
+      },
+      "behaviors": {
+        "ambiguity": "reject",
+        "write_gate_predicate": "reject-when-pre-write-baseline-confirmed-errors",
+        "write_gate_reason": "file_already_broken"
       }
     },
     "list-dir": {
@@ -920,6 +1031,12 @@
           "required": false,
           "type": "number"
         }
+      },
+      "behaviors": {
+        "cli_flags": [
+          "--steps"
+        ],
+        "steps_order": "oldest-undone-first"
       }
     },
     "refs": {
@@ -953,7 +1070,7 @@
     "rename-symbol": {
       "args": {
         "col": {
-          "description": "0-based",
+          "description": "1-based (CLI normalizes to internal LSP index)",
           "required": true,
           "type": "number"
         },
@@ -962,7 +1079,7 @@
           "type": "string"
         },
         "line": {
-          "description": "0-based",
+          "description": "1-based (CLI normalizes to internal LSP index)",
           "required": true,
           "type": "number"
         },
@@ -988,7 +1105,7 @@
     "replace-body": {
       "args": {
         "col": {
-          "description": "GitHub issue #1: disambiguator (with line; 0-based) — see line",
+          "description": "GitHub issue #1: disambiguator (1-based; CLI normalizes to internal LSP index) — see line",
           "required": false,
           "type": "number"
         },
@@ -1002,7 +1119,7 @@
           "type": "string"
         },
         "line": {
-          "description": "GitHub issue #1: disambiguator (with col; 0-based, CLI --line is 1-based) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given; a unique match is still position-checked",
+          "description": "GitHub issue #1: disambiguator (1-based; CLI normalizes to internal LSP index) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given; a unique match is still position-checked",
           "required": false,
           "type": "number"
         },
@@ -1014,6 +1131,11 @@
           "required": true,
           "type": "string"
         }
+      },
+      "behaviors": {
+        "ambiguity": "reject",
+        "write_gate_predicate": "reject-when-pre-write-baseline-confirmed-errors",
+        "write_gate_reason": "file_already_broken"
       }
     },
     "replace-lines": {
@@ -1050,7 +1172,7 @@
     "replace-text-in-symbol": {
       "args": {
         "col": {
-          "description": "GitHub issue #1: disambiguator (with line; 0-based) — see line",
+          "description": "GitHub issue #1: disambiguator (1-based; CLI normalizes to internal LSP index) — see line",
           "required": false,
           "type": "number"
         },
@@ -1070,7 +1192,7 @@
           "type": "bool"
         },
         "line": {
-          "description": "GitHub issue #1: disambiguator (with col; 0-based, CLI --line is 1-based) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given",
+          "description": "GitHub issue #1: disambiguator (1-based; CLI normalizes to internal LSP index) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given",
           "required": false,
           "type": "number"
         },
@@ -1086,13 +1208,18 @@
           "required": true,
           "type": "string"
         }
+      },
+      "behaviors": {
+        "ambiguity": "reject",
+        "write_gate_predicate": "reject-when-pre-write-baseline-confirmed-errors",
+        "write_gate_reason": "file_already_broken"
       }
     },
     "repo-map": {
       "args": {
         "top_n": {
           "default": 20,
-          "description": "E: per-file top-level symbol map (top N; heat-tier sorted, truncated:true/raw_count on cap); CLI alias --max-symbols (distinct from global --max-tokens byte budget); bd z0kg: absent → SERENA_DEFAULT_MAX_ITEMS env when set",
+          "description": "E: heat-ranked top-N symbol view (top N; heat-tier sorted); completeness fields: truncated = this tool's top_n cut, input_complete = upstream symbol-tree scan completeness, files_scanned/files_failed/errors passthrough, input_total for reconciliation with symbol-tree; CLI alias --max-symbols (distinct from global --max-tokens byte budget); bd z0kg: absent → SERENA_DEFAULT_MAX_ITEMS env when set",
           "required": false,
           "type": "number"
         }
@@ -1108,6 +1235,10 @@
           "required": true,
           "type": "string"
         }
+      },
+      "behaviors": {
+        "write_gate_predicate": "reject-when-pre-write-baseline-confirmed-errors",
+        "write_gate_reason": "file_already_broken"
       }
     },
     "search": {
@@ -1174,7 +1305,7 @@
     "signature-help": {
       "args": {
         "col": {
-          "description": "0-based (LSP)",
+          "description": "1-based (CLI normalizes to internal LSP index)",
           "required": true,
           "type": "number"
         },
@@ -1183,7 +1314,7 @@
           "type": "string"
         },
         "line": {
-          "description": "0-based (LSP)",
+          "description": "1-based (CLI normalizes to internal LSP index)",
           "required": true,
           "type": "number"
         }
@@ -1298,6 +1429,26 @@
           "required": false,
           "type": "number"
         }
+      },
+      "behaviors": {
+        "cli_flags": [
+          "--steps",
+          "--list"
+        ],
+        "eviction_reasons": [
+          "age",
+          "count",
+          "bytes",
+          "cleared-by-new-write"
+        ],
+        "list_branch_fields": [
+          "redo_branch_cleared_at",
+          "evictions"
+        ],
+        "redo_branch": "cleared-by-new-write",
+        "steps_order": "newest-first",
+        "txn_id": "monotonic-not-reused",
+        "txn_model": "one-write-one-txn-multi-file"
       }
     },
     "warm": {

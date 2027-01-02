@@ -67,6 +67,12 @@ pub(crate) const MAX_AGE_SECS: u64 = 30 * 24 * 3600;
 /// 快照内嵌 manifest 的阈值；超过旁路存文件，防 manifest 爆炸（契约设计第 1 条授权自定）。
 const INLINE_LIMIT: usize = 100 * 1024;
 
+/// 分支/逐出账目文件名（`undo --list` additive：解释 tx 号缺口与 redo 链清空）。
+/// 不以 txn-/undone-/discarded- 开头，列表/编号/扫描天然跳过。
+const BRANCH_LEDGER_FILE: &str = "branch-ledger.json";
+/// 账目只留最近 N 条（提示字段，防无限增长）。
+const MAX_LEDGER_EVICTIONS: usize = 100;
+
 /// prune 上限参数化：生产走 [`Limits::default`]，单测注入小上限验证淘汰顺序。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Limits {
@@ -83,6 +89,117 @@ impl Default for Limits {
             max_age_secs: MAX_AGE_SECS,
         }
     }
+}
+
+/// 逐出/清链原因（wire additive 字符串枚举）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum EvictReason {
+    Age,
+    Count,
+    Bytes,
+    ClearedByNewWrite,
+}
+
+/// `undo --list` 的 `evictions[]` 单条：哪个事务号因何消失。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct EvictionRecord {
+    txn_id: u64,
+    reason: EvictReason,
+    /// 仅 cleared-by-new-write：哪个新事务清空了 redo 链。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cleared_at_txn: Option<u64>,
+}
+
+/// 持久化账目（store 根，跨 daemon 重启保留）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct BranchLedger {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    redo_branch_cleared_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    redo_branch_cleared_txns: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    evictions: Vec<EvictionRecord>,
+}
+
+async fn read_ledger(store: &Path) -> BranchLedger {
+    match tokio::fs::read_to_string(store.join(BRANCH_LEDGER_FILE)).await {
+        Ok(raw) => match serde_json::from_str(&raw) {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!(error = %e, "undo branch ledger unreadable; starting fresh");
+                BranchLedger::default()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BranchLedger::default(),
+        Err(e) => {
+            tracing::warn!(error = %e, "undo branch ledger read failed; starting fresh");
+            BranchLedger::default()
+        }
+    }
+}
+
+async fn write_ledger(store: &Path, ledger: &BranchLedger) {
+    let body = match serde_json::to_vec(ledger) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(error = %e, "undo branch ledger serialize failed");
+            return;
+        }
+    };
+    let tmp = store.join(format!("{BRANCH_LEDGER_FILE}.tmp"));
+    let target = store.join(BRANCH_LEDGER_FILE);
+    let res = async {
+        tokio::fs::write(&tmp, &body).await?;
+        tokio::fs::rename(&tmp, &target).await
+    }
+    .await;
+    if let Err(e) = res {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        tracing::warn!(error = %e, "undo branch ledger write failed");
+    }
+}
+
+fn push_evictions(ledger: &mut BranchLedger, entries: impl IntoIterator<Item = EvictionRecord>) {
+    ledger.evictions.extend(entries);
+    let overflow = ledger.evictions.len().saturating_sub(MAX_LEDGER_EVICTIONS);
+    if overflow > 0 {
+        ledger.evictions.drain(..overflow);
+    }
+}
+
+async fn record_evictions(store: &Path, evicted: &[(u64, EvictReason)]) {
+    if evicted.is_empty() {
+        return;
+    }
+    let mut ledger = read_ledger(store).await;
+    push_evictions(
+        &mut ledger,
+        evicted.iter().map(|(txn_id, reason)| EvictionRecord {
+            txn_id: *txn_id,
+            reason: *reason,
+            cleared_at_txn: None,
+        }),
+    );
+    write_ledger(store, &ledger).await;
+}
+
+async fn record_redo_branch_cleared(store: &Path, at_txn: u64, cleared: &[u64]) {
+    if cleared.is_empty() {
+        return;
+    }
+    let mut ledger = read_ledger(store).await;
+    ledger.redo_branch_cleared_at = Some(at_txn);
+    ledger.redo_branch_cleared_txns = cleared.to_vec();
+    push_evictions(
+        &mut ledger,
+        cleared.iter().map(|txn_id| EvictionRecord {
+            txn_id: *txn_id,
+            reason: EvictReason::ClearedByNewWrite,
+            cleared_at_txn: Some(at_txn),
+        }),
+    );
+    write_ledger(store, &ledger).await;
 }
 
 /// manifest.json（serde_json 落盘形态）。
@@ -392,7 +509,9 @@ async fn wal_open(store: &Path, uid: u64) -> std::io::Result<PathBuf> {
             return Ok(dir.clone());
         }
     }
-    bump_evicted_count(store, prune_at(store, &Limits::default()).await).await;
+    let evicted = prune_at(store, &Limits::default()).await;
+    bump_evicted_count(store, evicted.len()).await;
+    record_evictions(store, &evicted).await;
     let n = alloc_txn_num(store);
     let dir = store.join(format!("txn-{n}"));
     tokio::fs::create_dir_all(dir.join("before")).await?;
@@ -624,7 +743,12 @@ pub(crate) async fn commit_at(store: &Path, uid: u64) -> std::io::Result<()> {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| store.to_path_buf());
-        remove_all_undone(&store).await;
+        let at_txn = dir
+            .file_name()
+            .and_then(|n| parse_dir_n(&n.to_string_lossy(), "txn-"))
+            .unwrap_or(0);
+        let cleared = remove_all_undone(&store).await;
+        record_redo_branch_cleared(&store, at_txn, &cleared).await;
     }
     Ok(())
 }
@@ -691,16 +815,23 @@ fn alloc_txn_num(store: &Path) -> u64 {
     max + 1
 }
 
-async fn remove_all_undone(store: &Path) {
+async fn remove_all_undone(store: &Path) -> Vec<u64> {
+    let mut cleared = Vec::new();
     let Ok(mut rd) = tokio::fs::read_dir(store).await else {
-        return;
+        return cleared;
     };
     while let Ok(Some(ent)) = rd.next_entry().await {
         let name = ent.file_name().to_string_lossy().to_string();
-        if name.starts_with("undone-") {
-            let _ = tokio::fs::remove_dir_all(ent.path()).await;
+        let Some(n) = parse_dir_n(&name, "undone-") else {
+            continue;
+        };
+        match tokio::fs::remove_dir_all(ent.path()).await {
+            Ok(()) => cleared.push(n),
+            Err(e) => tracing::warn!(txn = n, error = %e, "failed to clear undone txn"),
         }
     }
+    cleared.sort_unstable();
+    cleared
 }
 
 /// undo 单步结果。
@@ -1285,7 +1416,9 @@ fn file_diff_text(f: &FileRec) -> String {
 pub(crate) async fn list_at(store: &Path) -> Result<serde_json::Value, ToolError> {
     let _gate = crate::write_gate::acquire("undo-list").await?;
     let limits = Limits::default();
-    bump_evicted_count(store, prune_at(store, &limits).await).await;
+    let evicted = prune_at(store, &limits).await;
+    bump_evicted_count(store, evicted.len()).await;
+    record_evictions(store, &evicted).await;
     let mut txns = Vec::new();
     if let Ok(mut rd) = tokio::fs::read_dir(&store).await {
         while let Ok(Some(ent)) = rd.next_entry().await {
@@ -1367,17 +1500,29 @@ pub(crate) async fn list_at(store: &Path) -> Result<serde_json::Value, ToolError
     if evicted > 0 {
         out["evicted_count"] = serde_json::json!(evicted);
     }
+    // kx03/w2h4：分支状态 additive——tx 号缺口可解释（redo 链被哪个新事务清空、
+    // 哪些事务因 age/count/bytes/cleared-by-new-write 消失）。
+    let ledger = read_ledger(store).await;
+    if let Some(at) = ledger.redo_branch_cleared_at {
+        out["redo_branch_cleared_at"] = serde_json::json!(at);
+    }
+    if !ledger.redo_branch_cleared_txns.is_empty() {
+        out["redo_branch_cleared_txns"] = serde_json::json!(ledger.redo_branch_cleared_txns);
+    }
+    if !ledger.evictions.is_empty() {
+        out["evictions"] = serde_json::json!(ledger.evictions);
+    }
     Ok(out)
 }
 
 /// 保留策略 prune：超龄 → 超数 → 超量，均从最旧（N 最小）整事务淘汰。
-/// 返回本轮逐出的事务数（供累计计数持久化，`undo --list` 的 evicted_count 用）。
-async fn prune_at(store: &Path, limits: &Limits) -> usize {
+/// 返回本轮逐出的 (txn_id, reason)（供累计计数与 evictions 账目持久化）。
+async fn prune_at(store: &Path, limits: &Limits) -> Vec<(u64, EvictReason)> {
     let now = epoch_secs();
     // 收集 (n, state, timestamp, size)。
     let mut items: Vec<(u64, bool, u64, u64)> = Vec::new();
     let Ok(mut rd) = tokio::fs::read_dir(store).await else {
-        return 0;
+        return Vec::new();
     };
     while let Ok(Some(ent)) = rd.next_entry().await {
         let name = ent.file_name().to_string_lossy().to_string();
@@ -1399,34 +1544,33 @@ async fn prune_at(store: &Path, limits: &Limits) -> usize {
     }
     // 淘汰集：超龄无条件；数量/大小超限从 N 最小开始。
     // 注意元组序 (n, is_active, ts, size)：超龄过滤必须显式取第 3 位。
-    let mut expired: Vec<u64> = items
+    let mut expired: Vec<(u64, EvictReason)> = items
         .iter()
         .filter(|(_, _, ts, _)| now.saturating_sub(*ts) > limits.max_age_secs)
-        .map(|(n, ..)| *n)
+        .map(|(n, ..)| (*n, EvictReason::Age))
         .collect();
     let mut alive: Vec<(u64, bool, u64, u64)> = items
         .into_iter()
-        .filter(|(n, ..)| !expired.contains(n))
+        .filter(|(n, ..)| !expired.iter().any(|(e, _)| e == n))
         .collect();
     alive.sort_by_key(|(n, ..)| *n);
     while alive.len() > limits.max_txns {
         let (n, ..) = alive.remove(0);
-        expired.push(n);
+        expired.push((n, EvictReason::Count));
     }
     let mut total: u64 = alive.iter().map(|(.., size)| *size).sum();
     while total > limits.max_total_bytes && !alive.is_empty() {
         let (n, _, _, size) = alive.remove(0);
         total = total.saturating_sub(size);
-        expired.push(n);
+        expired.push((n, EvictReason::Bytes));
     }
-    let evicted = expired.len();
-    for n in expired {
+    for (n, _) in &expired {
         // active/undone/discarded 同号不并存（状态机互斥），按三种名式尝试删除。
         let _ = tokio::fs::remove_dir_all(store.join(format!("txn-{n}"))).await;
         let _ = tokio::fs::remove_dir_all(store.join(format!("undone-{n}"))).await;
         let _ = tokio::fs::remove_dir_all(store.join(format!("discarded-{n}"))).await;
     }
-    evicted
+    expired
 }
 
 fn dir_size(dir: &Path) -> u64 {
@@ -1477,3 +1621,134 @@ fn epoch_secs() -> u64 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ledger_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    fn tmp_store(label: &str) -> PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "serena_undo_ledger_{label}_{}_{}",
+            std::process::id(),
+            N.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create tempdir");
+        dir
+    }
+
+    fn next_uid() -> u64 {
+        static N: AtomicU64 = AtomicU64::new(9_000_000);
+        N.fetch_add(1, AtomicOrdering::Relaxed)
+    }
+
+    async fn write_txn(store: &Path, file: &Path, content: &str) {
+        let uid = next_uid();
+        TXN_STORE
+            .scope(
+                store.to_path_buf(),
+                TXN_UID.scope(uid, recorded_write(file, content)),
+            )
+            .await
+            .expect("txn write");
+        commit_at(store, uid).await.expect("commit");
+    }
+
+    /// w2h4 验收序列：写 x3 → undo 2 → 再写 1 → list 显示 redo 链被清空及原因，
+    /// tx 号缺口可解释（redo_branch_cleared_at / evictions.reason）。
+    #[tokio::test]
+    async fn list_shows_redo_branch_cleared_and_tx_gap() {
+        let store = tmp_store("clear");
+        let work = tmp_store("clear_work");
+        let a = work.join("a.txt");
+        std::fs::write(&a, "v0").unwrap();
+        for i in 1..=3 {
+            write_txn(&store, &a, &format!("v{i}")).await;
+        }
+        let undone = undo_at(&store, 2).await.unwrap();
+        assert_eq!(undone["undone"].as_array().unwrap().len(), 2, "{undone}");
+        write_txn(&store, &a, "v4").await;
+
+        let r = list_at(&store).await.unwrap();
+        assert_eq!(r["redo_branch_cleared_at"], serde_json::json!(4), "{r}");
+        assert_eq!(
+            r["redo_branch_cleared_txns"],
+            serde_json::json!([2, 3]),
+            "{r}"
+        );
+        let ids: Vec<i64> = r["txns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["txn_id"].as_i64())
+            .collect();
+        assert_eq!(ids, vec![4, 1], "txns 2/3 被新写入清链: {r}");
+        let evictions = r["evictions"].as_array().unwrap();
+        for txn_id in [2u64, 3] {
+            assert!(
+                evictions.iter().any(|e| {
+                    e["txn_id"] == serde_json::json!(txn_id)
+                        && e["reason"] == serde_json::json!("cleared-by-new-write")
+                        && e["cleared_at_txn"] == serde_json::json!(4)
+                }),
+                "txn {txn_id} 缺 cleared-by-new-write 账目: {evictions:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&store);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// prune 三类原因（count / age / bytes）带标签返回，list 将 count 逐出写到
+    /// evictions（说明 tx 号缺口）。
+    #[tokio::test]
+    async fn prune_reasons_are_tagged_and_listed() {
+        let store = tmp_store("reasons");
+        let work = tmp_store("reasons_work");
+        let a = work.join("a.txt");
+        std::fs::write(&a, "v0").unwrap();
+        for i in 1..=22 {
+            write_txn(&store, &a, &format!("v{i}")).await;
+        }
+        let r = list_at(&store).await.unwrap();
+        let evictions = r["evictions"].as_array().unwrap();
+        let count_evicted: Vec<u64> = evictions
+            .iter()
+            .filter(|e| e["reason"] == serde_json::json!("count"))
+            .filter_map(|e| e["txn_id"].as_u64())
+            .collect();
+        assert_eq!(count_evicted, vec![1, 2], "{evictions:?}");
+
+        // age：手改旧 manifest 时间戳 31 天前。
+        let mpath = store.join("txn-3").join("manifest.json");
+        let mut m: Manifest =
+            serde_json::from_str(&std::fs::read_to_string(&mpath).unwrap()).unwrap();
+        m.timestamp -= 31 * 24 * 3600;
+        std::fs::write(&mpath, serde_json::to_vec(&m).unwrap()).unwrap();
+        let evicted = prune_at(&store, &Limits::default()).await;
+        assert!(
+            evicted
+                .iter()
+                .any(|(n, reason)| *n == 3 && *reason == EvictReason::Age),
+            "{evicted:?}"
+        );
+        // bytes：注入极小上限。
+        let evicted_bytes = prune_at(
+            &store,
+            &Limits {
+                max_total_bytes: 1,
+                ..Limits::default()
+            },
+        )
+        .await;
+        assert!(
+            !evicted_bytes.is_empty()
+                && evicted_bytes
+                    .iter()
+                    .all(|(_, reason)| *reason == EvictReason::Bytes),
+            "{evicted_bytes:?}"
+        );
+        let _ = std::fs::remove_dir_all(&store);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+}

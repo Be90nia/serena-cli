@@ -9,6 +9,10 @@
 //! JSON Schema 风格：`args` 是对象，键 = 参数名；值含 `type`（string/number/bool/object/array）、
 //! `required`（bool）、可选 `default`（JSON 字面量）、可选 `description`。
 //!
+//! 行为承诺（bd serena-rust-kx03，additive）：tool 级可选 `behaviors` 对象承载机器可读
+//! 行为契约（`cli_flags` / `steps_order` / `zero_refs_degraded` / `ambiguity` /
+//! `write_gate_predicate` 等）；单源在此，`tools-schema` 透传、SKILL 与枚举由对账测试锁定。
+//!
 //! ponytail：若未来工具参数需要更复杂校验（如条件必填），再升级 schema 引擎；
 //! 当前 flat 列表 + 触发穷举对齐已经覆盖全部已知调用方。
 
@@ -20,7 +24,13 @@ pub fn catalog() -> serde_json::Value {
         "$schema": "https://json-schema.org/draft-07/schema#",
         "title": "serena-rust RPC params catalog",
         "version": 1,
-        "note": "read-time schema; execute_tool args 仍是自由 serde_json::Value",
+        "input_line_base": 1,
+        "output_line_base": 1,
+        "file_ref_format": "repo-relative-posix",
+        "lsp_raw_supported": false,
+        "symbol_kind_vocabulary": crate::wire_pos::SYMBOL_KIND_VOCABULARY,
+        "completion_kind_vocabulary": crate::wire_pos::COMPLETION_KIND_VOCABULARY,
+        "note": "read-time schema; execute_tool args 仍是自由 serde_json::Value; all CLI/wire line & col positions are 1-based; file identifiers use repo-relative POSIX paths (key `file`; URI/abs only under explicit lsp_raw, reserved); SymbolKind uses unified LSP 3.17 PascalCase vocabulary",
         "tools": {
             "overview": {
                 "args": {
@@ -49,10 +59,18 @@ pub fn catalog() -> serde_json::Value {
                 "args": {
                     "query": {"type": "string", "required": true},
                     "limit": {"type": "number", "required": false, "default": 50, "description": "bd z0kg: absent → SERENA_DEFAULT_MAX_ITEMS env when set"},
-                    "kind": {"type": "string", "required": false, "description": "bd w2b5: comma-separated kind filter (fn, method, class, struct, enum, interface, module, namespace, package, field, property, variable, constant, file)"},
+                    "kind": {"type": "string", "required": false, "description": "bd w2b5 + xr4n: comma-separated SymbolKind filter (LSP PascalCase vocabulary, e.g. Function, Method, Class, Struct, Enum, Interface, Module, Namespace, Package, Field, Property, Variable, Constant, File; short aliases fn/mod/var/const also accepted)"},
                     "format": {"type": "string", "required": false, "default": "full", "description": "bd 51ib: brief = 'name file:line:col' strings (cheapest); full = default compact wire; json = full-fidelity"},
+                    "lang": {"type": "string", "required": false, "description": "ADR-0016 (bd 0w42): global --lang single-LS override; when omitted, language evidence under root selects the LS set — multiple matching languages query all selected LS and merge as a union; no language evidence → BAD_ARGS requiring --lang"},
                     "_compact": {"type": "bool", "required": false, "default": true, "description": "(private)"},
                     "_delta": {"type": "bool", "required": false, "default": false, "description": "(private)"}
+                },
+                "behaviors": {
+                    "cli_flags": ["--lang"],
+                    "lang_arg": "lang",
+                    "lang_filter": "override-single-ls-or-language-evidence",
+                    "lang_omitted_strategy": "language-evidence → multi-LS union; no evidence → BAD_ARGS requiring --lang",
+                    "empty_result": "semantic-pending while symbol index stage not proven (wait-ready --stage symbol); query-level timeout/error always degraded"
                 }
             },
             "batch-read": {
@@ -64,8 +82,8 @@ pub fn catalog() -> serde_json::Value {
             "signature-help": {
                 "args": {
                     "file": {"type": "string", "required": true},
-                    "line": {"type": "number", "required": true, "description": "0-based (LSP)"},
-                    "col": {"type": "number", "required": true, "description": "0-based (LSP)"}
+                    "line": {"type": "number", "required": true, "description": "1-based (CLI normalizes to internal LSP index)"},
+                    "col": {"type": "number", "required": true, "description": "1-based (CLI normalizes to internal LSP index)"}
                 }
             },
             "code-action": {
@@ -86,10 +104,10 @@ pub fn catalog() -> serde_json::Value {
             "format-range": {
                 "args": {
                     "file": {"type": "string", "required": true},
-                    "start_line": {"type": "number", "required": true, "description": "0-based"},
-                    "start_col": {"type": "number", "required": true},
-                    "end_line": {"type": "number", "required": true},
-                    "end_col": {"type": "number", "required": true},
+                    "start_line": {"type": "number", "required": true, "description": "1-based (CLI normalizes to internal LSP index)"},
+                    "start_col": {"type": "number", "required": true, "description": "1-based (CLI normalizes to internal LSP index)"},
+                    "end_line": {"type": "number", "required": true, "description": "1-based (CLI normalizes to internal LSP index)"},
+                    "end_col": {"type": "number", "required": true, "description": "1-based (CLI normalizes to internal LSP index)"},
                     "tab_size": {"type": "number", "required": false},
                     "insert_spaces": {"type": "bool", "required": false}
                 }
@@ -97,8 +115,8 @@ pub fn catalog() -> serde_json::Value {
             "inlay-hint": {
                 "args": {
                     "file": {"type": "string", "required": true},
-                    "start_line": {"type": "number", "required": true, "description": "0-based"},
-                    "end_line": {"type": "number", "required": true, "description": "0-based"}
+                    "start_line": {"type": "number", "required": true, "description": "1-based (CLI normalizes to internal LSP index)"},
+                    "end_line": {"type": "number", "required": true, "description": "1-based (CLI normalizes to internal LSP index)"}
                 }
             },
             "document-highlight": {
@@ -124,8 +142,8 @@ pub fn catalog() -> serde_json::Value {
                 "args": {
                     "op": {"type": "string", "required": true, "description": "prepare | incoming | outgoing"},
                     "file": {"type": "string", "required": false, "description": "required when op=prepare"},
-                    "line": {"type": "number", "required": false, "description": "required when op=prepare; 0-based"},
-                    "col": {"type": "number", "required": false, "description": "required when op=prepare; 0-based"},
+                    "line": {"type": "number", "required": false, "description": "required when op=prepare; 1-based (CLI normalizes to internal LSP index)"},
+                    "col": {"type": "number", "required": false, "description": "required when op=prepare; 1-based (CLI normalizes to internal LSP index)"},
                     "item": {"type": "object", "required": false, "description": "CallHierarchyItem JSON (required when op=incoming|outgoing)"}
                 }
             },
@@ -239,7 +257,7 @@ pub fn catalog() -> serde_json::Value {
             },
             "repo-map": {
                 "args": {
-                    "top_n": {"type": "number", "required": false, "default": 20, "description": "E: per-file top-level symbol map (top N; heat-tier sorted, truncated:true/raw_count on cap); CLI alias --max-symbols (distinct from global --max-tokens byte budget); bd z0kg: absent → SERENA_DEFAULT_MAX_ITEMS env when set"}
+                    "top_n": {"type": "number", "required": false, "default": 20, "description": "E: heat-ranked top-N symbol view (top N; heat-tier sorted); completeness fields: truncated = this tool's top_n cut, input_complete = upstream symbol-tree scan completeness, files_scanned/files_failed/errors passthrough, input_total for reconciliation with symbol-tree; CLI alias --max-symbols (distinct from global --max-tokens byte budget); bd z0kg: absent → SERENA_DEFAULT_MAX_ITEMS env when set"}
                 }
             },
             "warm": {
@@ -254,15 +272,20 @@ pub fn catalog() -> serde_json::Value {
                     "symbol": {"type": "string", "required": true},
                     "new_body": {"type": "string", "required": true},
                     "expected_version": {"type": "number", "required": false, "description": "bd serena-rust-1282: optional content_version from a prior read/write response; mismatch rejects with STALE_READ (hint: re-read then re-apply). Scope = daemon lifetime (reset on restart; external edits do not bump); responses carry current content_version"},
-                    "line": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (with col; 0-based, CLI --line is 1-based) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given; a unique match is still position-checked"},
-                    "col": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (with line; 0-based) — see line"}
+                    "line": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (1-based; CLI normalizes to internal LSP index) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given; a unique match is still position-checked"},
+                    "col": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (1-based; CLI normalizes to internal LSP index) — see line"}
+                },
+                "behaviors": {
+                    "ambiguity": "reject",
+                    "write_gate_predicate": "reject-when-pre-write-baseline-confirmed-errors",
+                    "write_gate_reason": "file_already_broken"
                 }
             },
             "rename-symbol": {
                 "args": {
                     "file": {"type": "string", "required": true},
-                    "line": {"type": "number", "required": true, "description": "0-based"},
-                    "col": {"type": "number", "required": true, "description": "0-based"},
+                    "line": {"type": "number", "required": true, "description": "1-based (CLI normalizes to internal LSP index)"},
+                    "col": {"type": "number", "required": true, "description": "1-based (CLI normalizes to internal LSP index)"},
                     "new_name": {"type": "string", "required": true, "description": "non-empty, no whitespace"},
                     "residual_scan_limit": {"type": "number", "required": false, "default": 50, "description": "bd d66s/as1a: post-rename residual text scan hit cap (case-insensitive substring, ranked: exact-token hits first; string_literal_hits; orphan-file code refs included); 0 = skip scan; overflow → string_literal_truncated:true"},
                     "residual_scan_timeout_ms": {"type": "number", "required": false, "default": 10000, "description": "bd d66s: residual scan wall-clock budget; timeout → string_literal_truncated:true (list may be incomplete)"}
@@ -304,6 +327,12 @@ pub fn catalog() -> serde_json::Value {
                     "page_size": {"type": "number", "required": false, "default": 20},
                     "_compact": {"type": "bool", "required": false, "default": true, "description": "(private)"},
                     "_debug_raw": {"type": "bool", "required": false, "default": false, "description": "bd aap4: true (or SERENA_DEBUG_RAW=1) → attach raw_lsp_response 200B snapshot on silent-empty with non-null LS response"}
+                },
+                "behaviors": {
+                    "zero_refs_degraded": "semantic-only",
+                    "zero_refs_unready_degraded": "semantic-pending",
+                    "zero_refs_referent": "refs_excluding_self_empty",
+                    "zero_refs_counts": ["raw_hits_empty", "refs_excluding_self_empty", "refs_excluding_self_count"]
                 }
             },
             "find-referencing-code-snippets": {
@@ -315,6 +344,12 @@ pub fn catalog() -> serde_json::Value {
                     "max_results": {"type": "number", "required": false, "default": 50, "description": "bd z0kg: absent → SERENA_DEFAULT_MAX_ITEMS env when set"},
                     "_compact": {"type": "bool", "required": false, "default": true, "description": "(private)"},
                     "_debug_raw": {"type": "bool", "required": false, "default": false, "description": "bd aap4: true (or SERENA_DEBUG_RAW=1) → attach raw_lsp_response 200B snapshot on silent-empty with non-null LS response"}
+                },
+                "behaviors": {
+                    "zero_refs_degraded": "semantic-only",
+                    "zero_refs_unready_degraded": "semantic-pending",
+                    "zero_refs_referent": "refs_excluding_self_empty",
+                    "zero_refs_counts": ["raw_hits_empty", "refs_excluding_self_empty", "refs_excluding_self_count"]
                 }
             },
             "replace-text-in-symbol": {
@@ -325,8 +360,13 @@ pub fn catalog() -> serde_json::Value {
                     "new_text": {"type": "string", "required": true},
                     "expected_version": {"type": "number", "required": false, "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime"},
                     "format_on_write": {"type": "bool", "required": false, "default": false, "description": "bd ou83: run textDocument/formatting on the file after a successful write and apply edits to disk (all write tools accept this)"},
-                    "line": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (with col; 0-based, CLI --line is 1-based) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given"},
-                    "col": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (with line; 0-based) — see line"}
+                    "line": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (1-based; CLI normalizes to internal LSP index) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given"},
+                    "col": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (1-based; CLI normalizes to internal LSP index) — see line"}
+                },
+                "behaviors": {
+                    "ambiguity": "reject",
+                    "write_gate_predicate": "reject-when-pre-write-baseline-confirmed-errors",
+                    "write_gate_reason": "file_already_broken"
                 }
             },
             "insert-text-after-symbol": {
@@ -337,8 +377,13 @@ pub fn catalog() -> serde_json::Value {
                     "expected_version": {"type": "number", "required": false, "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime"},
                     "auto_indent": {"type": "bool", "required": false, "default": true, "description": "bd bt3h: indent continuation lines to the host symbol's indentation (set false to disable)"},
                     "format_on_write": {"type": "bool", "required": false, "default": false, "description": "bd ou83: format the file after a successful write"},
-                    "line": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (with col; 0-based, CLI --line is 1-based) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given"},
-                    "col": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (with line; 0-based) — see line"}
+                    "line": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (1-based; CLI normalizes to internal LSP index) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given"},
+                    "col": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (1-based; CLI normalizes to internal LSP index) — see line"}
+                },
+                "behaviors": {
+                    "ambiguity": "reject",
+                    "write_gate_predicate": "reject-when-pre-write-baseline-confirmed-errors",
+                    "write_gate_reason": "file_already_broken"
                 }
             },
             "insert-text-before-symbol": {
@@ -349,8 +394,13 @@ pub fn catalog() -> serde_json::Value {
                     "expected_version": {"type": "number", "required": false, "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime"},
                     "auto_indent": {"type": "bool", "required": false, "default": true, "description": "bd bt3h: indent continuation lines to the host symbol's indentation (set false to disable)"},
                     "format_on_write": {"type": "bool", "required": false, "default": false, "description": "bd ou83: format the file after a successful write"},
-                    "line": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (with col; 0-based, CLI --line is 1-based) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given"},
-                    "col": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (with line; 0-based) — see line"}
+                    "line": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (1-based; CLI normalizes to internal LSP index) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given"},
+                    "col": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (1-based; CLI normalizes to internal LSP index) — see line"}
+                },
+                "behaviors": {
+                    "ambiguity": "reject",
+                    "write_gate_predicate": "reject-when-pre-write-baseline-confirmed-errors",
+                    "write_gate_reason": "file_already_broken"
                 }
             },
             "delete-text-in-symbol": {
@@ -360,14 +410,23 @@ pub fn catalog() -> serde_json::Value {
                     "start_line": {"type": "number", "required": true, "description": "1-based inclusive"},
                     "end_line": {"type": "number", "required": true, "description": "1-based inclusive"},
                     "expected_version": {"type": "number", "required": false, "description": "bd serena-rust-1282: optional content_version guard; mismatch rejects with STALE_READ (re-read then re-apply). Scope = daemon lifetime"},
-                    "line": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (with col; 0-based, CLI --line is 1-based) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given"},
-                    "col": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (with line; 0-based) — see line"}
+                    "line": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (1-based; CLI normalizes to internal LSP index) — position inside the target symbol; bare-name matches >1 candidates reject with AMBIGUOUS_SYMBOL until given"},
+                    "col": {"type": "number", "required": false, "description": "GitHub issue #1: disambiguator (1-based; CLI normalizes to internal LSP index) — see line"}
+                },
+                "behaviors": {
+                    "ambiguity": "reject",
+                    "write_gate_predicate": "reject-when-pre-write-baseline-confirmed-errors",
+                    "write_gate_reason": "file_already_broken"
                 }
             },
             "safe-delete-symbol": {
                 "args": {
                     "file": {"type": "string", "required": true},
                     "symbol": {"type": "string", "required": true}
+                },
+                "behaviors": {
+                    "write_gate_predicate": "reject-when-pre-write-baseline-confirmed-errors",
+                    "write_gate_reason": "file_already_broken"
                 }
             },
             "insert-at-line": {
@@ -421,11 +480,24 @@ pub fn catalog() -> serde_json::Value {
                 "args": {
                     "steps": {"type": "number", "required": false, "description": "number of transactions to roll back (default 1)"},
                     "list": {"type": "boolean", "required": false, "description": "list undo stack overview instead of rolling back"}
+                },
+                "behaviors": {
+                    "cli_flags": ["--steps", "--list"],
+                    "steps_order": "newest-first",
+                    "txn_model": "one-write-one-txn-multi-file",
+                    "txn_id": "monotonic-not-reused",
+                    "redo_branch": "cleared-by-new-write",
+                    "list_branch_fields": ["redo_branch_cleared_at", "evictions"],
+                    "eviction_reasons": ["age", "count", "bytes", "cleared-by-new-write"]
                 }
             },
             "redo": {
                 "args": {
                     "steps": {"type": "number", "required": false, "default": 1, "description": "bd serena-rust-1cyr: number of undone transactions to replay (symmetric with undo --steps; default 1 = legacy single-step)"}
+                },
+                "behaviors": {
+                    "cli_flags": ["--steps"],
+                    "steps_order": "oldest-undone-first"
                 }
             },
             "test": {

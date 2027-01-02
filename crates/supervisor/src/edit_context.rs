@@ -9,6 +9,9 @@
 //! - callers / tests 走 `tool_referencing_symbols`（ref_tools 内已把路径归一为相对 root）；
 //!   tests 子集 = callers 中 file 路径走 `looks_like_test_file` 过滤。
 //! - doc 走 `tool_hover`（`HoverContents` 三 variant：Scalar / Array / Markup）。
+//! - 锚点不可解析（缓存 range 缺失 / body 内找不到名字 token）时 callers/tests/doc
+//!   显式 `None` + `callers_unavailable` 原因 + 归因 warning，禁静默 `(0,0)` 回退
+//!   （bd serena-rust-ooc3 / ADR-0015）。
 //!
 //! 锁纪律：纯函数串接，零跨 await；不持 supervisor 内部任何 Mutex。
 use crate::ref_tools::RefSymbolHit;
@@ -26,7 +29,7 @@ pub struct BodyRange {
     pub text: String,
 }
 
-/// `edit-context` 工具聚合响应。任一字段 `None` = 失败；空 Vec / 空 String = 无结果。
+/// `edit-context` 工具聚合响应。任一字段 `None` = 失败/不可用；空 Vec / 空 String = 无结果。
 #[derive(Debug, Serialize)]
 pub struct EditContextReport {
     pub file: String,
@@ -35,6 +38,10 @@ pub struct EditContextReport {
     pub callers: Option<Vec<RefSymbolHit>>,
     pub doc: Option<String>,
     pub tests: Option<Vec<RefSymbolHit>>,
+    /// callers 段不可用的原因（additive；仅锚点无法解析时出现，正常路径省略
+    /// 维持 wire 不变）。ADR-0015：字段级 `null` + 原因，禁静默 `(0,0)` 回退。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callers_unavailable: Option<&'static str>,
 }
 
 /// 测试文件识别（callers 中筛 tests/ 子集用）。覆盖主流约定：
@@ -100,13 +107,64 @@ pub(crate) fn range_from_symbol_cache(
 /// bd syra：symbol range 常把 `///` doc 注释包进 body（RA documentSymbol range 从
 /// doc 行起）——旧实现只在 body 第一行找名字，找不到就 fallback 列 0，hover/references
 /// 落在 doc 注释/`pub` 关键字上，doc 字段抓到的是关键字的 hover。改为扫描全文首个
-/// 含名字的行（= 签名行），hover/ref 查询点即 fn name token。找不到 fallback (0,0)。
-fn locate_name_in_body(body_text: &str, symbol: &str) -> (u32, u32) {
+/// 含名字的行（= 签名行），hover/ref 查询点即 fn name token。找不到返回 `None`
+/// （调用方显式标锚点不可解析，禁 `(0,0)` 静默回退）。
+fn locate_name_in_body(body_text: &str, symbol: &str) -> Option<(u32, u32)> {
     body_text
         .lines()
         .enumerate()
         .find_map(|(i, line)| line.find(symbol).map(|c| (i as u32, c as u32)))
-        .unwrap_or((0, 0))
+}
+
+/// 锚点不可解析的原因（bd serena-rust-ooc3）：旧实现两处 `unwrap_or((0, 0))`
+/// 把定位失败伪装成「语义零调用者」，还在错位置发 refs 查询。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnchorUnresolved {
+    /// symbol 缓存取不到该符号的行范围（缓存键 miss / 精确与回退均未命中 / 歧义）。
+    RangeNotInCache,
+    /// body 文本内找不到符号名 token。
+    NameNotInBody,
+}
+
+impl AnchorUnresolved {
+    /// wire 字段 `callers_unavailable` 的值（ADR-0015 示例值）。
+    fn reason(self) -> &'static str {
+        "anchor_not_resolved"
+    }
+
+    /// 警示按实际失败原因选词——绝不复用「语义未就绪 / 孤儿文件」文案
+    /// （那两条是语义层零引用的解释，与锚点解析失败无关）。
+    fn warning(self, file: &str, symbol: &str, locate_name: &str) -> String {
+        match self {
+            Self::RangeNotInCache => format!(
+                "edit-context: callers/tests/doc unavailable (callers_unavailable={}): could not \
+                 resolve the line range of symbol `{symbol}` in {file} from the document-symbol \
+                 cache; body line range, references and hover queries were skipped instead of \
+                 being sent to a guessed position (this is not a zero-reference result)",
+                self.reason()
+            ),
+            Self::NameNotInBody => format!(
+                "edit-context: callers/tests/doc unavailable (callers_unavailable={}): symbol \
+                 name `{locate_name}` was not found in the body text of `{symbol}` in {file}; \
+                 references and hover queries were skipped instead of being sent to a guessed \
+                 position (this is not a zero-reference result)",
+                self.reason()
+            ),
+        }
+    }
+}
+
+/// 解析 callers/tests 与 doc 共用的 refs/hover 查询锚点（0-based line, col）。
+/// 任一环节取不到 → `Err(原因)`，调用方置字段 `None` + 原因并跳过查询。
+fn resolve_anchor(
+    range: Option<(u32, u32)>,
+    body_text: &str,
+    locate_name: &str,
+) -> Result<(u32, u32), AnchorUnresolved> {
+    let (start_line, _end_line) = range.ok_or(AnchorUnresolved::RangeNotInCache)?;
+    let (name_off, name_col) =
+        locate_name_in_body(body_text, locate_name).ok_or(AnchorUnresolved::NameNotInBody)?;
+    Ok((start_line + name_off, name_col))
 }
 
 /// `edit-context` 聚合入口。body 失败 = 四段全不可得（callers/doc/tests 均以
@@ -115,6 +173,9 @@ fn locate_name_in_body(body_text: &str, symbol: &str) -> (u32, u32) {
 /// 段失败仍按字段降级（任一段失败不影响其他字段）。
 /// 第二返回值 = 降级警示（bd serena-rust-e0hi/8vo9）：callers 空且语义层未证就绪
 /// 时由 [`Supervisor::referencing_empty_warnings`] 给出，dispatch 层 attach 到 wire。
+/// 锚点不可解析（bd serena-rust-ooc3）：缓存 range 缺失 → body/callers/tests/doc
+/// 全 None + `callers_unavailable` 原因；range 在但 body 内无符号名 token →
+/// callers/tests/doc None + 原因；两者均附归因 warning，绝不发 (0,0) 查询。
 pub async fn collect(
     sup: &Supervisor,
     root: &Path,
@@ -129,6 +190,7 @@ pub async fn collect(
         callers: None,
         doc: None,
         tests: None,
+        callers_unavailable: None,
     };
     let mut warnings = Vec::new();
 
@@ -163,56 +225,63 @@ pub async fn collect(
             });
         }
     };
-    let (s0, e0) = range_from_symbol_cache(sup, root, file, symbol, lang).unwrap_or((0, 0));
-    let body_line_0based = s0;
-    report.body = Some(BodyRange {
-        start_line: s0 + 1, // 1-based 输出给 AI
-        end_line: e0 + 1,
-        text: hit.body,
-    });
+    let range = range_from_symbol_cache(sup, root, file, symbol, lang);
     let locate_name = hit.ls_name.as_deref().unwrap_or(symbol);
+    // 锚点不可解析 → Err(原因)，下方显式 null + 原因并跳过 refs/hover 查询
+    // （bd serena-rust-ooc3：原两处 `unwrap_or((0, 0))` 静默回退已消除）。
+    let anchor = resolve_anchor(range, &hit.body, locate_name);
+
+    // range 缺失时不伪造 body 行号（旧行为填 1/1）——body 整段显式 None。
+    if let Some((s0, e0)) = range {
+        report.body = Some(BodyRange {
+            start_line: s0 + 1, // 1-based 输出给 AI
+            end_line: e0 + 1,
+            text: hit.body,
+        });
+    }
 
     // 2) callers + tests：refs 反查。RA `references` 要求光标在符号名上才返回真引用，
     //    用 locate_name_in_body 找 body 内符号名 token（签名行）作为查点 —— bd syra：
     //    旧实现查 body 第一行（doc 注释行）会落在关键字上。
-    if let Some(body) = report.body.as_ref() {
-        let (name_off, name_col) = locate_name_in_body(&body.text, locate_name);
-        let name_line = body_line_0based + name_off;
-        if let Ok((callers, _raw_snip)) = sup
-            .tool_referencing_symbols(root, file, name_line, name_col, lang)
-            .await
-        {
-            let tests: Vec<RefSymbolHit> = callers
-                .iter()
-                .filter(|c| looks_like_test_file(&c.file))
-                .map(|c| RefSymbolHit {
-                    file: c.file.clone(),
-                    line: c.line,
-                    col: c.col,
-                    container_name: c.container_name.clone(),
-                })
-                .collect();
-            // 空 callers = 真无 caller 或语义未就绪（类型分析窗口 refs 静默返空），
-            // 警示让 AI 可分；refs 失败（callers=null）不警示，failure 已由 null 表达。
-            if callers.is_empty() {
-                warnings = sup.referencing_empty_warnings(root);
-            } else {
-                sup.mark_semantic_ready(root);
-            }
-            report.callers = Some(callers);
-            report.tests = Some(tests);
-        }
-    }
-
     // 3) doc：hover 同位置（fn name token）拿 doc_string —— bd syra：hover 必须
     //    打在符号名上，打在 doc 注释/`pub` 关键字上会抓到关键字的文档。
-    if let Some(body) = report.body.as_ref() {
-        let (name_off, name_col) = locate_name_in_body(&body.text, locate_name);
-        if let Ok(Some(hover)) = sup
-            .tool_hover(root, file, body_line_0based + name_off, name_col, lang)
-            .await
-        {
-            report.doc = extract_hover_doc(&hover.contents);
+    match anchor {
+        Ok((anchor_line, anchor_col)) => {
+            if let Ok((callers, _raw_snip)) = sup
+                .tool_referencing_symbols(root, file, anchor_line, anchor_col, lang)
+                .await
+            {
+                let tests: Vec<RefSymbolHit> = callers
+                    .iter()
+                    .filter(|c| looks_like_test_file(&c.file))
+                    .map(|c| RefSymbolHit {
+                        file: c.file.clone(),
+                        line: c.line,
+                        col: c.col,
+                        container_name: c.container_name.clone(),
+                    })
+                    .collect();
+                // 空 callers = 真无 caller 或语义未就绪（类型分析窗口 refs 静默返空），
+                // 警示让 AI 可分；refs 失败（callers=null）不警示，failure 已由 null 表达。
+                if callers.is_empty() {
+                    warnings = sup.referencing_empty_warnings(root);
+                } else {
+                    sup.mark_semantic_ready(root);
+                }
+                report.callers = Some(callers);
+                report.tests = Some(tests);
+            }
+            if let Ok(Some(hover)) = sup
+                .tool_hover(root, file, anchor_line, anchor_col, lang)
+                .await
+            {
+                report.doc = extract_hover_doc(&hover.contents);
+            }
+        }
+        Err(cause) => {
+            // callers/tests/doc 保持 None（wire null）；原因字段 + 归因正确的 warning。
+            report.callers_unavailable = Some(cause.reason());
+            warnings.push(cause.warning(file, symbol, locate_name));
         }
     }
 
@@ -292,14 +361,135 @@ mod tests {
     fn locate_name_in_body_skips_doc_comment_first_line() {
         // bd syra：body 首行是 doc 注释（不含符号名）→ 必须落到签名行，不能 fallback 列 0。
         let body = "/// Compute the sum.\n///\npub fn sum_slice(xs: &[i64]) -> i64 {\n    0\n}\n";
-        let (off, col) = locate_name_in_body(body, "sum_slice");
+        let (off, col) = locate_name_in_body(body, "sum_slice").expect("name token found");
         assert_eq!(off, 2, "name token lives on the signature line");
         assert_eq!(col, 7, "after `pub fn `");
         // 名字就在首行（无 doc）→ (0, 列)。
-        let (off, col) = locate_name_in_body("fn main() {}", "main");
+        let (off, col) = locate_name_in_body("fn main() {}", "main").expect("name token found");
         assert_eq!((off, col), (0, 3));
-        // 全文无名字 → fallback (0,0)。
-        assert_eq!(locate_name_in_body("fn other() {}", "missing"), (0, 0));
+        // 全文无名字 → None（锚点不可解析，不再 fallback (0,0)）。
+        assert_eq!(locate_name_in_body("fn other() {}", "missing"), None);
+    }
+
+    #[test]
+    fn resolve_anchor_maps_missing_range_and_missing_name() {
+        // 缓存未命中（range None）→ 不再默认 (0,0)
+        assert_eq!(
+            resolve_anchor(None, "pub fn f() {}", "f"),
+            Err(AnchorUnresolved::RangeNotInCache)
+        );
+        // body 内找不到符号名 token → 不再默认 (0,0)
+        assert_eq!(
+            resolve_anchor(Some((10, 20)), "fn other() {}", "missing"),
+            Err(AnchorUnresolved::NameNotInBody)
+        );
+        // 正常命中：body 起行 + 名字行偏移 / 列
+        assert_eq!(
+            resolve_anchor(
+                Some((10, 20)),
+                "/// doc\npub fn sum_slice() {}",
+                "sum_slice"
+            ),
+            Ok((11, 7))
+        );
+    }
+
+    #[test]
+    fn unresolved_anchor_reason_and_warnings_use_actual_cause() {
+        for cause in [
+            AnchorUnresolved::RangeNotInCache,
+            AnchorUnresolved::NameNotInBody,
+        ] {
+            assert_eq!(cause.reason(), "anchor_not_resolved");
+        }
+        let range_w = AnchorUnresolved::RangeNotInCache.warning("a.ts", "Cart.total", "total");
+        let name_w = AnchorUnresolved::NameNotInBody.warning("a.ts", "Cart.total", "total");
+        assert!(range_w.contains("line range"), "{range_w}");
+        assert!(name_w.contains("not found in the body text"), "{name_w}");
+        for w in [&range_w, &name_w] {
+            // 不复用「语义未就绪 / 孤儿文件」文案
+            assert!(!w.contains("orphan"), "{w}");
+            assert!(!w.contains("semantic layer"), "{w}");
+            assert!(!w.contains("warming"), "{w}");
+        }
+    }
+
+    #[test]
+    fn callers_unavailable_field_omitted_on_normal_shape() {
+        let report = EditContextReport {
+            file: "a.rs".into(),
+            symbol: "f".into(),
+            body: None,
+            callers: Some(Vec::new()),
+            doc: None,
+            tests: Some(Vec::new()),
+            callers_unavailable: None,
+        };
+        let json = serde_json::to_value(&report).expect("serialize");
+        assert!(
+            json.get("callers_unavailable").is_none(),
+            "正常路径不新增 wire 字段：{json}"
+        );
+    }
+
+    /// 锚点不可解析（body 内找不到符号名 token）→ callers/tests/doc 显式 null +
+    /// callers_unavailable 原因 + 归因 warning，且不向 LS 发错位置 refs 查询。
+    /// 走 symbol 缓存命中路径，无需真 LS。
+    #[tokio::test]
+    async fn collect_name_not_in_body_reports_null_reason_without_ls_query() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let root = dir.path();
+        let file = "ghost.ts";
+        // body 文本不含符号名 ghost（缓存 range 指向这两行）。
+        std::fs::write(root.join(file), "const a = 1;\nconst b = 2;\n").expect("write");
+        let sup = crate::Supervisor::direct().await.expect("supervisor");
+        let key = crate::doc_symbol_cache_key(root, file, Some("typescript"));
+        sup.symbol_cache_put(
+            key,
+            vec![lsp_core::types::SymbolHit {
+                name: "ghost".into(),
+                kind: lsp_core::types::SymbolKindTag::Function,
+                uri: format!("file:///{}", root.join(file).display()),
+                range: lsp_types::Range::new(
+                    lsp_types::Position::new(0, 0),
+                    lsp_types::Position::new(1, 9),
+                ),
+                selection_range: None,
+                container: None,
+            }],
+        );
+
+        let (report, warnings) = collect(&sup, root, file, "ghost", Some("typescript"))
+            .await
+            .expect("collect ok");
+        assert!(report.callers.is_none(), "锚点不可解析 → callers 显式 null");
+        assert!(report.tests.is_none());
+        assert!(report.doc.is_none());
+        assert!(
+            report.body.is_some(),
+            "range 可解析时 body 仍返回（行号可信）"
+        );
+        assert_eq!(report.callers_unavailable, Some("anchor_not_resolved"));
+        let json = serde_json::to_value(&report).expect("serialize");
+        assert!(json["callers"].is_null(), "{json}");
+        assert_eq!(json["callers_unavailable"], "anchor_not_resolved");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("not found in the body text")),
+            "warning 按实际原因选词；got: {warnings:?}"
+        );
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| w.contains("orphan") || w.contains("semantic layer")),
+            "不得复用语义未就绪/孤儿文件文案；got: {warnings:?}"
+        );
+        // 未发任何 LS 查询（若按 (0,0) 发了 refs，会尝试建 tsserver 会话）。
+        assert!(
+            sup.instances.lock().unwrap().is_empty(),
+            "锚点不可解析时不得向 LS 发 refs/hover 查询"
+        );
     }
 
     #[test]

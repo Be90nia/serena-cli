@@ -144,8 +144,10 @@ async fn stale_expected_rejects_without_touching_file_or_txn_stack_body() {
         .execute_tool("undo", &root, json!({"list": true}), None)
         .await
         .expect("undo list after");
-    let before_txns = format!("{list_before:?}").matches("txn").count();
-    let after_txns = format!("{list_after:?}").matches("txn").count();
+    // w2h4 新增 redo_branch_cleared_txns/cleared_at_txn 字段本身含 "txn" 子串，
+    // 改用事务列表长度断言（与 undo --list 的 txns 数组一一对应）。
+    let before_txns = list_before["txns"].as_array().map(|a| a.len()).unwrap_or(0);
+    let after_txns = list_after["txns"].as_array().map(|a| a.len()).unwrap_or(0);
     assert_eq!(
         before_txns, after_txns,
         "stale 拒绝不得入 undo 栈：before={list_before} after={list_after}"

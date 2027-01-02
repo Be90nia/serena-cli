@@ -1,4 +1,4 @@
-//! bd serena-rust-vqdg：写类工具符号名回退链。
+//! bd serena-rust-vqdg：写类工具符号名回退链 + ADR-0015 统一符号寻址层。
 //!
 //! 盲测 P1-1：find-symbol 的输出名 / 用户直觉写法喂给写类工具（symbol-body /
 //! replace-body / replace-text-in-symbol / edit-context）时 BAD_ARGS——
@@ -6,13 +6,19 @@
 //! vs `(*Triangle).Area`、PowerShell `Format-LogLine` vs `function Format-LogLine ()`、
 //! bash 裸名 vs `greet()`）。
 //!
+//! ADR-0015：`(entries, name, pos_hint) -> Resolution{Unique | Ambiguous | NotFound}`
+//! 单一寻址层，写路径 = strict（多候选拒写），读路径 = disclose（多候选取首个 +
+//! warning/candidates 披露），silent 档已删除。候选按身份
+//! `(file, name, range.start, range.end)` 去重（跨 docsym 缓存表同源聚合）。
+//!
 //! 铁律：**精确名行为零变化**——仅 normalize 后精确匹配失败才启用回退；回退
 //! 唯一命中才生效；多命中报歧义列候选；命中解释随响应 warning 透出（禁静默猜）。
 
 use ls_adapters::symbol_quirks;
+use lsp_core::types::SymbolHit;
 use lsp_types::{DocumentSymbol, DocumentSymbolResponse, Range};
 
-/// 单个候选符号（解析输入）。
+/// 单个候选符号（旧解析输入；仅 name+range）。
 pub(crate) struct Entry {
     /// 匹配键名（lib.rs 侧 = normalize 后 LS 名；edit_tools 侧 = 裸 LS 名，
     /// 与其精确层现状一致）。
@@ -20,22 +26,350 @@ pub(crate) struct Entry {
     pub range: Range,
 }
 
-/// 灵活解析结果。
+/// ADR-0015 披露策略：写路径 = Strict（多候选拒写）；读路径 = Disclose（多候选
+/// 取首个继续 + warning/candidates 披露）。silent 档已删除（无消费者，是读写
+/// 纪律不对称的根源）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DisclosurePolicy {
+    Strict,
+    Disclose,
+}
+
+/// 统一寻址条目：候选身份需要 file 维度（跨 docsym 缓存表去重），展示需要
+/// kind/container（SymbolCandidate wire 形态）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AddressEntry {
+    pub file: String,
+    pub name: String,
+    pub range: Range,
+    pub kind: String,
+    pub container: Vec<String>,
+}
+
+impl AddressEntry {
+    /// 从旧 [`Entry`] 构造（回退链 / 仅 name+range 的调用点）。
+    pub(crate) fn from_entry(file: &str, e: &Entry) -> Self {
+        Self {
+            file: file.to_string(),
+            name: e.name.clone(),
+            range: e.range,
+            kind: String::new(),
+            container: Vec::new(),
+        }
+    }
+
+    /// 从 docsym 缓存 / workspace symbol 命中构造（带 kind 与容器链）。
+    pub(crate) fn from_symbol_hit(file: &str, h: &SymbolHit) -> Self {
+        Self {
+            file: file.to_string(),
+            name: h.name.clone(),
+            range: h.range,
+            kind: h.kind.label(),
+            container: h.container.clone().into_iter().collect(),
+        }
+    }
+
+    /// wire 候选投影（1-based 坐标，与写路径共用 SymbolCandidate）。
+    pub(crate) fn to_candidate(&self) -> crate::SymbolCandidate {
+        crate::SymbolCandidate {
+            name: self.name.clone(),
+            kind: self.kind.clone(),
+            start_line: self.range.start.line + 1,
+            start_col: self.range.start.character + 1,
+            end_line: self.range.end.line + 1,
+            end_col: self.range.end.character + 1,
+            container: self.container.clone(),
+        }
+    }
+}
+
+/// 候选身份键（ADR-0015）：(file, name, range.start, range.end)。
+type IdentityKey<'a> = (&'a str, &'a str, u32, u32, u32, u32);
+
+fn identity_key(e: &AddressEntry) -> IdentityKey<'_> {
+    (
+        &e.file,
+        &e.name,
+        e.range.start.line,
+        e.range.start.character,
+        e.range.end.line,
+        e.range.end.character,
+    )
+}
+
+/// disclose 档多候选披露载荷（唯一命中 = None → wire 零变化）。
+#[derive(Debug, Clone)]
+pub(crate) struct Disclosure {
+    /// 去重后候选总数（= hits.len()）。
+    pub total: usize,
+    /// 去重后候选（保序，首项 = 已选中的首个）。
+    pub hits: Vec<AddressEntry>,
+}
+
+impl Disclosure {
+    pub(crate) fn candidates(&self) -> Vec<crate::SymbolCandidate> {
+        self.hits.iter().map(AddressEntry::to_candidate).collect()
+    }
+
+    /// 人读候选摘要：`name(kind) file:line`（1-based；--symbol 歧义 note 同款）。
+    pub(crate) fn summary_file_line(&self) -> String {
+        let mut parts: Vec<String> = self
+            .hits
+            .iter()
+            .take(crate::AMBIGUITY_CANDIDATES_SHOWN)
+            .map(|e| {
+                format!(
+                    "{}({}) {}:{}",
+                    e.name,
+                    e.kind,
+                    e.file,
+                    e.range.start.line + 1
+                )
+            })
+            .collect();
+        let extra = self.total.saturating_sub(parts.len());
+        if extra > 0 {
+            parts.push(format!("+{extra} more"));
+        }
+        parts.join("; ")
+    }
+}
+
+/// 统一寻址结果（ADR-0015）。
 #[derive(Debug)]
-pub(crate) enum Resolved {
-    /// 精确命中（现状路径，无回退说明）。
-    Exact { range: Range },
-    /// 回退命中——`note` 说明命中了哪种解释（调用方透出响应 warning）；
-    /// `ls_name` = LS 侧真名（body 内定位用，Go 回退场景与用户输入名不同）。
-    Fallback {
-        range: Range,
-        ls_name: String,
-        note: String,
+pub(crate) enum Resolution {
+    /// 唯一命中（含 disclose 档多候选择首）。`warning` = 回退命中说明 / strict
+    /// 消歧说明；`disclosure` = disclose 多候选披露。唯一精确命中两者均 None
+    /// → wire 零变化。
+    Unique {
+        hit: AddressEntry,
+        warning: Option<String>,
+        disclosure: Option<Disclosure>,
     },
-    /// 回退多命中——候选描述（LS 名 + 规则），调用方组装歧义错误。
-    Ambiguous { candidates: Vec<String> },
-    /// 精确与回退都未命中。
+    /// 多候选且策略不允许静默继续（strict 拒写 / 消歧失败）。
+    Ambiguous {
+        candidates: Vec<crate::SymbolCandidate>,
+        detail: String,
+    },
     NotFound,
+}
+
+fn dedupe_matches<'a>(matches: impl IntoIterator<Item = &'a AddressEntry>) -> Vec<AddressEntry> {
+    let mut seen: std::collections::HashSet<IdentityKey<'a>> = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for e in matches {
+        if seen.insert(identity_key(e)) {
+            out.push(e.clone());
+        }
+    }
+    out
+}
+
+/// 人读候选摘要（strict 拒写 message 内联；上限
+/// [`crate::AMBIGUITY_CANDIDATES_SHOWN`] 折叠）。
+fn summarize(hits: &[AddressEntry]) -> String {
+    let mut parts: Vec<String> = hits
+        .iter()
+        .take(crate::AMBIGUITY_CANDIDATES_SHOWN)
+        .map(|e| {
+            let under = if e.container.is_empty() {
+                String::new()
+            } else {
+                format!(" under {}", e.container.join(" › "))
+            };
+            format!(
+                "{}({}) {}:{}-{}:{}{}",
+                e.name,
+                e.kind,
+                e.range.start.line + 1,
+                e.range.start.character + 1,
+                e.range.end.line + 1,
+                e.range.end.character + 1,
+                under
+            )
+        })
+        .collect();
+    let extra = hits.len().saturating_sub(crate::AMBIGUITY_CANDIDATES_SHOWN);
+    if extra > 0 {
+        parts.push(format!("+{extra} more"));
+    }
+    parts.join("; ")
+}
+
+fn span_of(r: &Range) -> (u32, u32) {
+    (
+        r.end.line.saturating_sub(r.start.line),
+        r.end.character.saturating_sub(r.start.character),
+    )
+}
+
+fn range_contains(r: &Range, line: u32, col: u32) -> bool {
+    (r.start.line, r.start.character) <= (line, col) && (line, col) <= (r.end.line, r.end.character)
+}
+
+/// strict 档：多候选拒写（位置消歧可救），绝不取首个。
+fn resolve_strict(
+    matches: Vec<AddressEntry>,
+    symbol: &str,
+    pos_hint: Option<(u32, u32)>,
+) -> Resolution {
+    let ambiguous = |hits: &[AddressEntry], detail: String| Resolution::Ambiguous {
+        candidates: hits.iter().map(AddressEntry::to_candidate).collect(),
+        detail,
+    };
+    let contained: Vec<AddressEntry> = match pos_hint {
+        None => matches.clone(),
+        Some((l, c)) => matches
+            .iter()
+            .filter(|h| range_contains(&h.range, l, c))
+            .cloned()
+            .collect(),
+    };
+    if contained.is_empty() {
+        let (l, c) = pos_hint.expect("contained empty only when pos_hint given");
+        return ambiguous(
+            &matches,
+            format!(
+                "symbol `{symbol}` has {} candidate(s) but position {}:{} (0-based) is not \
+                 inside any of them; candidates: {}; pass --line/--col (1-based, inside the \
+                 target symbol) to disambiguate",
+                matches.len(),
+                l,
+                c,
+                summarize(&matches)
+            ),
+        );
+    }
+    if contained.len() == 1 {
+        let hit = &contained[0];
+        let warning = (matches.len() > 1).then(|| {
+            let under = if hit.container.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", hit.container.join(" › "))
+            };
+            format!(
+                "symbol `{symbol}` matched {} candidates; --line/--col selected {}:{}{} — \
+                 verify this is the intended one",
+                matches.len(),
+                hit.range.start.line + 1,
+                hit.range.start.character + 1,
+                under
+            )
+        });
+        return Resolution::Unique {
+            hit: hit.clone(),
+            warning,
+            disclosure: None,
+        };
+    }
+    let Some((l, c)) = pos_hint else {
+        return ambiguous(
+            &matches,
+            format!(
+                "symbol `{symbol}` matches {} candidates; pass --line/--col (1-based, \
+                 inside the target symbol) to disambiguate; candidates: {}",
+                matches.len(),
+                summarize(&matches)
+            ),
+        );
+    };
+    let min_span = contained
+        .iter()
+        .map(|h| span_of(&h.range))
+        .min()
+        .expect("contained is non-empty");
+    let innermost: Vec<&AddressEntry> = contained
+        .iter()
+        .filter(|h| span_of(&h.range) == min_span)
+        .collect();
+    if innermost.len() == 1 {
+        let hit = innermost[0];
+        return Resolution::Unique {
+            hit: hit.clone(),
+            warning: Some(format!(
+                "symbol `{symbol}` matched {} candidates at {l}:{c} (0-based); the innermost \
+                 (smallest) was selected at {}:{} ({}) — verify this is the intended one",
+                contained.len(),
+                hit.range.start.line + 1,
+                hit.range.start.character + 1,
+                hit.container.join(" › ")
+            )),
+            disclosure: None,
+        };
+    }
+    ambiguous(
+        &matches,
+        format!(
+            "position {l}:{c} (0-based) spans {} equally-sized `{symbol}` candidates; \
+             candidates: {}",
+            innermost.len(),
+            summarize(&matches)
+        ),
+    )
+}
+
+fn resolve_matches(
+    matches: Vec<AddressEntry>,
+    name: &str,
+    policy: DisclosurePolicy,
+    pos_hint: Option<(u32, u32)>,
+) -> Resolution {
+    let Some(first) = matches.first().cloned() else {
+        return Resolution::NotFound;
+    };
+    if matches.len() == 1 && pos_hint.is_none() {
+        return Resolution::Unique {
+            hit: first,
+            warning: None,
+            disclosure: None,
+        };
+    }
+    match policy {
+        DisclosurePolicy::Disclose => {
+            let total = matches.len();
+            let disclosure = if total > 1 {
+                Some(Disclosure {
+                    total,
+                    hits: matches,
+                })
+            } else {
+                None
+            };
+            Resolution::Unique {
+                hit: first,
+                warning: None,
+                disclosure,
+            }
+        }
+        DisclosurePolicy::Strict => resolve_strict(matches, name, pos_hint),
+    }
+}
+
+/// 精确层统一寻址（ADR-0015 单一寻址层）：同名候选按身份去重 → strict/disclose。
+/// 调用方负责按目标确定性预排序 entries（单文件树序 / 多文件 (file,line,col)）。
+pub(crate) fn resolve_exact_entries(
+    entries: &[AddressEntry],
+    name: &str,
+    policy: DisclosurePolicy,
+    pos_hint: Option<(u32, u32)>,
+) -> Resolution {
+    let matches = dedupe_matches(entries.iter().filter(|e| e.name == name));
+    resolve_matches(matches, name, policy, pos_hint)
+}
+
+/// 前缀层统一寻址（--symbol 读路径专属；精确层零命中后启用）。
+pub(crate) fn resolve_prefix_entries(
+    entries: &[AddressEntry],
+    prefix: &str,
+    policy: DisclosurePolicy,
+) -> Resolution {
+    let matches = dedupe_matches(
+        entries
+            .iter()
+            .filter(|e| e.name != prefix && e.name.starts_with(prefix)),
+    );
+    resolve_matches(matches, prefix, policy, None)
 }
 
 /// 候选名生成（输入 = normalize 后的 LS 名）。返回 (候选名, 规则描述)，
@@ -93,69 +427,15 @@ fn fallback_candidates(lang: &str, name: &str) -> Vec<(String, &'static str)> {
     out
 }
 
-/// documentSymbol 树（Nested/Flat）→ 回退链候选列表。
-///
-/// `normalize=true`（lib.rs documentSymbol 路径）：名字过 per-LS quirk 归一，
-/// 与 `find_symbol_range` 精确键同源；`normalize=false`（edit_tools 路径）：裸
-/// LS 名，与其精确层（`walk_nested` 裸等值）同源——两条路径各自的精确行为
-/// 零变化，回退层与各自精确层同键生成候选。
-pub(crate) fn collect_entries(
-    resp: Option<&DocumentSymbolResponse>,
+/// 语言回退链命中（带 why 说明，按身份去重）。
+fn fallback_hits(
+    entries: &[AddressEntry],
+    symbol: &str,
     lang: &str,
-    normalize: bool,
-) -> Vec<Entry> {
-    use lsp_types::DocumentSymbol;
-    fn walk(items: &[DocumentSymbol], lang: &str, normalize: bool, out: &mut Vec<Entry>) {
-        for it in items {
-            let name = if normalize {
-                symbol_quirks::normalize_symbol_name(lang, &it.name, it.kind)
-            } else {
-                it.name.clone()
-            };
-            out.push(Entry {
-                name,
-                range: it.range,
-            });
-            if let Some(children) = it.children.as_ref() {
-                walk(children, lang, normalize, out);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    match resp {
-        Some(DocumentSymbolResponse::Nested(items)) => walk(items, lang, normalize, &mut out),
-        Some(DocumentSymbolResponse::Flat(items)) => {
-            for it in items {
-                let name = if normalize {
-                    symbol_quirks::normalize_symbol_name(lang, &it.name, it.kind)
-                } else {
-                    it.name.clone()
-                };
-                out.push(Entry {
-                    name,
-                    range: it.location.range,
-                });
-            }
-        }
-        None => {}
-    }
-    out
-}
-
-/// 灵活解析：精确层（首个等值命中即返回，序与既有 walk 一致）→ 回退层
-/// （唯一命中才生效）。
-pub(crate) fn resolve(entries: &[Entry], symbol: &str, lang: &str) -> Resolved {
-    for e in entries {
-        if e.name == symbol {
-            return Resolved::Exact { range: e.range };
-        }
-    }
-    // 双向回退：A) LS 名衍生候选 == 用户输入（树内 `(*Triangle).Area` vs 输入
-    // `Triangle.Area` / `function F ()` vs 输入 `F`）；B) 用户输入衍生候选 == LS
-    // 名（输入 `greet_user()` vs 树内裸名 `greet_user`）。两侧同一规则表，唯一
-    // 命中才生效。
+) -> Vec<(AddressEntry, &'static str)> {
     let input_cands = fallback_candidates(lang, symbol);
-    let mut hits: Vec<(Range, String, &'static str)> = Vec::new();
+    let mut out: Vec<(AddressEntry, &'static str)> = Vec::new();
+    let mut seen: std::collections::HashSet<IdentityKey<'_>> = std::collections::HashSet::new();
     for e in entries {
         let mut why_hit: Option<&'static str> = None;
         for (cand, why) in fallback_candidates(lang, &e.name) {
@@ -172,53 +452,233 @@ pub(crate) fn resolve(entries: &[Entry], symbol: &str, lang: &str) -> Resolved {
                 }
             }
         }
-        if let Some(why) = why_hit {
-            hits.push((e.range, e.name.clone(), why));
+        if let Some(why) = why_hit
+            && seen.insert(identity_key(e))
+        {
+            out.push((e.clone(), why));
         }
     }
-    match hits.len() {
-        0 => Resolved::NotFound,
-        1 => {
-            let (range, ls_name, why) = hits.remove(0);
-            Resolved::Fallback {
-                range,
-                note: format!(
-                    "symbol `{symbol}` not matched exactly; resolved via fallback to `{ls_name}` ({why})"
-                ),
-                ls_name,
+    out
+}
+
+fn fallback_note(symbol: &str, hit: &AddressEntry, why: &str) -> String {
+    format!(
+        "symbol `{symbol}` not matched exactly; resolved via fallback to `{}` ({why})",
+        hit.name
+    )
+}
+
+fn resolve_fallback(
+    entries: &[AddressEntry],
+    symbol: &str,
+    lang: &str,
+    policy: DisclosurePolicy,
+) -> Resolution {
+    let hits = fallback_hits(entries, symbol, lang);
+    let Some((first, why)) = hits.first().cloned() else {
+        return Resolution::NotFound;
+    };
+    let note = fallback_note(symbol, &first, why);
+    match policy {
+        DisclosurePolicy::Disclose => {
+            let total = hits.len();
+            let disclosure = (total > 1).then(|| Disclosure {
+                total,
+                hits: hits.iter().map(|(e, _)| e.clone()).collect(),
+            });
+            Resolution::Unique {
+                hit: first,
+                warning: Some(note),
+                disclosure,
             }
         }
-        _ => Resolved::Ambiguous {
-            candidates: hits
-                .into_iter()
-                .map(|(_, name, why)| format!("{name} ({why})"))
-                .collect(),
-        },
+        DisclosurePolicy::Strict => {
+            if hits.len() == 1 {
+                Resolution::Unique {
+                    hit: first,
+                    warning: Some(note),
+                    disclosure: None,
+                }
+            } else {
+                Resolution::Ambiguous {
+                    candidates: hits.iter().map(|(e, _)| e.to_candidate()).collect(),
+                    detail: format!(
+                        "symbol `{symbol}` is ambiguous via fallback ({} candidates): {}; \
+                         refine the symbol name",
+                        hits.len(),
+                        hits.iter()
+                            .map(|(e, why)| format!("{} ({why})", e.name))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    ),
+                }
+            }
+        }
     }
 }
 
-/// symbol-body 类工具的返回载体：body 文本 + 回退命中的附加信息
-///（精确命中时 ls_name/note 均 None——wire 零变化）。
+/// 完整寻址（精确层 → 语言回退链）：symbol-body / edit-context 等按名读路径
+/// 与写路径回退共用。
+pub(crate) fn resolve_address(
+    entries: &[AddressEntry],
+    symbol: &str,
+    lang: &str,
+    policy: DisclosurePolicy,
+    pos_hint: Option<(u32, u32)>,
+) -> Resolution {
+    match resolve_exact_entries(entries, symbol, policy, pos_hint) {
+        Resolution::NotFound => resolve_fallback(entries, symbol, lang, policy),
+        other => other,
+    }
+}
+
+/// 灵活解析结果（兼容旧调用点；新调用点用 [`Resolution`]）。
+#[derive(Debug)]
+pub(crate) enum Resolved {
+    /// 精确命中（现状路径，无回退说明）。
+    Exact { range: Range },
+    /// 回退命中——`note` 说明命中了哪种解释（调用方透出响应 warning）。
+    Fallback { range: Range, note: String },
+    /// 回退多命中——候选描述（LS 名 + 规则），调用方组装歧义错误。
+    Ambiguous { candidates: Vec<String> },
+    /// 精确与回退都未命中。
+    NotFound,
+}
+
+/// 兼容入口（edit_tools 回退层 / 尚未迁移的 edit_context 调用点）：精确层沿用
+/// 旧「首个等值命中即返回」语义（经统一层 disclose 档实现，身份去重后取首）；
+/// 零命中 → 回退层（唯一命中生效，多命中 Ambiguous）。新调用点请用
+/// [`resolve_address`] / [`resolve_exact_entries`] 显式传披露策略。
+pub(crate) fn resolve(entries: &[Entry], symbol: &str, lang: &str) -> Resolved {
+    let addr: Vec<AddressEntry> = entries
+        .iter()
+        .map(|e| AddressEntry::from_entry("", e))
+        .collect();
+    match resolve_exact_entries(&addr, symbol, DisclosurePolicy::Disclose, None) {
+        Resolution::Unique { hit, .. } => Resolved::Exact { range: hit.range },
+        Resolution::Ambiguous { .. } => unreachable!("disclose 档不产生 Ambiguous"),
+        Resolution::NotFound => {
+            match resolve_fallback(&addr, symbol, lang, DisclosurePolicy::Strict) {
+                Resolution::Unique { hit, warning, .. } => Resolved::Fallback {
+                    range: hit.range,
+                    note: warning.unwrap_or_default(),
+                },
+                Resolution::Ambiguous { candidates, .. } => Resolved::Ambiguous {
+                    candidates: candidates.into_iter().map(|c| c.name).collect(),
+                },
+                Resolution::NotFound => Resolved::NotFound,
+            }
+        }
+    }
+}
+
+/// documentSymbol 树（Nested/Flat）→ 回退链候选列表（旧形态：仅 name+range）。
+///
+/// `normalize=true`（lib.rs documentSymbol 路径）：名字过 per-LS quirk 归一；
+/// `normalize=false`（edit_tools 路径）：裸 LS 名，与其精确层同键——回退层与
+/// 各自精确层同键生成候选。
+pub(crate) fn collect_entries(
+    resp: Option<&DocumentSymbolResponse>,
+    lang: &str,
+    normalize: bool,
+) -> Vec<Entry> {
+    address_entries_from_response(resp, lang, normalize, "")
+        .into_iter()
+        .map(|e| Entry {
+            name: e.name,
+            range: e.range,
+        })
+        .collect()
+}
+
+/// documentSymbol 树（Nested/Flat）→ 统一寻址条目（带 kind / 容器链 / file）。
+pub(crate) fn address_entries_from_response(
+    resp: Option<&DocumentSymbolResponse>,
+    lang: &str,
+    normalize: bool,
+    file: &str,
+) -> Vec<AddressEntry> {
+    fn walk(
+        items: &[DocumentSymbol],
+        lang: &str,
+        normalize: bool,
+        file: &str,
+        container: &[String],
+        out: &mut Vec<AddressEntry>,
+    ) {
+        for it in items {
+            let name = if normalize {
+                symbol_quirks::normalize_symbol_name(lang, &it.name, it.kind)
+            } else {
+                it.name.clone()
+            };
+            out.push(AddressEntry {
+                file: file.to_string(),
+                name,
+                range: it.range,
+                kind: crate::kind_from_lsp(&it.kind).label(),
+                container: container.to_vec(),
+            });
+            if let Some(children) = it.children.as_ref() {
+                let mut chain = container.to_vec();
+                chain.push(it.name.clone());
+                walk(children, lang, normalize, file, &chain, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    match resp {
+        Some(DocumentSymbolResponse::Nested(items)) => {
+            walk(items, lang, normalize, file, &[], &mut out)
+        }
+        Some(DocumentSymbolResponse::Flat(items)) => {
+            for it in items {
+                let name = if normalize {
+                    symbol_quirks::normalize_symbol_name(lang, &it.name, it.kind)
+                } else {
+                    it.name.clone()
+                };
+                out.push(AddressEntry {
+                    file: file.to_string(),
+                    name,
+                    range: it.location.range,
+                    kind: crate::kind_from_lsp(&it.kind).label(),
+                    container: Vec::new(),
+                });
+            }
+        }
+        None => {}
+    }
+    out
+}
+
+/// docsym 缓存 / workspace symbol 命中 → 统一寻址条目。
+pub(crate) fn address_entries_from_hits(file: &str, hits: &[SymbolHit]) -> Vec<AddressEntry> {
+    hits.iter()
+        .map(|h| AddressEntry::from_symbol_hit(file, h))
+        .collect()
+}
+
+/// symbol-body 类工具的返回载体：body 文本 + 回退/披露命中的附加信息
+///（唯一精确命中时三个附加字段均 None——wire 零变化）。
 pub struct SymbolBodyHit {
     pub body: String,
+    /// 命中符号的 LSP 全范围（0-based；meta/锚点复用，免二次查缓存）。
+    pub range: Range,
     pub ls_name: Option<String>,
     pub note: Option<String>,
+    /// disclose 档多候选披露（与写路径共用 SymbolCandidate 结构）。
+    pub candidates: Option<Vec<crate::SymbolCandidate>>,
 }
 
 // ---------------------------------------------------------------------------
-// GitHub Be90nia/serena-cli#1：写类工具裸符号名多候选守卫。
+// GitHub Be90nia/serena-cli#1：写类工具裸符号名多候选守卫（strict 档）。
 // 替换前行为 = `find_symbol_range`/`find_first` 首个裸等值命中静默生效（同名
-// 方法改错也编译通过）。此处收集**全部**同名候选：>1 拒绝（结构化候选清单 +
-// 消歧指引），`--line/--col` 坐标可精准命中唯一候选并附 warning。
+// 方法改错也编译通过）。现由统一寻址层收集全部同名候选：>1 拒绝（结构化候选
+// 清单 + 消歧指引），`--line/--col` 坐标可精准命中唯一候选并附 warning。
 // ---------------------------------------------------------------------------
 
-/// 单个树内命中（内部形态：range 供写切片，candidate 供 wire 序列化）。
-struct ExactHit {
-    range: Range,
-    cand: crate::SymbolCandidate,
-}
-
-/// 精确层多候选解析结果（写类工具守卫；读类 `find_symbol_range` 路径不受影响）。
+/// 精确层多候选解析结果（写类工具守卫；strict 档专用）。
 #[derive(Debug)]
 pub(crate) enum ExactResolution {
     /// 唯一命中（可能经位置消歧选出；`warning` = 消歧说明，随响应 warning 透出）。
@@ -234,60 +694,8 @@ pub(crate) enum ExactResolution {
     NotFound,
 }
 
-fn range_contains(r: &Range, line: u32, col: u32) -> bool {
-    (r.start.line, r.start.character) <= (line, col) && (line, col) <= (r.end.line, r.end.character)
-}
-
-fn span_of(r: &Range) -> (u32, u32) {
-    (
-        r.end.line.saturating_sub(r.start.line),
-        r.end.character.saturating_sub(r.start.character),
-    )
-}
-
-/// 人读候选摘要（message 内联；上限 [`crate::AMBIGUITY_CANDIDATES_SHOWN`] 折叠）。
-fn summarize(hits: &[&ExactHit]) -> String {
-    let mut parts: Vec<String> = hits
-        .iter()
-        .take(crate::AMBIGUITY_CANDIDATES_SHOWN)
-        .map(|h| {
-            let under = if h.cand.container.is_empty() {
-                String::new()
-            } else {
-                format!(" under {}", h.cand.container.join(" › "))
-            };
-            format!(
-                "{}({}) {}:{}-{}:{}{}",
-                h.cand.name,
-                h.cand.kind,
-                h.cand.start_line,
-                h.cand.start_col,
-                h.cand.end_line,
-                h.cand.end_col,
-                under
-            )
-        })
-        .collect();
-    let extra = hits.len().saturating_sub(crate::AMBIGUITY_CANDIDATES_SHOWN);
-    if extra > 0 {
-        parts.push(format!("+{extra} more"));
-    }
-    parts.join("; ")
-}
-
-fn to_candidates(hits: &[&ExactHit]) -> Vec<crate::SymbolCandidate> {
-    // bd y566②：同坐标候选去重（盲测 total 4 候选写作 30;30;44;44——同名候选
-    // 双列），回显一次即可；不同列的真实同行符号（列不同）保留。
-    let mut seen = std::collections::HashSet::new();
-    hits.iter()
-        .map(|h| h.cand.clone())
-        .filter(|c| seen.insert((c.name.clone(), c.start_line, c.start_col)))
-        .collect()
-}
-
-/// 写类工具精确层：收集**全部**同名候选；>1 时拒绝（位置消歧可救），绝不取首个。
-/// `normalize` 语义同 [`collect_entries`]（lib.rs documentSymbol 路径 true /
-/// edit_tools 裸名路径 false——与各自旧精确层同键，精确行为仅由「首个」变「多候选守卫」）。
+/// 写类工具精确层（strict 档）：经统一寻址层收集全部同名候选；>1 时拒绝
+/// （位置消歧可救），绝不取首个。`normalize` 语义同 [`collect_entries`]。
 /// `pos_hint` = LSP 0-based 消歧坐标（wire args line/col；CLI 已按 1-based 入参 -1）。
 pub(crate) fn resolve_exact_multi(
     resp: Option<&DocumentSymbolResponse>,
@@ -296,221 +704,137 @@ pub(crate) fn resolve_exact_multi(
     normalize: bool,
     pos_hint: Option<(u32, u32)>,
 ) -> ExactResolution {
-    fn walk(
-        items: &[DocumentSymbol],
-        lang: &str,
-        normalize: bool,
-        container: &[String],
-        out: &mut Vec<ExactHit>,
-    ) {
-        for it in items {
-            let name = if normalize {
-                symbol_quirks::normalize_symbol_name(lang, &it.name, it.kind)
-            } else {
-                it.name.clone()
-            };
-            out.push(ExactHit {
-                range: it.range,
-                cand: crate::SymbolCandidate {
-                    name,
-                    kind: crate::kind_from_lsp(&it.kind).label(),
-                    start_line: it.range.start.line + 1,
-                    start_col: it.range.start.character + 1,
-                    end_line: it.range.end.line + 1,
-                    end_col: it.range.end.character + 1,
-                    container: container.to_vec(),
-                },
-            });
-            let mut chain = container.to_vec();
-            chain.push(it.name.clone());
-            if let Some(children) = it.children.as_ref() {
-                walk(children, lang, normalize, &chain, out);
-            }
-        }
-    }
-    let mut all: Vec<ExactHit> = Vec::new();
-    match resp {
-        Some(DocumentSymbolResponse::Nested(items)) => walk(items, lang, normalize, &[], &mut all),
-        Some(DocumentSymbolResponse::Flat(items)) => {
-            for it in items {
-                let name = if normalize {
-                    symbol_quirks::normalize_symbol_name(lang, &it.name, it.kind)
-                } else {
-                    it.name.clone()
-                };
-                all.push(ExactHit {
-                    range: it.location.range,
-                    cand: crate::SymbolCandidate {
-                        name,
-                        kind: crate::kind_from_lsp(&it.kind).label(),
-                        start_line: it.location.range.start.line + 1,
-                        start_col: it.location.range.start.character + 1,
-                        end_line: it.location.range.end.line + 1,
-                        end_col: it.location.range.end.character + 1,
-                        container: Vec::new(),
-                    },
-                });
-            }
-        }
-        None => {}
-    }
-
-    let matches: Vec<&ExactHit> = all.iter().filter(|h| h.cand.name == symbol).collect();
-    let Some(first) = matches.first() else {
-        return ExactResolution::NotFound;
-    };
-    if matches.len() == 1 && pos_hint.is_none() {
-        return ExactResolution::Unique {
-            range: first.range,
-            warning: None,
-        };
-    }
-
-    let ambiguous = |hits: &[&ExactHit], detail: String| ExactResolution::Ambiguous {
-        candidates: to_candidates(hits),
-        detail,
-    };
-
-    // 位置消歧：坐标须落在候选 range 内（含端点）；命中多个取最小 span（最内层）。
-    let contained: Vec<&ExactHit> = match pos_hint {
-        None => matches.clone(),
-        Some((l, c)) => matches
-            .iter()
-            .copied()
-            .filter(|h| range_contains(&h.range, l, c))
-            .collect(),
-    };
-    if contained.is_empty() {
-        let (l, c) = pos_hint.unwrap();
-        return ambiguous(
-            &matches,
-            format!(
-                "symbol `{symbol}` has {} candidate(s) but position {}:{} (0-based) is not \
-                 inside any of them; candidates: {}; pass --line/--col (1-based, inside the \
-                 target symbol) to disambiguate",
-                matches.len(),
-                l,
-                c,
-                summarize(&matches)
-            ),
-        );
-    }
-    if contained.len() == 1 {
-        let hit = contained[0];
-        let warning = (matches.len() > 1).then(|| {
-            let under = if hit.cand.container.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", hit.cand.container.join(" › "))
-            };
-            format!(
-                "symbol `{symbol}` matched {} candidates; --line/--col selected {}:{}{} — \
-                 verify this is the intended one",
-                matches.len(),
-                hit.cand.start_line,
-                hit.cand.start_col,
-                under
-            )
-        });
-        return ExactResolution::Unique {
+    let entries = address_entries_from_response(resp, lang, normalize, "");
+    match resolve_exact_entries(&entries, symbol, DisclosurePolicy::Strict, pos_hint) {
+        Resolution::Unique {
+            hit,
+            warning,
+            disclosure: _,
+        } => ExactResolution::Unique {
             range: hit.range,
             warning,
-        };
+        },
+        Resolution::Ambiguous { candidates, detail } => {
+            ExactResolution::Ambiguous { candidates, detail }
+        }
+        Resolution::NotFound => ExactResolution::NotFound,
     }
-    // contained.len() >= 2：无坐标的裸名多候选一律拒绝（绝不静默收敛——innermost
-    // 收敛只在调用方给了消歧坐标时才允许）。
-    let Some((l, c)) = pos_hint else {
-        return ambiguous(
-            &matches,
-            format!(
-                "symbol `{symbol}` matches {} candidates; pass --line/--col (1-based, \
-                 inside the target symbol) to disambiguate; candidates: {}",
-                matches.len(),
-                summarize(&matches)
-            ),
-        );
-    };
-    // 坐标命中的候选 ≥2 = 嵌套同名（外层容器与内层成员同名的稀有形态）：
-    // 取最小 span = 最内层；仍并列 → 拒绝。
-    let min_span = contained
-        .iter()
-        .map(|h| span_of(&h.range))
-        .min()
-        .expect("contained is non-empty");
-    let innermost: Vec<&ExactHit> = contained
-        .iter()
-        .copied()
-        .filter(|h| span_of(&h.range) == min_span)
-        .collect();
-    if innermost.len() == 1 {
-        let hit = innermost[0];
-        return ExactResolution::Unique {
-            range: hit.range,
-            warning: Some(format!(
-                "symbol `{symbol}` matched {} candidates at {l}:{c} (0-based); the innermost \
-                 (smallest) was selected at {}:{} ({}) — verify this is the intended one",
-                contained.len(),
-                hit.cand.start_line,
-                hit.cand.start_col,
-                hit.cand.container.join(" › ")
-            )),
-        };
-    }
-    ambiguous(
-        &matches,
-        format!(
-            "position {l}:{c} (0-based) spans {} equally-sized `{symbol}` candidates; \
-             candidates: {}",
-            innermost.len(),
-            summarize(&matches)
-        ),
-    )
 }
 
 #[cfg(test)]
 mod y566_dedupe_tests {
     use super::*;
 
-    fn cand(name: &str, line: u32, col: u32) -> crate::SymbolCandidate {
-        crate::SymbolCandidate {
+    fn entry(file: &str, name: &str, sl: u32, sc: u32, el: u32, ec: u32) -> AddressEntry {
+        AddressEntry {
+            file: file.into(),
             name: name.into(),
+            range: Range {
+                start: lsp_types::Position::new(sl, sc),
+                end: lsp_types::Position::new(el, ec),
+            },
             kind: "Function".into(),
-            start_line: line,
-            start_col: col,
-            end_line: line,
-            end_col: col + 4,
             container: vec![],
         }
     }
 
-    fn hit(c: crate::SymbolCandidate) -> ExactHit {
-        ExactHit {
-            range: Range {
-                start: lsp_types::Position::new(c.start_line, c.start_col),
-                end: lsp_types::Position::new(c.end_line, c.end_col),
-            },
-            cand: c,
+    /// bd y566② + ADR-0015：候选身份去重 `(file, name, range.start, range.end)`
+    /// ——跨缓存表同源重复只计一次，不同文件/不同坐标的真实符号保留；strict 与
+    /// disclose 同输入同去重计数。
+    #[test]
+    fn identity_dedupe_across_cache_sources() {
+        let entries = vec![
+            entry("a.rs", "total", 28, 3, 28, 12),
+            entry("a.rs", "total", 28, 3, 28, 12), // 另一缓存表（多 stamp/lang 键）同源
+            entry("b.rs", "total", 28, 3, 28, 12), // 不同文件 = 不同身份
+            entry("a.rs", "total", 42, 3, 42, 12),
+            entry("a.rs", "total", 42, 9, 42, 18),
+        ];
+        let Resolution::Unique {
+            disclosure: Some(d),
+            ..
+        } = resolve_exact_entries(&entries, "total", DisclosurePolicy::Disclose, None)
+        else {
+            panic!("expected disclose multi");
+        };
+        assert_eq!(d.total, 4, "跨表同身份重复只计一次");
+        assert_eq!(d.candidates().len(), 4);
+        match resolve_exact_entries(&entries, "total", DisclosurePolicy::Strict, None) {
+            Resolution::Ambiguous { candidates, detail } => {
+                assert_eq!(candidates.len(), 4, "strict 与 disclose 同源同计数");
+                assert!(detail.contains("--line/--col"), "{detail}");
+            }
+            other => panic!("expected ambiguous, got {other:?}"),
         }
     }
 
-    /// bd y566②：同坐标同名候选双列去重（盲测 total 4 候选 30;30;44;44
-    /// 形态），不同列的同行真实符号保留。
+    /// 三档行为同输入差异：strict 拒（Ambiguous）/ disclose 取首个+披露 /
+    /// 唯一命中两档均静默（wire 零变化）。
     #[test]
-    fn to_candidates_dedupes_same_coordinate_entries() {
-        let hits = vec![
-            hit(cand("total", 29, 4)),
-            hit(cand("total", 29, 4)),
-            hit(cand("total", 43, 4)),
-            hit(cand("total", 43, 4)),
-            hit(cand("total", 43, 10)),
+    fn policy_strict_disclose_and_unique_differ_on_same_input() {
+        let dup = vec![
+            entry("a.rs", "total", 28, 3, 28, 12),
+            entry("b.rs", "total", 1, 0, 1, 9),
         ];
-        let out = to_candidates(&hits.iter().collect::<Vec<_>>());
-        let coords: Vec<(u32, u32)> = out.iter().map(|c| (c.start_line, c.start_col)).collect();
-        assert_eq!(
-            coords,
-            vec![(29, 4), (43, 4), (43, 10)],
-            "同坐标去一: {coords:?}"
-        );
+        match resolve_exact_entries(&dup, "total", DisclosurePolicy::Strict, None) {
+            Resolution::Ambiguous { candidates, .. } => assert_eq!(candidates.len(), 2),
+            other => panic!("strict must reject multi: {other:?}"),
+        }
+        match resolve_exact_entries(&dup, "total", DisclosurePolicy::Disclose, None) {
+            Resolution::Unique {
+                hit,
+                warning,
+                disclosure,
+            } => {
+                assert_eq!(hit.file, "a.rs", "disclose 取调用方给定序首个");
+                assert!(warning.is_none());
+                let d = disclosure.expect("disclose 必带披露");
+                assert_eq!(d.total, 2);
+                assert_eq!(d.candidates().len(), 2);
+            }
+            other => panic!("disclose must continue with first: {other:?}"),
+        }
+        let unique = vec![entry("a.rs", "total", 28, 3, 28, 12)];
+        for policy in [DisclosurePolicy::Strict, DisclosurePolicy::Disclose] {
+            match resolve_exact_entries(&unique, "total", policy, None) {
+                Resolution::Unique {
+                    warning,
+                    disclosure,
+                    ..
+                } => {
+                    assert!(warning.is_none());
+                    assert!(disclosure.is_none());
+                }
+                other => panic!("unique hit must stay silent: {other:?}"),
+            }
+        }
+    }
+
+    /// disclose 档回退链多命中同样取首个 + 披露（不拒读）。
+    #[test]
+    fn fallback_multi_disclose_picks_first_with_disclosure() {
+        let entries = vec![
+            AddressEntry::from_entry("", &super::tests::entry("function Area ()", 1)),
+            AddressEntry::from_entry("", &super::tests::entry("Area ()", 9)),
+        ];
+        match resolve_address(
+            &entries,
+            "Area",
+            "powershell",
+            DisclosurePolicy::Disclose,
+            None,
+        ) {
+            Resolution::Unique {
+                hit,
+                warning,
+                disclosure,
+            } => {
+                assert_eq!(hit.range.start.line, 1);
+                assert!(warning.expect("回退说明").contains("Area"));
+                assert_eq!(disclosure.expect("多候选披露").total, 2);
+            }
+            other => panic!("expected disclose unique, got {other:?}"),
+        }
     }
 }
 
@@ -532,7 +856,7 @@ mod tests {
         }
     }
 
-    fn entry(name: &str, l: u32) -> Entry {
+    pub(super) fn entry(name: &str, l: u32) -> Entry {
         Entry {
             name: name.to_string(),
             range: range(l),
@@ -683,7 +1007,7 @@ mod tests {
 
     #[test]
     fn exact_first_occurrence_order_preserved() {
-        // 树序首个精确命中（与 find_symbol_range walk 序一致）。
+        // 树序首个精确命中（与既有 walk 序一致）——legacy resolve 精确层语义。
         let es = vec![entry("dup", 7), entry("dup", 2)];
         match resolve(&es, "dup", "rust") {
             Resolved::Exact { range, .. } => assert_eq!(range.start.line, 7),
@@ -862,6 +1186,30 @@ mod tests {
                 assert_eq!(candidates[1].start_line, 9);
             }
             other => panic!("expected ambiguous, got {other:?}"),
+        }
+    }
+
+    /// 写路径与读路径共用同一寻址层：同一 entries 输入下三处调用口径一致
+    /// （strict 拒 / disclose 取首 + 披露 / 唯一静默）。
+    #[test]
+    fn address_entries_from_response_dedupes_and_discloses() {
+        let resp = two_new_fixture();
+        let entries = address_entries_from_response(Some(&resp), "rust", false, "lib.rs");
+        match resolve_exact_entries(&entries, "new", DisclosurePolicy::Disclose, None) {
+            Resolution::Unique {
+                hit, disclosure, ..
+            } => {
+                assert_eq!(hit.file, "lib.rs");
+                assert_eq!(hit.range.start.line, 4);
+                let d = disclosure.expect("双 new 必披露");
+                assert_eq!(d.total, 2);
+                assert_eq!(
+                    d.summary_file_line(),
+                    "new(Method) lib.rs:5; new(Method) lib.rs:14"
+                );
+                assert!(d.hits[0].container == vec!["impl PoolBase"]);
+            }
+            other => panic!("expected disclose unique, got {other:?}"),
         }
     }
 }
