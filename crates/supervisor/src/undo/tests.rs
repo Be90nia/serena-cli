@@ -185,7 +185,7 @@ async fn undo_recovering_record_without_change_is_noop() {
     );
     assert_eq!(committed_dirs(&store), vec!["undone-1".to_string()]);
     // 收口后栈仍健康：redo 可重放（盘面 == before，正放通过）。
-    let r = redo_at(&store).await.unwrap();
+    let r = redo_at(&store, 1).await.unwrap();
     assert_eq!(r["redone"][0]["txn_id"], 1);
     assert_eq!(
         std::fs::read_to_string(&a).unwrap(),
@@ -231,7 +231,7 @@ async fn undo_restores_and_redo_reapplies() {
     );
     assert_eq!(committed_dirs(&store), vec!["undone-1".to_string()]);
 
-    let r = redo_at(&store).await.unwrap();
+    let r = redo_at(&store, 1).await.unwrap();
     assert_eq!(r["redone"].as_array().unwrap().len(), 1);
     assert_eq!(
         std::fs::read_to_string(&a).unwrap(),
@@ -274,7 +274,7 @@ async fn redo_replays_full_chain_in_time_order() {
         (vec!["txn-1", "txn-2", "undone-3"], "v3"),
         (vec!["txn-1", "txn-2", "txn-3"], "v4"),
     ] {
-        let r = redo_at(&store).await.unwrap();
+        let r = redo_at(&store, 1).await.unwrap();
         assert_eq!(
             r["redone"].as_array().unwrap().len(),
             1,
@@ -293,6 +293,39 @@ async fn redo_replays_full_chain_in_time_order() {
     }
 }
 
+/// bd serena-rust-1cyr：redo --steps 一发重放 3 步（与 undo --steps 对称；
+/// 时间序正放，终点盘面 = 全链重放完成）。
+#[tokio::test]
+async fn redo_steps_replays_multiple_txns_in_one_call() {
+    let work = tmpdir("redo_steps_work");
+    let store = tmpdir("redo_steps_store");
+    let a = work.join("a.txt");
+    std::fs::write(&a, "v1").unwrap();
+    for (u, v) in [(uid(), "v2"), (uid(), "v3"), (uid(), "v4")] {
+        txn_write(&store, &a, v, u).await;
+        commit_at(&store, u).await.unwrap();
+    }
+    undo_at(&store, 3).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "v1");
+
+    let r = redo_at(&store, 3).await.unwrap();
+    let redone = r["redone"].as_array().unwrap();
+    assert_eq!(redone.len(), 3, "一发重放 3 步: {r:?}");
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "v4",
+        "终点 = 全链重放完成"
+    );
+    assert_eq!(
+        committed_dirs(&store),
+        vec![
+            "txn-1".to_string(),
+            "txn-2".to_string(),
+            "txn-3".to_string()
+        ]
+    );
+}
+
 /// created 文件：undo = 删除；redo = 按 after 内容重建。
 #[tokio::test]
 async fn undo_created_deletes_file_and_redo_restores() {
@@ -306,7 +339,7 @@ async fn undo_created_deletes_file_and_redo_restores() {
     undo_at(&store, 1).await.unwrap();
     assert!(!a.exists(), "undo of created file deletes it");
 
-    redo_at(&store).await.unwrap();
+    redo_at(&store, 1).await.unwrap();
     assert_eq!(
         std::fs::read_to_string(&a).unwrap(),
         "created-content",
@@ -454,7 +487,7 @@ async fn redo_noop_when_change_already_on_disk() {
 
     // 崩溃点：after 已落盘，目录仍是 undone-1。
     std::fs::write(&a, "v2").unwrap();
-    let r = redo_at(&store).await.unwrap();
+    let r = redo_at(&store, 1).await.unwrap();
     assert_eq!(r["redone"][0]["files"], 0, "no rewrite needed");
     assert!(
         r["redone"][0]["note"].as_str().unwrap().contains("no-op"),
@@ -482,7 +515,7 @@ async fn redo_external_conflict_discards_txn() {
     undo_at(&store, 1).await.unwrap();
     std::fs::write(&a, "hand-edited").unwrap();
 
-    let r = redo_at(&store).await.unwrap();
+    let r = redo_at(&store, 1).await.unwrap();
     assert!(
         r["redone"].as_array().unwrap().is_empty(),
         "nothing replayed"
@@ -528,7 +561,7 @@ async fn new_write_clears_redo_chain() {
         "undone-1 wiped"
     );
 
-    let r = redo_at(&store).await.unwrap();
+    let r = redo_at(&store, 1).await.unwrap();
     assert_eq!(r["redone"].as_array().unwrap().len(), 0, "redo chain empty");
 }
 
@@ -705,6 +738,13 @@ async fn list_reports_stack_overview() {
     assert_eq!(txns.len(), 1);
     assert_eq!(txns[0]["state"], "active");
     assert_eq!(txns[0]["files"], 2);
+    // bd y566③：与写响应 others_active[].invocation 同字段同形态，跨命令对账
+    // 免心算；txn_id 数值形态保留解析兼容。
+    assert_eq!(
+        txns[0]["invocation"],
+        serde_json::json!(format!("tx-{}", txns[0]["txn_id"].as_i64().unwrap())),
+        "invocation 与 txn_id 同源: {txns:?}"
+    );
     // bd serena-rust-mfht F8：list 摘要带行数 diff；多文件聚合 first 文件名 +
     // 余文件 +/- 总量。alpha.txt "v1"→"v2" 行数 1→1 但内容变了（行数 +/-0
     // 仍算 modify，非 no change），beta.txt 新建 1 行，总聚合 = alpha first
@@ -720,7 +760,7 @@ async fn list_reports_stack_overview() {
 
     // discarded 留档可见（外部冲突退栈后仍可盘点，不静默消失）。
     std::fs::write(&a, "hand-edit").unwrap();
-    let _ = redo_at(&store).await.unwrap();
+    let _ = redo_at(&store, 1).await.unwrap();
     let r = list_at(&store).await.unwrap();
     assert_eq!(r["txns"][0]["state"], "discarded", "{r}");
 }
@@ -808,7 +848,7 @@ async fn empty_stack_is_noop() {
     let r = undo_at(&store, 1).await.unwrap();
     assert_eq!(r["undone"].as_array().unwrap().len(), 0);
     assert_eq!(r["skipped"].as_array().unwrap().len(), 0);
-    let r = redo_at(&store).await.unwrap();
+    let r = redo_at(&store, 1).await.unwrap();
     assert_eq!(r["redone"].as_array().unwrap().len(), 0);
     assert_eq!(r["skipped"].as_array().unwrap().len(), 0);
 }
@@ -856,7 +896,7 @@ async fn large_snapshots_go_to_side_files() {
         format!("v1{big}"),
         "undo via side file"
     );
-    redo_at(&store).await.unwrap();
+    redo_at(&store, 1).await.unwrap();
     assert_eq!(
         std::fs::read_to_string(&a).unwrap(),
         format!("v2{big}"),
@@ -921,7 +961,7 @@ async fn touched_files_registered_on_restore_and_drained_by_take() {
     let redo_uid = uid();
     let touched = TXN_UID
         .scope(redo_uid, async {
-            redo_at(&store).await.unwrap();
+            redo_at(&store, 1).await.unwrap();
             take_touched()
         })
         .await;

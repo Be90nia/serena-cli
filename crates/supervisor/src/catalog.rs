@@ -264,7 +264,7 @@ pub fn catalog() -> serde_json::Value {
                     "line": {"type": "number", "required": true, "description": "0-based"},
                     "col": {"type": "number", "required": true, "description": "0-based"},
                     "new_name": {"type": "string", "required": true, "description": "non-empty, no whitespace"},
-                    "residual_scan_limit": {"type": "number", "required": false, "default": 50, "description": "bd d66s: post-rename word-boundary residual text scan hit cap (string_literal_hits; orphan-file code refs included); 0 = skip scan; overflow → string_literal_truncated:true"},
+                    "residual_scan_limit": {"type": "number", "required": false, "default": 50, "description": "bd d66s/as1a: post-rename residual text scan hit cap (case-insensitive substring, ranked: exact-token hits first; string_literal_hits; orphan-file code refs included); 0 = skip scan; overflow → string_literal_truncated:true"},
                     "residual_scan_timeout_ms": {"type": "number", "required": false, "default": 10000, "description": "bd d66s: residual scan wall-clock budget; timeout → string_literal_truncated:true (list may be incomplete)"}
                 }
             },
@@ -424,7 +424,9 @@ pub fn catalog() -> serde_json::Value {
                 }
             },
             "redo": {
-                "args": {}
+                "args": {
+                    "steps": {"type": "number", "required": false, "default": 1, "description": "bd serena-rust-1cyr: number of undone transactions to replay (symmetric with undo --steps; default 1 = legacy single-step)"}
+                }
             },
             "test": {
                 "args": {

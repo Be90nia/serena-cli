@@ -276,7 +276,13 @@ fn summarize(hits: &[&ExactHit]) -> String {
 }
 
 fn to_candidates(hits: &[&ExactHit]) -> Vec<crate::SymbolCandidate> {
-    hits.iter().map(|h| h.cand.clone()).collect()
+    // bd y566②：同坐标候选去重（盲测 total 4 候选写作 30;30;44;44——同名候选
+    // 双列），回显一次即可；不同列的真实同行符号（列不同）保留。
+    let mut seen = std::collections::HashSet::new();
+    hits.iter()
+        .map(|h| h.cand.clone())
+        .filter(|c| seen.insert((c.name.clone(), c.start_line, c.start_col)))
+        .collect()
 }
 
 /// 写类工具精确层：收集**全部**同名候选；>1 时拒绝（位置消歧可救），绝不取首个。
@@ -459,6 +465,53 @@ pub(crate) fn resolve_exact_multi(
             summarize(&matches)
         ),
     )
+}
+
+#[cfg(test)]
+mod y566_dedupe_tests {
+    use super::*;
+
+    fn cand(name: &str, line: u32, col: u32) -> crate::SymbolCandidate {
+        crate::SymbolCandidate {
+            name: name.into(),
+            kind: "Function".into(),
+            start_line: line,
+            start_col: col,
+            end_line: line,
+            end_col: col + 4,
+            container: vec![],
+        }
+    }
+
+    fn hit(c: crate::SymbolCandidate) -> ExactHit {
+        ExactHit {
+            range: Range {
+                start: lsp_types::Position::new(c.start_line, c.start_col),
+                end: lsp_types::Position::new(c.end_line, c.end_col),
+            },
+            cand: c,
+        }
+    }
+
+    /// bd y566②：同坐标同名候选双列去重（盲测 total 4 候选 30;30;44;44
+    /// 形态），不同列的同行真实符号保留。
+    #[test]
+    fn to_candidates_dedupes_same_coordinate_entries() {
+        let hits = vec![
+            hit(cand("total", 29, 4)),
+            hit(cand("total", 29, 4)),
+            hit(cand("total", 43, 4)),
+            hit(cand("total", 43, 4)),
+            hit(cand("total", 43, 10)),
+        ];
+        let out = to_candidates(&hits.iter().collect::<Vec<_>>());
+        let coords: Vec<(u32, u32)> = out.iter().map(|c| (c.start_line, c.start_col)).collect();
+        assert_eq!(
+            coords,
+            vec![(29, 4), (43, 4), (43, 10)],
+            "同坐标去一: {coords:?}"
+        );
+    }
 }
 
 #[cfg(test)]

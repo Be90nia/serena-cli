@@ -1156,28 +1156,30 @@ pub(crate) async fn undo_at(store: &Path, steps: usize) -> Result<serde_json::Va
     Ok(resp)
 }
 
-/// `redo`：重放最近被 undo 的事务。
-pub(crate) async fn redo(root: &Path) -> Result<serde_json::Value, ToolError> {
-    redo_at(&store_for(root)?).await
+/// `redo`：重放最近 `steps` 个被 undo 的事务（bd serena-rust-1cyr：与 undo
+/// `--steps` 对称；默认 1 = 旧单步语义逐字节兼容）。
+pub(crate) async fn redo(root: &Path, steps: usize) -> Result<serde_json::Value, ToolError> {
+    redo_at(&store_for(root)?, steps).await
 }
 
 /// [`redo`] 的存储路径注入版（单测用）。
-pub(crate) async fn redo_at(store: &Path) -> Result<serde_json::Value, ToolError> {
+pub(crate) async fn redo_at(store: &Path, steps: usize) -> Result<serde_json::Value, ToolError> {
     let _gate = crate::write_gate::acquire("redo").await?;
     let mut redone = Vec::new();
     let mut skipped = Vec::new();
-    // 每次调用重放一个**有效**事务（IDE 单步语义；--steps 未列入契约）。重放序 =
-    // 事务时间序（N 升序：最后 undo 的先 redo；bd serena-rust-b5od）。外部冲突
-    // 链式 discarded 清栈（因果链已被外部编辑打破，后续多半同弃，但栈收缩保证
-    // 终止，报文一次交代完整）；no-op 收口占当次名额。
-    loop {
+    // 重放 steps 个有效事务（1cyr：与 undo --steps 对称）。重放序 = 事务时间序
+    //（N 升序：最后 undo 的先 redo；bd serena-rust-b5od）。外部冲突链式 discarded
+    // 清栈（因果链已被外部编辑打破，后续多半同弃，但栈收缩保证终止，报文一次
+    // 交代完整）；no-op 收口占当次名额（steps=1 时与旧单步语义逐字节一致）。
+    let mut done = 0usize;
+    while done < steps {
         let Some(n) = bottom_undone(store).await else {
             break;
         };
         match redo_one_classified(store, n).await {
             Ok(RedoOne::Replayed(files)) => {
                 redone.push(serde_json::json!({"txn_id": n, "files": files}));
-                break;
+                done += 1;
             }
             Ok(RedoOne::NothingToReplay) => {
                 redone.push(serde_json::json!({
@@ -1185,7 +1187,7 @@ pub(crate) async fn redo_at(store: &Path) -> Result<serde_json::Value, ToolError
                     "files": 0,
                     "note": "no-op: change already on disk (crash window)"
                 }));
-                break;
+                done += 1;
             }
             Err(UndoFail::External { path, reason }) => {
                 discard_dir(store, "undone", n).await.map_err(|e| {
@@ -1339,6 +1341,9 @@ pub(crate) async fn list_at(store: &Path) -> Result<serde_json::Value, ToolError
             };
             txns.push(serde_json::json!({
                 "txn_id": n,
+                // bd y566③：与写响应 others_active[].invocation 同字段同形态
+                //（"tx-{n}"），跨命令对账免心算；txn_id 数值形态保留解析兼容。
+                "invocation": format!("tx-{n}"),
                 "state": prefix,
                 "timestamp": ts,
                 "files": files,

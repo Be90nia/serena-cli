@@ -1076,6 +1076,93 @@ pub struct SemanticTokensFull {
     pub tokens: Vec<SemanticTokenEntry>,
 }
 
+/// bd as1a：rename 残留扫描的命中去向 —— search 原语义平铺，或三档分桶
+///（窗口保真：exact-token 真命中恒进窗居首；子串/大小写变体按贴身度殿后）。
+enum HitSink<'a> {
+    Flat(&'a mut Vec<SearchHit>),
+    Ranked(ResidualBuckets<'a>),
+}
+
+/// bd as1a：残留命中三档（对盲测 G-4/R6 双实锤）。exact = 大小写一致且前后无
+/// 连词字符（独立 token）——真残留（字面量/注释/孤儿文件代码引用）；partial =
+/// 大小写一致子串（`legacy_line_total` 内 `line_total`，R6 词边界漏报收编）；
+/// ci = 仅大小写不敏感命中（`legacyLineTotal` 内 `LineTotal`）——疑似残留。
+struct ResidualBuckets<'a> {
+    name: &'a str,
+    exact: Vec<SearchHit>,
+    /// (贴身连词字符数, hit)——前后 word 字符越少越像独立 token。
+    partial: Vec<(usize, SearchHit)>,
+    ci: Vec<(usize, SearchHit)>,
+    overflowed: bool,
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+impl<'a> ResidualBuckets<'a> {
+    fn new(name: &'a str) -> Self {
+        Self {
+            name,
+            exact: Vec::new(),
+            partial: Vec::new(),
+            ci: Vec::new(),
+            overflowed: false,
+        }
+    }
+
+    /// 三桶全满 = 继续扫描已无法改变窗口内容，可提前收工。
+    fn saturated(&self, max: usize) -> bool {
+        self.exact.len() >= max && self.partial.len() >= max && self.ci.len() >= max
+    }
+
+    /// 单命中分桶。贴身度 = 命中两侧 word 字符数（0 = 独立 token）。
+    fn push(&mut self, line: &str, m: &regex::Match<'_>, hit: SearchHit, max: usize) {
+        let extra = line[..m.start()]
+            .chars()
+            .rev()
+            .take_while(|c| is_word_char(*c))
+            .count()
+            + line[m.end()..]
+                .chars()
+                .take_while(|c| is_word_char(*c))
+                .count();
+        let exact_case = &line[m.start()..m.end()] == self.name;
+        if exact_case && extra == 0 {
+            if self.exact.len() >= max {
+                self.overflowed = true;
+            } else {
+                self.exact.push(hit);
+            }
+        } else if exact_case {
+            if self.partial.len() >= max {
+                self.overflowed = true;
+            } else {
+                self.partial.push((extra, hit));
+            }
+        } else if self.ci.len() >= max {
+            self.overflowed = true;
+        } else {
+            self.ci.push((extra, hit));
+        }
+    }
+
+    /// 合并排序：exact（扫描序）→ partial（贴身度升序，稳定保扫描序）→ ci 同。
+    /// 窗口 = 前 max 条；任一桶溢出或合并超限 → truncated（清单可能不完整）。
+    fn finish(self, max: usize) -> (Vec<SearchHit>, bool) {
+        let mut partial = self.partial;
+        partial.sort_by_key(|(extra, _)| *extra);
+        let mut ci = self.ci;
+        ci.sort_by_key(|(extra, _)| *extra);
+        let mut hits = self.exact;
+        hits.extend(partial.into_iter().map(|(_, h)| h));
+        hits.extend(ci.into_iter().map(|(_, h)| h));
+        let truncated = self.overflowed || hits.len() > max;
+        hits.truncate(max);
+        (hits, truncated)
+    }
+}
+
 impl Supervisor {
     /// `--direct` 模式入口：创建空 supervisor（懒加载 Session）。
     pub async fn direct() -> ToolResult<Self> {
@@ -2276,7 +2363,7 @@ fn pending_no_diag_response(count: u32, elapsed: std::time::Duration) -> serde_j
         serde_json::json!({
             "items": [],
             "pending": false,
-            "warning": "LS returned no diagnostics after repeated empty-pending polls (timeout budget exhausted); run `wait-ready` or give up diagnostics for this file"
+            "warning": "wait budget exhausted after repeated empty-pending polls: this is NOT a confirmed-clean result (pending:false here means the wait was given up, not that the file is error-free) — re-check with `diagnostics <file> --wait-gen 1` after a pause, or run the project's own compiler (e.g. `cargo check` / `tsc --noEmit`) for an authoritative verdict"
         })
     } else {
         serde_json::json!({ "items": [], "pending": true })
@@ -5711,6 +5798,7 @@ impl Supervisor {
                     max_results,
                     no_ignore,
                     skip,
+                    None,
                 )
             })
             .await
@@ -5737,9 +5825,12 @@ impl Supervisor {
     /// 同步执行 search 扫描体（walk + read_to_string + regex），由
     /// `tool_search_for_paths` 在 `spawn_blocking` 内调用。
     /// 返回 (hits, truncated, files_scanned, total_matches)：`total_matches`
-    /// 仅扫描完整（未截断）时给值 = skip 掉的 + 收进 hits 的。
+    /// 仅扫描完整（未截断）时给值 = skip 掉的 + 收进 hits 的。`residual`
+    /// 传 Some(old_name) 切换 rename 残留扫描档（分档排序，见 [`HitSink`]）。
     /// ponytail: 同步 IO + regex 全跑在 blocking thread pool；
     /// max_results 截断短路避免无谓读完大文件。
+    // as1a 增 residual 档位参破 7 参上限——同 tool_rename_symbol 的既有 allow 约定。
+    #[allow(clippy::too_many_arguments)]
     fn search_sync_scan(
         root: &Path,
         regex: &regex::Regex,
@@ -5748,6 +5839,9 @@ impl Supervisor {
         max_results: usize,
         no_ignore: bool,
         skip: usize,
+        // bd as1a：Some(old_name) = rename 残留扫描（三档分桶 + 排序，窗口保真）；
+        // None = search 原语义（平铺、先到先得）。
+        residual: Option<&str>,
     ) -> (Vec<SearchHit>, bool, usize, Option<usize>) {
         use ignore::WalkBuilder;
 
@@ -5768,14 +5862,19 @@ impl Supervisor {
             walker.hidden(true).parents(false);
         }
 
-        let mut hits: Vec<SearchHit> = Vec::new();
-        let mut truncated = false;
+        let mut flat_hits: Vec<SearchHit> = Vec::new();
         let mut files_scanned: usize = 0;
-        // bd qpuo：skip 按原始命中流逐条扣减（同行多命中各扣一条）。
+        // bd qpuo：skip 按原始命中流逐条扣减（同行多命中各扣一条）。Ranked 档
+        // 不消费 skip（rename 恒传 0）。
         let mut skip_left = skip;
+        let mut sink = match residual {
+            Some(name) => HitSink::Ranked(ResidualBuckets::new(name)),
+            None => HitSink::Flat(&mut flat_hits),
+        };
+        let mut stop = false;
 
         for entry in walker.build() {
-            if truncated {
+            if stop {
                 break;
             }
             let entry = match entry {
@@ -5807,28 +5906,33 @@ impl Supervisor {
             }
 
             files_scanned += 1;
-            truncated = Self::collect_file_hits(
+            stop = Self::collect_file_hits(
                 path,
                 &rel_str,
                 regex,
-                &mut hits,
+                &mut sink,
                 &mut skip_left,
                 max_results,
             );
         }
 
+        let (hits, truncated) = match sink {
+            HitSink::Flat(_) => (flat_hits, stop),
+            HitSink::Ranked(buckets) => buckets.finish(max_results),
+        };
         let total_matches = (!truncated).then(|| (skip - skip_left) + hits.len());
         (hits, truncated, files_scanned, total_matches)
     }
 
     /// 单文件命中收集（qpuo 自 scan 抽出：命中/skip/截断单一路径，防两处漂移）。
-    /// 返回是否因命中数达 max_results 截断（截断判定只在新命中到达时触发——
-    /// 恰 LIMIT 条真实命中不误标，necv 契约）。
+    /// 返回是否停止扫描：Flat = 达 max_results 截断（截断判定只在新命中到达时
+    /// 触发——恰 LIMIT 条真实命中不误标，necv 契约）；Ranked = 三桶全饱和
+    /// （单桶溢出不打断——其余档仍可能收到高质量命中）。
     fn collect_file_hits(
         path: &Path,
         rel_str: &str,
         regex: &regex::Regex,
-        hits: &mut Vec<SearchHit>,
+        sink: &mut HitSink<'_>,
         skip_left: &mut usize,
         max_results: usize,
     ) -> bool {
@@ -5844,23 +5948,48 @@ impl Supervisor {
 
         for (line_idx, line) in content.lines().enumerate() {
             for m in regex.find_iter(line) {
-                if *skip_left > 0 {
-                    *skip_left -= 1;
-                    continue;
+                match sink {
+                    HitSink::Flat(hits) => {
+                        if *skip_left > 0 {
+                            *skip_left -= 1;
+                            continue;
+                        }
+                        if hits.len() >= max_results {
+                            return true;
+                        }
+                        hits.push(SearchHit {
+                            file: rel_str.to_string(),
+                            line: (line_idx + 1) as u32,
+                            col: (m.start() + 1) as u32,
+                            text: line.trim_end().to_string(),
+                            match_start: m.start() as u32,
+                            match_end: m.end() as u32,
+                            symbol: None,
+                            container: None,
+                        });
+                    }
+                    HitSink::Ranked(buckets) => {
+                        buckets.push(
+                            line,
+                            &m,
+                            SearchHit {
+                                file: rel_str.to_string(),
+                                line: (line_idx + 1) as u32,
+                                col: (m.start() + 1) as u32,
+                                text: line.trim_end().to_string(),
+                                match_start: m.start() as u32,
+                                match_end: m.end() as u32,
+                                symbol: None,
+                                container: None,
+                            },
+                            max_results,
+                        );
+                        // 三桶全满 → 继续扫描已无法改变窗口内容，提前收工。
+                        if buckets.saturated(max_results) {
+                            return true;
+                        }
+                    }
                 }
-                if hits.len() >= max_results {
-                    return true;
-                }
-                hits.push(SearchHit {
-                    file: rel_str.to_string(),
-                    line: (line_idx + 1) as u32,
-                    col: (m.start() + 1) as u32,
-                    text: line.trim_end().to_string(),
-                    match_start: m.start() as u32,
-                    match_end: m.end() as u32,
-                    symbol: None,
-                    container: None,
-                });
             }
         }
         false
@@ -5961,21 +6090,6 @@ impl Supervisor {
             });
         }
 
-        // 1.5) 旧名抓取（bd necv）：prepareRename placeholder 是 LSP 对该位置符号
-        // 原名的权威回答；缺失（bash-language-server 5.6.0 等回裸 Range 的旧
-        // LSP 形态）→ 从盘面位置提取标识符兜底（prepareRename 成功 = 位置在
-        // 符号词上）；仍拿不到 → 跳过 string_literal_hits 扫描，不影响主语义。
-        let old_name: Option<String> = prep
-            .as_ref()
-            .and_then(|v| v.get("placeholder"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .or_else(|| {
-                let content = std::fs::read_to_string(&path).ok()?;
-                let line = content.lines().nth(pos.line as usize)?;
-                word_at_position(line, pos.character, session.offset_encoding())
-            });
-
         // 2) textDocument/rename → WorkspaceEdit JSON。-32602 交语义改判。
         let edit_params = json!({
             "textDocument": { "uri": uri_str },
@@ -6003,6 +6117,28 @@ impl Supervisor {
             tool: "rename_symbol".into(),
             reason: "rename response has neither `changes` map nor `documentChanges`".into(),
         })?;
+        // 1.5) 旧名抓取（bd necv + as1a）——三源权威序：WorkspaceEdit 被替换文本
+        //（LS 实际改名对象；盲测 G-4：TS LS 对 `export` 等修饰关键字位置无有效
+        // placeholder，位置取词兜底提取到修饰词 → 残留扫描整窗假命中）>
+        // prepareRename placeholder > 盘面位置取词兜底。仍拿不到 → 跳过
+        // string_literal_hits 扫描，不影响主语义。
+        let file_content_for_old_name = std::fs::read_to_string(&path).ok();
+        let old_name: Option<String> = file_content_for_old_name
+            .as_deref()
+            .and_then(|content| {
+                old_name_from_edits(&by_uri, &path, content, session.offset_encoding())
+            })
+            .or_else(|| {
+                prep.as_ref()
+                    .and_then(|v| v.get("placeholder"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                let content = file_content_for_old_name.as_deref()?;
+                let line = content.lines().nth(pos.line as usize)?;
+                word_at_position(line, pos.character, session.offset_encoding())
+            });
 
         // 3.5) 语义引用对账（盲测 P0-1）：refs ⊄ edits → partial。在应用 edits
         // 前查询 —— 与 WorkspaceEdit 同处改名前坐标系，位置可直接对账。保守防
@@ -6125,12 +6261,22 @@ impl Supervisor {
             && let Some(regex) = literal_scan_regex(old)
         {
             let scan_root = root_canon.clone();
-            // max_results 传 LIMIT 本身：scan 的 truncated 信号 = 第 LIMIT+1 个
-            // 候选被丢弃，恰 LIMIT 条真实命中不会误标（len 判定会误伤整形态）。
+            let old_owned = old.to_string();
+            // bd as1a：Ranked 档 —— exact-token 真命中恒进窗居首，子串/大小写
+            // 变体按贴身度排序殿后；截断信号 = 任一桶溢出或合并超 LIMIT。
             let scanned = tokio::time::timeout(
                 residual_scan_timeout.unwrap_or(RENAME_SCAN_TIMEOUT),
                 tokio::task::spawn_blocking(move || {
-                    Self::search_sync_scan(&scan_root, &regex, &[], &[], scan_limit, false, 0)
+                    Self::search_sync_scan(
+                        &scan_root,
+                        &regex,
+                        &[],
+                        &[],
+                        scan_limit,
+                        false,
+                        0,
+                        Some(old_owned.as_str()),
+                    )
                 }),
             )
             .await;
@@ -6947,14 +7093,16 @@ fn compute_rename_missed(
     missed
 }
 
-/// bd necv：旧名词边界扫描 regex。词边界防子串误报（`user` 不命中 `users` /
-/// `user_id`）；空名/构造失败返回 None = 跳过扫描（空名 `\b<empty>\b` 退化为
-/// 单 `\b`，会命中一切词边界位置）。
+/// bd necv + as1a：残留扫描 regex —— 大小写不敏感**子串**匹配（不再词边界）。
+/// 词边界口径漏报标识符内子串残留（R6 实锤 `legacy_line_total` 内 `line_total`
+/// 不入 hits）；子串/大小写变体的误报由命中分档排序兜底（exact-token 真命中
+/// 恒进窗，见 [`ResidualBuckets`]）。空名/构造失败返回 None = 跳过扫描（空
+/// pattern 会命中一切位置）。
 fn literal_scan_regex(old_name: &str) -> Option<regex::Regex> {
     if old_name.is_empty() {
         return None;
     }
-    regex::Regex::new(&format!(r"\b{}\b", regex::escape(old_name))).ok()
+    regex::Regex::new(&format!(r"(?i){}", regex::escape(old_name))).ok()
 }
 
 /// bd necv 旧名兜底：从盘面行提取 `character`（按编码计数）所在标识符。列落在
@@ -7045,6 +7193,45 @@ fn parse_workspace_edit(resp: &serde_json::Value) -> Option<Vec<(String, Vec<Edi
                 .collect(),
         )
     }
+}
+
+/// bd as1a：从 WorkspaceEdit 目标文件的首个 edit 提取被替换的旧名——LS 实际
+/// 改名对象即权威（盲测 G-4：TS LS 对 `export` 等修饰关键字位置无有效
+/// placeholder，位置取词兜底提取到修饰词 → 残留扫描整窗假命中）。目标文件按
+/// 解码后路径匹配（tsserver 回 `file:///c%3A/...` 百分号编码小写盘符，原始
+/// uri 串比对恒失配 → 兜底链取到修饰词）；区间转字节失败 / 替换文本含空白
+///（跨行或整语句替换）的条目跳过。
+fn old_name_from_edits(
+    by_uri: &[(String, Vec<EditSpec>)],
+    target_path: &Path,
+    content: &str,
+    enc: OffsetEncoding,
+) -> Option<String> {
+    let norm = |p: &Path| p.to_string_lossy().to_lowercase().replace('\\', "/");
+    let target = norm(target_path);
+    let (_, edits) = by_uri
+        .iter()
+        .find(|(uri, _)| uri_to_path(uri).is_some_and(|p| norm(&p) == target))?;
+    edits
+        .iter()
+        .filter_map(|(_, range, _)| {
+            let to_byte = |p: lsp_types::Position| {
+                lsp_core::offsets::position_to_byte(
+                    content,
+                    LspPos {
+                        line: p.line,
+                        character: p.character,
+                    },
+                    enc,
+                )
+                .ok()
+            };
+            let start = to_byte(range.start)?;
+            let end = to_byte(range.end)?;
+            let old = content.get(start..end)?;
+            (!old.is_empty() && !old.chars().any(char::is_whitespace)).then(|| old.to_string())
+        })
+        .next()
 }
 
 /// rename 单文件准备：URI→path → root 守卫 → 读盘 → edits 逐条换字节区间。
@@ -7888,9 +8075,10 @@ fn debug_raw_enabled(args: &serde_json::Value) -> bool {
         || std::env::var("SERENA_DEBUG_RAW").as_deref() == Ok("1")
 }
 
-/// tfa3：写回执瘦身（B.2/B.4 形态）。`post_write_diagnostics` 有 items 原样保留；
-/// items 空 + `pending:true`（LS 未确认，空≠无错）→ 压成单字符串 `"pending"`
-/// （语义不丢：AI 仍需回头复核）；items 空 + 确认干净 → 键省略（skip_if）。
+/// tfa3 写回执瘦身（bd 7ex4 统一对象形态）：`post_write_diagnostics` 仅在
+/// 「items 空 + 确认干净」时省键；未确认（items 空 + `pending:true`，空≠无错）
+/// 保留对象形态 `{items:[], pending:true}` —— 不再压缩成字符串 `"pending"`
+///（字符串/对象双态交替曾迫使解析方兼容两态，盲测实锤）。有 items 原样保留。
 /// 语义依据见 `post_diag_for_write` doc 的 pending 双态定义。
 fn slim_write_receipt(value: &mut serde_json::Value) {
     let Some(obj) = value.as_object_mut() else {
@@ -7906,16 +8094,7 @@ fn slim_write_receipt(value: &mut serde_json::Value) {
     if !empty {
         return;
     }
-    if diag
-        .get("pending")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        obj.insert(
-            "post_write_diagnostics".into(),
-            serde_json::json!("pending"),
-        );
-    } else {
+    if diag.get("pending").and_then(|v| v.as_bool()) != Some(true) {
         obj.remove("post_write_diagnostics");
     }
 }
@@ -9270,8 +9449,14 @@ impl SupervisorTrait for Supervisor {
                     .map_err(|detail| ToolError::BadArgs { detail })?;
                 if tool != "create-text-file" && !abs.is_file() {
                     // omp-SOP #1：写类目标缺失带判别原因（读类同文维持裸 BadArgs）。
+                    // bd serena-rust-alng：附生效 project root——cd 子目录后相对路径
+                    // 静默失配可就地自诊。
                     return Err(ToolError::BadArgsWithReason {
-                        detail: format!("file not found: {f}"),
+                        detail: format!(
+                            "file not found: {f} (project root: {}; relative paths resolve \
+                             against this root)",
+                            root.display()
+                        ),
                         reason: "not_found",
                         candidates: None,
                     });
@@ -9279,8 +9464,13 @@ impl SupervisorTrait for Supervisor {
             } else if !root.join(f).is_file() {
                 // 读/位置类维持原状（bd serena-rust-84n）：不存在 = 确定性参数错，
                 // 否则 ensure_open 的 io NotFound 经 Core 冒成 INTERNAL 不可免重试。
+                // bd serena-rust-alng：root 附注同写类（alng）。
                 return Err(ToolError::BadArgs {
-                    detail: format!("file not found: {f}"),
+                    detail: format!(
+                        "file not found: {f} (project root: {}; relative paths resolve \
+                         against this root)",
+                        root.display()
+                    ),
                 });
             }
         }
@@ -9327,14 +9517,16 @@ impl SupervisorTrait for Supervisor {
             undo::WRITE_APPLIED
                 .scope(
                     std::cell::Cell::new(false),
-                    Box::pin(version_ledger::WRITE_CTX.scope(
-                        ctx,
-                        undo::TXN_STORE.scope(
-                            store,
-                            undo::TXN_UID
-                                .scope(txn_uid, self.dispatch_tool(tool, root, &args, lang)),
+                    Box::pin(
+                        version_ledger::WRITE_CTX.scope(
+                            ctx,
+                            undo::TXN_STORE.scope(
+                                store,
+                                undo::TXN_UID
+                                    .scope(txn_uid, self.dispatch_tool(tool, root, &args, lang)),
+                            ),
                         ),
-                    )),
+                    ),
                 )
                 .await
         } else {
@@ -10957,7 +11149,9 @@ impl Supervisor {
                 }
             }
             "redo" => {
-                let out = undo::redo(root).await;
+                // bd serena-rust-1cyr：steps 与 undo 对称（缺省 1 = 旧单步语义）。
+                let steps = args.get("steps").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                let out = undo::redo(root, steps).await;
                 let touched = undo::take_touched();
                 self.sync_ls_after_undo(root, &touched).await;
                 out
@@ -12623,12 +12817,12 @@ mod pull_diagnostics_tests {
         );
         let c = super::pending_no_diag_response(3, Duration::from_secs(10));
         assert_eq!(c["pending"], serde_json::json!(false), "达标降级: {c}");
-        assert_eq!(
-            c["warning"],
-            serde_json::json!(
-                "LS returned no diagnostics after repeated empty-pending polls (timeout budget exhausted); run `wait-ready` or give up diagnostics for this file"
-            )
-        );
+        // bd hley：降级文案三锚——非确认语义 + wait-gen 复核指路 + 项目编译器
+        // 权威复核指路（pending:false 与预算耗尽并存不再误读为「已确认干净」）。
+        let w = c["warning"].as_str().unwrap_or_default();
+        assert!(w.contains("NOT a confirmed-clean result"), "非确认锚: {w}");
+        assert!(w.contains("--wait-gen 1"), "复核指路锚: {w}");
+        assert!(w.contains("cargo check"), "编译器复核锚: {w}");
         // 慢空 ≥10s 累计 2 轮即降级（按累计时长而非轮数下限）。
         let d = super::pending_no_diag_response(2, Duration::from_secs(10));
         assert_eq!(
@@ -12766,8 +12960,8 @@ mod pull_diagnostics_tests {
             r["warning"]
                 .as_str()
                 .unwrap()
-                .contains("no diagnostics after repeated empty-pending polls"),
-            "{r}"
+                .contains("NOT a confirmed-clean result"),
+            "bd hley 降级文案锚: {r}"
         );
         // 降级即清账：下一轮从头计数 → pending:true。
         let r = sup.register_empty_pending_exit(root, uri);
@@ -16507,7 +16701,7 @@ mod rename_semantic_reclassify_tests {
         // applied 翻转与 would_write 预览管道不变。
         let mut obj = serde_json::json!({
             "files_modified": 1,
-            "post_write_diagnostics": "pending",
+            "post_write_diagnostics": {"items": [], "pending": true},
         })
         .as_object()
         .unwrap()
@@ -17406,47 +17600,111 @@ mod silent_failure_tests {
         assert!(s.contains("\"col\":7"), "{s}");
     }
 
-    // ---- bd necv：string_literal_hits 词边界扫描纯函数 ----
+    // ---- bd necv + as1a：string_literal_hits 残留扫描（子串 + 分档排序） ----
 
-    /// 扫描通道：词边界命中 / 防子串误报 / 截断标记（契约验收 b）。
+    /// 分档排序：exact-token 真命中恒前排（代码行/注释行/字符串行一视同仁——
+    /// 残留提示本来就要覆盖 docstring）；大小写一致子串按贴身度升序随行；
+    /// 大小写变体殿后。R6 词边界漏报（`legacy_*` 子串）在本口径下收编。
     #[test]
-    fn literal_scan_hits_word_boundary_only_and_truncates() {
+    fn residual_scan_ranks_exact_first_and_includes_substrings() {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = dunce::canonicalize(tmp.path()).unwrap();
         std::fs::write(
             root.join("a.py"),
-            "old_fn(1)\n# old_fn comment\nold_fnx(2)\na_old_fn(3)\ns = \"call old_fn here\"\n",
+            "old_fn(1)\n# old_fn comment\nold_fnx(2)\na_old_fn(3)\ns = \"call old_fn here\"\nLegacy_Old_Fn(4)\n",
         )
         .unwrap();
-        let re = literal_scan_regex("old_fn").expect("word-boundary regex builds");
+        let re = literal_scan_regex("old_fn").expect("residual regex builds");
         let (hits, truncated, _, _) =
-            Supervisor::search_sync_scan(&root, &re, &[], &[], 100, false, 0);
+            Supervisor::search_sync_scan(&root, &re, &[], &[], 100, false, 0, Some("old_fn"));
         let lines: Vec<u32> = hits.iter().map(|h| h.line).collect();
-        // 词边界：独立 token 命中（代码行/注释行/字符串行一视同仁——残留提示
-        // 本来就要覆盖 docstring）；old_fnx / a_old_fn 前后连词字符不命中。
-        assert_eq!(lines, vec![1, 2, 5], "{hits:?}");
+        // exact：1/2/5（扫描序）；partial：3（贴身 1 字符）→ 4（贴身 2 字符）；
+        // ci：6（大小写变体）殿后。
+        assert_eq!(lines, vec![1, 2, 5, 3, 4, 6], "{hits:?}");
         assert!(!truncated);
         // bd d66s：命中带 1-based 列号（代码行行首命中 → col 1）。
         assert_eq!(hits[0].col, 1, "{:?}", hits[0]);
+    }
 
-        // 截断：候选 > LIMIT → 恰 LIMIT 条 + truncated（rename 4.6 传 LIMIT，
-        // scan 的 truncated 信号 = 第 51 个候选被丢弃；恰 LIMIT 条不误标）。
+    /// 截断保真：任一桶溢出 → truncated；窗口内 exact 真命中恒居首
+    ///（60 条 partial 洪泛挤不掉 1 条 exact —— G-4 截断窗假命中问题）。
+    #[test]
+    fn residual_scan_truncation_keeps_exact_hits_in_window() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        // 60 条 exact > LIMIT → 恰 LIMIT 条 + truncated（necv 契约保留）。
         let mut big = String::new();
         for _ in 0..60 {
             big.push_str("x = \"old_fn\"\n");
         }
         std::fs::write(root.join("b.py"), big).unwrap();
-        let (hits, truncated, _, _) =
-            Supervisor::search_sync_scan(&root, &re, &[], &[], STRING_LITERAL_SCAN_LIMIT, false, 0);
-        assert!(truncated, "63 候选 > 50 上限必截断");
+        let re = literal_scan_regex("old_fn").expect("residual regex builds");
+        let (hits, truncated, _, _) = Supervisor::search_sync_scan(
+            &root,
+            &re,
+            &[],
+            &[],
+            STRING_LITERAL_SCAN_LIMIT,
+            false,
+            0,
+            Some("old_fn"),
+        );
+        assert!(truncated, "60 候选 > 50 上限必截断");
         assert_eq!(hits.len(), STRING_LITERAL_SCAN_LIMIT);
 
-        // 恰 LIMIT 条真实命中：不误标 truncated（len 判定在此会误伤）。
         std::fs::remove_file(root.join("b.py")).unwrap();
-        let (hits, truncated, _, _) =
-            Supervisor::search_sync_scan(&root, &re, &[], &[], STRING_LITERAL_SCAN_LIMIT, false, 0);
-        assert_eq!(hits.len(), 3);
-        assert!(!truncated, "50 上限内不截断");
+        let mut flood = String::new();
+        for _ in 0..60 {
+            flood.push_str("x = legacy_old_fn\n");
+        }
+        flood.push_str("y = \"old_fn\"\n");
+        std::fs::write(root.join("c.py"), flood).unwrap();
+        let (hits, truncated, _, _) = Supervisor::search_sync_scan(
+            &root,
+            &re,
+            &[],
+            &[],
+            STRING_LITERAL_SCAN_LIMIT,
+            false,
+            0,
+            Some("old_fn"),
+        );
+        assert!(truncated, "61 候选 > 50 上限必截断");
+        assert_eq!(
+            hits[0].text, "y = \"old_fn\"",
+            "exact 真命中必进窗居首: {:?}",
+            hits[0]
+        );
+    }
+
+    /// bd as1a：edits 旧名提取——按解码后路径匹配（tsserver `file:///c%3A/...`
+    /// 编码 uri），区间切片取被替换文本；非目标文件/跨行替换不命中。
+    #[test]
+    fn old_name_from_edits_matches_decoded_path_and_slices_range() {
+        let content = "export function lineTotal(qty: number) {\n  return qty;\n}\n";
+        let edits = vec![(
+            0u64,
+            lsp_types::Range {
+                start: lsp_types::Position {
+                    line: 0,
+                    character: 16,
+                },
+                end: lsp_types::Position {
+                    line: 0,
+                    character: 25,
+                },
+            },
+            "lineSubtotal".to_string(),
+        )];
+        let by_uri = vec![("file:///c%3A/tmp/kit/src/a.ts".to_string(), edits)];
+        let enc = OffsetEncoding::Utf8;
+        let got = old_name_from_edits(&by_uri, Path::new("C:\\tmp\\kit\\src\\a.ts"), content, enc);
+        assert_eq!(got.as_deref(), Some("lineTotal"));
+        assert_eq!(
+            old_name_from_edits(&by_uri, Path::new("C:\\tmp\\kit\\src\\b.ts"), content, enc),
+            None,
+            "非目标文件不匹配"
+        );
     }
 
     /// regex 构造兜底：空名/极端 placeholder 不 panic，返 None 跳过扫描。
@@ -17477,9 +17735,17 @@ mod silent_failure_tests {
             "// orphan file, not declared via mod\npub fn legacy() { old_name(); }\n",
         )
         .unwrap();
-        let re = literal_scan_regex("old_name").expect("word-boundary regex builds");
-        let (hits, truncated, _, _) =
-            Supervisor::search_sync_scan(&root, &re, &[], &[], STRING_LITERAL_SCAN_LIMIT, false, 0);
+        let re = literal_scan_regex("old_name").expect("residual regex builds");
+        let (hits, truncated, _, _) = Supervisor::search_sync_scan(
+            &root,
+            &re,
+            &[],
+            &[],
+            STRING_LITERAL_SCAN_LIMIT,
+            false,
+            0,
+            Some("old_name"),
+        );
         assert!(!truncated);
         assert_eq!(
             hits.len(),
@@ -17985,14 +18251,40 @@ mod sweep_a3a_unit_tests {
 
     // ==== tfa3：写回执瘦身 ====
 
+    #[tokio::test]
+    async fn file_not_found_bad_args_carries_project_root() {
+        // bd serena-rust-alng：cd 子目录后相对路径静默失配难自诊——BAD_ARGS 附
+        // 生效 project root（canonical 绝对路径）+ 相对路径解析口径提示。
+        let sup = Supervisor::direct().await.expect("supervisor");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = sup
+            .execute_tool(
+                "read-file",
+                dir.path().to_string_lossy().as_ref(),
+                json!({"file": "nope.rs"}),
+                None,
+            )
+            .await
+            .expect_err("missing file must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("project root:") && msg.contains(dir.path().to_string_lossy().as_ref()),
+            "root 附注可就地自诊: {msg}"
+        );
+    }
+
     #[test]
-    fn slim_write_receipt_pending_shrinks_to_word() {
+    fn slim_write_receipt_pending_keeps_object_form() {
         let mut v = serde_json::json!({
             "applied": true, "file": "a.rs",
             "post_write_diagnostics": {"items": [], "pending": true},
         });
         slim_write_receipt(&mut v);
-        assert_eq!(v["post_write_diagnostics"], serde_json::json!("pending"));
+        // bd 7ex4：未确认统一对象形态，不再压缩成字符串 "pending"。
+        assert_eq!(
+            v["post_write_diagnostics"],
+            serde_json::json!({"items": [], "pending": true})
+        );
         assert_eq!(v["applied"], serde_json::json!(true), "其余键不动");
     }
 

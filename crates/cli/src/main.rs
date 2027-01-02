@@ -62,7 +62,7 @@ fn http_client() -> reqwest::Client {
 const BEFORE_HELP_GUIDE: &str = "\
 高频 5 命令速查（全量清单见文末按用途分组；细节 <cmd> --help）:
   warm <LANG>                                 预热 LS+索引，开工先发（或 --lang <LANG>）
-  find-symbol <QUERY>                         按名找符号（精确名；宽查询加 --lang/--limit）
+  find-symbol <QUERY>                         按名找符号（子串/模糊匹配，非精确名；宽查询加 --lang/--limit）
   symbol-body <FILE> <SYMBOL>                 按名取符号体（读类最省）
   replace-body <FILE> <SYMBOL> --with <NEW>   替换符号整个定义块（含签名；先 --dry-run 预览）
   undo                                        回滚上一步写操作（事务级，一次全回）
@@ -641,8 +641,12 @@ enum Cmd {
         #[arg(long)]
         list: bool,
     },
-    /// 重放最近被 undo 的事务（IDE redo）。
-    Redo,
+    /// 重放最近被 undo 的事务（IDE redo）。project_root 由 --project 或 cwd 定位。
+    Redo {
+        /// 重放事务数（bd serena-rust-1cyr：与 undo --steps 对称；no-op 占名额、discarded 链式跳过）。
+        #[arg(long, value_name = "N", default_value_t = 1)]
+        steps: u32,
+    },
     /// 运行测试（cargo/npm 后端按路径自动选；只读源码，产物不进 undo 栈）。
     Test {
         /// 测试目标：crate/test 目录或测试文件路径（相对项目根或绝对）。
@@ -3350,7 +3354,7 @@ fn tool_request(cmd: &Option<Cmd>) -> Option<(&'static str, serde_json::Value)> 
             json!({"file": file, "content": content.as_deref().expect("resolved by resolve_with_alias"), "expected_version": expected_version}),
         ),
         Some(Cmd::Undo { steps, list }) => ("undo", json!({"steps": steps, "list": list})),
-        Some(Cmd::Redo) => ("redo", json!({})),
+        Some(Cmd::Redo { steps }) => ("redo", json!({"steps": steps})),
         Some(Cmd::Test { file, name }) => {
             let mut a = json!({"target": file});
             if let Some(n) = name
@@ -5192,7 +5196,9 @@ async fn cmd_status(lock_path: &Path) -> ExitCode {
             }
         }
         _ => {
-            println!("daemon: not running");
+            // bd qau3：not-running 走本地管理错误 JSON（local_err_json 同形），
+            // stdout 恢复纯 JSON 契约；rc=1 语义不变。
+            local_err_json("DAEMON_NOT_RUNNING", "daemon not running");
             return ExitCode::from(1);
         }
     };
@@ -5254,6 +5260,9 @@ async fn cmd_project_info(lock_path: &Path, project: Option<PathBuf>) -> ExitCod
                 .map(PathBuf::from)
         })
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    // bd mu90：与 status.active_project 同形（绝对路径）；dunce 归一去 \\?\ UNC
+    // 前缀（项目规约）——直显 --project 原值会把 "."/相对路径原样回显。
+    let root = dunce::canonicalize(&root).unwrap_or(root);
 
     let mut out = json!({
         "project_root": root.display().to_string(),
@@ -5392,7 +5401,8 @@ fn resolve_git_head_sha(dotgit: &Path, head: &str) -> Option<String> {
 /// `stop-all` 子命令：POST /shutdown + 删 lock；锁缺失时按端口探活兜底清残留（bd 3ab）。
 async fn cmd_stop_all(lock_path: &Path) -> ExitCode {
     let Some(entry) = daemon::lockfile::read(lock_path).unwrap_or(None) else {
-        println!("daemon: not running");
+        // bd qau3：成功路径 stdout 走 data 载荷 JSON（人读诊断留 stderr）。
+        println!("{}", json!({"running": false}));
         // bd 3ab：锁已删但残留 daemon 仍占 7860 时，这里是管辖真空——探活兜底。
         reap_residual_listener(7860);
         return ExitCode::SUCCESS;
@@ -5406,7 +5416,13 @@ async fn cmd_stop_all(lock_path: &Path) -> ExitCode {
         .await;
     match res {
         Ok(r) if r.status().is_success() => {
-            println!("{}", draining_message(entry.pid));
+            // bd qau3：stdout 机器载荷；draining 人读指引（exe 锁到收尾完成）
+            // 迁 stderr [hint]——stdout 契约纯 JSON。
+            println!(
+                "{}",
+                json!({"running": false, "draining": true, "pid": entry.pid})
+            );
+            eprintln!("[hint] {}", draining_message(entry.pid));
             // bd 9sa7：draining 收尾期间 :port 仍被占——立即返回会让紧随的
             // lazy-spawn bind 失败退避（实测净付 1.15s）。等端口释放再返回；
             // 超时降级仅告警（老 daemon 死得慢不该让 stop-all 失败），rc 不变。
@@ -5435,9 +5451,11 @@ async fn cmd_stop_all(lock_path: &Path) -> ExitCode {
             ExitCode::from(3)
         }
         Err(e) if e.is_connect() => {
-            // 锁在但端口连不上 = daemon 已死：对齐 status 的人话（bd serena-rust-6i2l）；
-            // 「无 daemon 在跑」已达成 → 0，lock 留给 lazy-spawn 仲裁删。
-            println!("daemon: not running (stale lock left for lazy-spawn arbitration)");
+            // 锁在但端口连不上 = daemon 已死：「无 daemon 在跑」已达成 → 0
+            // （bd serena-rust-6i2l）；stdout 走 JSON（bd qau3），stale-lock
+            // 人读细节留 stderr，lock 留给 lazy-spawn 仲裁删。
+            println!("{}", json!({"running": false}));
+            eprintln!("[hint] stale lock left for lazy-spawn arbitration");
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -6319,6 +6337,24 @@ mod with_alias_tests {
             "{err}"
         );
 
+        // bd cs6q：MSYS 形路径（/c/...）读失败 → 报错点明需 Windows 形路径。
+        // /c/... 在 linux CI 上同样读失败（NotFound），断言双平台成立。
+        let mut msys = Cmd::InsertTextAfterSymbol {
+            file: "a.py".into(),
+            symbol: "sym".into(),
+            text: None,
+            with: None,
+            with_file: Some("/c/Users/nobody-serena-cs6q/missing.txt".into()),
+            expected_version: None,
+            line: None,
+            col: None,
+        };
+        let err = resolve_with_alias(&mut msys).unwrap_err();
+        assert!(
+            err.contains("MSYS-style") && err.contains("Windows path"),
+            "{err}"
+        );
+
         let _ = std::fs::remove_file(&body);
         let _ = std::fs::remove_dir(&tmp);
     }
@@ -7078,7 +7114,20 @@ fn resolve_with_alias(cmd: &mut Cmd) -> Result<(), String> {
                 Ok(())
             }
             (None, Some(p)) => {
-                let t = std::fs::read_to_string(&p).map_err(|e| format!("--with-file {p}: {e}"))?;
+                let t = std::fs::read_to_string(&p).map_err(|e| {
+                    // bd cs6q：Git Bash 编排传 MSYS 形路径（/c/...）Windows fs 读
+                    // 不到，os error 3 不自明——报错点明需 Windows 形路径（消息走
+                    // stdout JSON message，专项 [hint] 落 stderr）。
+                    let b = p.as_bytes();
+                    if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b'/' {
+                        eprintln!(
+                            "[hint] --with-file: MSYS-style path ({p}) — pass a Windows path (e.g. C:/Users/...)"
+                        );
+                        format!("--with-file {p}: {e}; MSYS-style path — pass a Windows path (e.g. C:/Users/...)")
+                    } else {
+                        format!("--with-file {p}: {e}")
+                    }
+                })?;
                 *content = Some(t);
                 Ok(())
             }

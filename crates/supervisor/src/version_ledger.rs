@@ -324,7 +324,19 @@ pub(crate) fn attach_collab_fields(
     obj.insert("content_version".into(), json!(current_version(&canon)));
     if is_write || matches!(tool, "edit-context" | "overview") {
         let others = others_active(root, &canon);
-        if !others.is_empty() {
+        // bd y566①：多会话场景全量回显随栈增长刷屏——展示截前 3 条，溢出附
+        // others_active_truncated:true（additive；推导上限 OTHERS_MAX=5 不变）。
+        const OTHERS_SHOWN: usize = 3;
+        if others.len() > OTHERS_SHOWN {
+            obj.insert(
+                "others_active".into(),
+                serde_json::Value::Array(others.into_iter().take(OTHERS_SHOWN).collect()),
+            );
+            obj.insert(
+                "others_active_truncated".into(),
+                serde_json::Value::Bool(true),
+            );
+        } else if !others.is_empty() {
             obj.insert("others_active".into(), serde_json::Value::Array(others));
         }
     }
@@ -527,6 +539,45 @@ mod tests {
         );
         assert_eq!(v2["content_version"], json!(0));
         assert!(v2.get("others_active").is_none(), "空活动省略字段: {v2}");
+    }
+
+    #[test]
+    fn attach_truncates_others_active_with_flag() {
+        // bd y566①：他人活动 4 条 → 展示截前 3 条 + others_active_truncated:true
+        //（additive 旗，仅溢出出现）；≤3 条不带旗。
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, "x\n").unwrap();
+            record_write(&p);
+        }
+        let mut v = json!({"applied": true, "file": "a.rs"});
+        attach_collab_fields("replace-body", dir.path(), &json!({"file": "a.rs"}), &mut v);
+        let others = v["others_active"].as_array().unwrap();
+        assert_eq!(others.len(), 3, "展示截前 3 条: {v:?}");
+        assert_eq!(
+            v["others_active_truncated"],
+            json!(true),
+            "溢出带截断旗: {v:?}"
+        );
+        // 另一 root 仅 1 条他人活动 → 不带旗（非溢出形态回归锚）。
+        let dir2 = tempfile::tempdir().expect("tempdir2");
+        let x = dir2.path().join("x.rs");
+        let y = dir2.path().join("y.rs");
+        std::fs::write(&x, "x\n").unwrap();
+        std::fs::write(&y, "x\n").unwrap();
+        record_write(&y);
+        let mut v2 = json!({"applied": true, "file": "x.rs"});
+        attach_collab_fields(
+            "replace-body",
+            dir2.path(),
+            &json!({"file": "x.rs"}),
+            &mut v2,
+        );
+        assert!(
+            v2.get("others_active_truncated").is_none(),
+            "未溢出无旗: {v2:?}"
+        );
     }
 
     #[test]

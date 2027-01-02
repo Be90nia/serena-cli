@@ -79,10 +79,15 @@ HTTP 保留：`404` 未知工具名、`503` daemon 关停中（CLI 自愈 ≤5s 
 ## 7. 客户端使用要点
 
 - **工具响应分层双轨**：`format` 字段声明 `text` / `json` / `record`，解析客户端按 `format` 路由
-- **`pending` in diagnostics**：`diagnostics --wait-gen` 返回 `{items, pending}`，`pending` = 真值判断，详见 README §Reading `pending`
-- **`post_write_diagnostics` snapshot**：写工具响应附带诊断快照，详见 README 同节
+- **`pending` in diagnostics**：`diagnostics --wait-gen` 返回 `{items, pending}`，`pending` = 真值判断，详见 README §Reading `pending`；重复空轮降级出口的 `warning` 含「非确认」语义声明 + `--wait-gen` 复核与项目编译器（`cargo check` / `tsc --noEmit`）复核指路（bd serena-rust-hley）
+- **`post_write_diagnostics` snapshot**：写工具响应附带诊断快照——**恒为对象形态 `{items, pending}` 或整个键缺席**（bd serena-rust-7ex4：未确认 = `{items:[], pending:true}`，不再压缩为字符串 `"pending"`；确认干净 = 键省略），详见 README 同节
+- **`string_literal_hits` 残留扫描（rename-symbol）**：大小写不敏感**子串**匹配（bd serena-rust-as1a，旧词边界口径漏报标识符内子串残留），三档排序——exact-token 真命中恒进窗居前、大小写一致子串按贴身度、大小写变体殿后；截断窗保真（任一档溢出或合并超 `residual_scan_limit` → `string_literal_truncated:true`）
+- **零引用救援重锚（refs 族）**：`find-referencing-symbols` / `find-referencing-code-snippets` 首查零引用且喂点落在声明/修饰关键字（pub/fn/class 等语言无关集）时，自动重锚含喂点符号的 `selectionRange.start` 重查一次（bd serena-rust-6ry7：RA documentSymbol `range.start` 指修饰列，overview 坐标直喂不再零引用假象；守卫不过按原样返空，命中路径零新增请求）
 - **no-change 写语义（bd serena-rust-z1ue）**：写类工具算得的新内容与盘上现内容逐字节相同时**不落盘**——响应 `applied:false` + `no_change:true`（additive），`content_version` 零推进、undo 零新条目、无 `post_write_diagnostics`；`create-text-file` 目标已存在且内容相同 → `created:false` 同口径（内容不同仍参数错）；dry-run 同文 → `would_apply:false` + `no_change:true`
 - **CLI 输出可能带 `[warn]` 人读行**（python json.load 直接炸——先 `find('{')` 切再 parse）
+- **CLI 本地管理命令 stdout 契约（bd serena-rust-qau3）**：`status` / `stop-all` 的生命周期状态走 stdout JSON（rc 不变）——status 未运行 = `DAEMON_NOT_RUNNING`（本地管理错误族，非 wire 12 码，rc=1）；stop-all = `{"running":false}`（无锁/死锁）或 `{"running":false,"draining":true,"pid":N}`；人读指引迁 stderr `[hint]`
+- **project-info.project_root 恒绝对路径（bd serena-rust-mu90）**：`--project .` 等相对值经 dunce::canonicalize 归一（去 `\\?\` UNC），解析失败回退原值
+- **`--with-file <PATH>` 路径形状（bd serena-rust-cs6q）**：须 Windows 形（`C:/…`）；MSYS 形 `/c/…` 拒收，stdout BAD_ARGS message + stderr `[hint]` 双通道附指引
 - **replace-lines 语义（GH#8 补文档）**：行号 **1-based 含端点**（`end < start` 或越 EOF = 参数错）；`content`（位置参 / `--with`）整体替换区间并**末尾强制补行终止符**——因此**空串 `--with ""` = 区间置成一个空行**（不是删行；删行走 `delete-lines`）；写入行尾跟随宿主主导行尾（CRLF 宿主不漂移 mixed）。写类四命令（replace-body / replace-text-in-symbol / insert-text-{before,after}-symbol）另支持 `--with-file <PATH>`：CLI 层读文件全文当内容传入，与 `--with`/位置参同给 = `BAD_ARGS`
 - **line-edit 按符号寻址落点（wave4 B5r1）**：`insert-text-{before,after}-symbol` / `replace-text-in-symbol` / `delete-text-in-symbol` 的符号定位（documentSymbol）先经 per-LS range quirk 修正（TS 顶层 const/let/var 起点回扩到声明关键字、终点越过尾分号；jedi 装饰器块；nixd binding 尾分号；fortls selectionRange 行首）——插入/替换落点在语句边界而非标识符中间；未覆盖语言零行为
 - **insert-at-line past-EOF 追加语义（bd yo16）**：`line == 行数+1` 追加文件尾；宿主末行无终止符时先补一行**宿主主导行尾**分隔，content 起于新行（对齐上游 MIT `insert_text_at_position` 的 past-EOF 补缺失换行行为；旧行为把 content 融进末行且 end position 自相矛盾）；content 已以宿主行尾开头时视为自带分隔，不重复补。content 末尾仍强制补行终止符、行尾跟随宿主主导行尾（与 replace-lines 同 Δ）

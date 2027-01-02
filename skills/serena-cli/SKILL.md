@@ -15,7 +15,7 @@ description: 用 serena-cli 做符号级代码检索与编辑（LSP 后端，按
 1. serena-cli overview <file>                    # 顶层符号列表；禁 read 整文件
 2. serena-cli edit-context <file> <symbol>       # 改前一次拿齐 body+callers+doc+tests（符号名也可 --symbol <NAME>）
 3. serena-cli symbol-body <file> <symbol>        # 按名取函数体（免行号往返；符号名也可 --symbol <NAME>）
-4. serena-cli replace-body <file> <symbol> --with <NEW>   # 换体（写门+hash 对账+原子写）；大替换体/含特殊字符走 `--with-file <PATH>`（CLI 读文件当 --with，与 --with 同给 rc=2）
+4. serena-cli replace-body <file> <symbol> --with <NEW>   # 换体（写门+hash 对账+原子写）；大替换体/含特殊字符走 `--with-file <PATH>`（CLI 读文件当 --with，与 --with 同给 rc=2；PATH 须 Windows 形如 C:/…，MSYS 形 /c/… 拒收并附指引）
 5. serena-cli find-referencing-symbols <file> <line> <col>  # 改前影响面
 6. serena-cli diagnostics <file> --wait-gen 1    # 收尾验证（等新一轮诊断）
 7. serena-cli undo                               # 改坏了回滚（IDE 级事务 undo）
@@ -116,7 +116,7 @@ else { Parse-Json $out; switch -Wildcard ($err) { "[hint][DAEMON_STALE]*" { stop
 
 `diagnostics` / 写工具附带的 `post_write_diagnostics` 里 **`pending` 是新鲜度判定**（bd serena-rust-i52y）：`false` = LS 已确认本代，items 空=真无错；`true` = 等待窗口内 LS 未推新一代诊断，items 空**不代表无错**（快照可能陈旧）——用 `diagnostics <file> --wait-gen N` 显式复核后再当干净结论。
 
-**写门消费诊断（GH#9 落地）**：写类响应附 `diagnostics_errors_new`（本次写入**新引入**的 error 数）——>0 = 你刚造成编译错误，立即修复，别继续叠加改动；文件在写前已含 error 时写类拒写（`write rejected: ... already has N error diagnostic(s) before this write` 附清单）——先修既有错误或 `--dry-run` 预览，这不是误报。
+**写门消费诊断（GH#9 落地）**：写类响应附 `diagnostics_errors_new`（本次写入**新引入**的 error 数）——>0 = 你刚造成编译错误，立即修复，别继续叠加改动；写前已含 error 的文件**不拒写**（修复性写放行，实测 applied:true）——`diagnostics_errors_new` 只计新增，既有破损靠它区分：修好了不追加、修出问题立即涨。拒写只发生在**本次写入自身引入新 error** 的场景。
 
 ## 验证与声称
 

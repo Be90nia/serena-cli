@@ -241,7 +241,7 @@ Write tools attach a `post_write_diagnostics` snapshot, and `diagnostics` return
 
 The wire field name is frozen (v1 contract); this section is the normative definition.
 
-Write-tool receipts slim the snapshot when it carries no items (bd tfa3): unconfirmed (empty items + `pending: true`) compresses to the string `"post_write_diagnostics": "pending"`; LS-confirmed clean (empty items + `pending: false`) omits the key entirely; non-empty snapshots are attached in full. The `diagnostics` tool response itself is never slimmed.
+Write-tool receipts slim the snapshot when it carries no items (bd tfa3; object form unified by bd serena-rust-7ex4): unconfirmed (empty items + `pending: true`) is attached as the object `{"items": [], "pending": true}`; LS-confirmed clean (empty items + `pending: false`) omits the key entirely; non-empty snapshots are attached in full. `post_write_diagnostics` is always either absent or an object — the historical string form `"pending"` no longer occurs. The `diagnostics` tool response itself is never slimmed.
 
 ## Performance baseline
 

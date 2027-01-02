@@ -913,7 +913,14 @@
       }
     },
     "redo": {
-      "args": {}
+      "args": {
+        "steps": {
+          "default": 1,
+          "description": "bd serena-rust-1cyr: number of undone transactions to replay (symmetric with undo --steps; default 1 = legacy single-step)",
+          "required": false,
+          "type": "number"
+        }
+      }
     },
     "refs": {
       "args": {
@@ -966,7 +973,7 @@
         },
         "residual_scan_limit": {
           "default": 50,
-          "description": "bd d66s: post-rename word-boundary residual text scan hit cap (string_literal_hits; orphan-file code refs included); 0 = skip scan; overflow → string_literal_truncated:true",
+          "description": "bd d66s/as1a: post-rename residual text scan hit cap (case-insensitive substring, ranked: exact-token hits first; string_literal_hits; orphan-file code refs included); 0 = skip scan; overflow → string_literal_truncated:true",
           "required": false,
           "type": "number"
         },
