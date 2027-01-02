@@ -4409,6 +4409,8 @@ impl Supervisor {
                             kind: kind_from_lsp(&si.kind),
                             uri: si.location.uri.to_string(),
                             range: si.location.range,
+                            // workspace/symbol（SymbolInformation）无 selection 概念。
+                            selection_range: None,
                             container: si.container_name,
                         })
                         .collect(),
@@ -7423,6 +7425,8 @@ fn flatten_symbols(
                     kind: kind_from_lsp(&it.kind),
                     uri: it.location.uri.to_string(),
                     range: it.location.range,
+                    // Flat 形态（mock_ls 系）无 selection 概念 → None（wire 省略）。
+                    selection_range: None,
                     container: it.container_name,
                 });
             }
@@ -7542,6 +7546,8 @@ fn push_nested(
         kind: kind_from_lsp(&sym.kind),
         uri: file_uri.to_string(),
         range: sym.range,
+        // bd serena-rust-ee6r：标识符起点跨度随行输出（上游 parity 双字段）。
+        selection_range: Some(sym.selection_range),
         container: container.clone(),
     });
     if let Some(children) = sym.children.as_ref() {
@@ -7681,6 +7687,7 @@ fn collect_containing_hits(
                     kind: kind_from_lsp(&it.kind),
                     uri: file_uri.to_owned(),
                     range: it.range,
+                    selection_range: Some(it.selection_range),
                     container: container.map(str::to_owned),
                 });
                 if let Some(children) = it.children.as_ref() {
@@ -7709,6 +7716,7 @@ fn collect_containing_hits(
                     kind: kind_from_lsp(&it.kind),
                     uri: it.location.uri.to_string(),
                     range: it.location.range,
+                    selection_range: None,
                     container: it.container_name.clone(),
                 })
                 .collect()
@@ -13244,6 +13252,7 @@ mod write_consistency_tests {
                 start: Position::new(line, 0),
                 end: Position::new(line, 8),
             },
+            selection_range: None,
             container: None,
         }
     }
@@ -13458,6 +13467,7 @@ mod symbol_cache_tests {
                 start: Position::new(0, 0),
                 end: Position::new(3, 0),
             },
+            selection_range: None,
             container: None,
         }
     }
@@ -13481,6 +13491,7 @@ mod symbol_cache_tests {
             kind: SymbolKindTag::Function,
             uri: path_to_uri_str(p),
             range: Default::default(),
+            selection_range: None,
             container: None,
         };
         let mut hits = vec![mk("inside", &in_root), mk("leaked", &out_of_root)];
@@ -13646,6 +13657,7 @@ mod symbol_cache_tests {
                 start: Position::new(sl, sc),
                 end: Position::new(sl, sc + 5),
             },
+            selection_range: None,
             container: None,
         };
         // 前缀命中在 a.rs（字母序在前），精确命中在 b.rs —— 精确必须赢。
@@ -13739,6 +13751,7 @@ mod symbol_cache_tests {
                     start: Position::new(1, 4), // `def` 关键字
                     end: Position::new(2, 24),
                 },
+                selection_range: None,
                 container: Some("C".into()),
             }],
         );
@@ -13771,6 +13784,7 @@ mod symbol_cache_tests {
                     start: Position::new(3, 0),
                     end: Position::new(9, 0),
                 },
+                selection_range: None,
                 container: None,
             }],
         );
@@ -13830,6 +13844,7 @@ mod symbol_cache_tests {
                 start: Position::new(0, 0),
                 end: Position::new(1, 8),
             },
+            selection_range: None,
             container: None,
         };
         sup.symbol_cache_put(
@@ -15580,6 +15595,7 @@ mod timeout_resolution_tests {
                         character: col + 4,
                     },
                 },
+                selection_range: None,
                 container: None,
             }
         }
@@ -15808,6 +15824,7 @@ mod compact_locations_tests {
                 start: Position::new(0, 3),
                 end: Position::new(0, 6),
             },
+            selection_range: None,
             container: None,
         };
         let s = compact_symbol_hit(&hit);
@@ -15929,6 +15946,7 @@ mod compact_locations_tests {
                 start: Position::new(0, 0),
                 end: Position::new(1, 0),
             },
+            selection_range: None,
             container: None,
         }];
         let v = symbol_hits_envelope(&hits, true);
@@ -16168,6 +16186,7 @@ mod search_symbol_tests {
                 start: Position::new(sl, 0),
                 end: Position::new(el, 1),
             },
+            selection_range: None,
             container: container.map(Into::into),
         };
         // impl Foo(L0..L10) ⊃ bar(L2..L5) ⊃ helper(L3..L4)：L3 的最小覆盖 = helper。
@@ -16599,6 +16618,7 @@ mod rename_semantic_reclassify_tests {
                     character: range_ec,
                 },
             },
+            selection_range: None,
             container: None,
         }
     }
@@ -16766,6 +16786,7 @@ mod semantic_readiness_and_args_tests {
                     character: range_ec,
                 },
             },
+            selection_range: None,
             container: None,
         }
     }
@@ -17916,6 +17937,7 @@ mod sweep_a1_unit_tests {
                 start: lsp_types::Position::new(sl, sc),
                 end: lsp_types::Position::new(el, ec),
             },
+            selection_range: None,
             container: None,
         }
     }
@@ -18855,6 +18877,7 @@ mod offset_encoding_cjk_tests {
                         character: 11,
                     },
                 },
+                selection_range: None,
                 container: None,
             }],
         );
@@ -18959,6 +18982,7 @@ mod empty_results_no_cache_tests {
                     character: 4,
                 },
             },
+            selection_range: None,
             container: None,
         }
     }

@@ -12,6 +12,14 @@ pub struct SymbolHit {
     pub kind: SymbolKindTag,
     pub uri: String,
     pub range: lsp_types::Range,
+    /// bd serena-rust-ee6r（补回 mirror field-subset 砍掉的一刀，上游
+    /// UnifiedSymbolInformation 双字段并举）：标识符起点跨度（`selectionRange`）。
+    /// `range` = 声明块全项跨度（含 pub/export 修饰列，写门切片依赖）；本字段 =
+    /// overview/symbol 层直喂 refs/hover 的标识符坐标（RA documentSymbol 的
+    /// range.start 指修饰列，直喂 refs 零引用假象，G-6/6ry7）。Nested 形态 =
+    /// LS 应答原值；Flat/mock 无 selection 概念 → None（wire 省略，additive）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection_range: Option<lsp_types::Range>,
     pub container: Option<String>,
 }
 
